@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+Comment={{comment}}
+Exec={{exec}} %f
+Icon={{icon}}
+Terminal=false
+Categories=AudioVideo;Audio;Midi;Sequencer;Recorder;
+MimeType=application/x-nova-project;
+StartupWMClass=nova

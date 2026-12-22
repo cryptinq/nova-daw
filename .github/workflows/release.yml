@@ -1,0 +1,55 @@
+name: Installers
+
+# By hand, or when a version is tagged. Nothing is published: the files are attached to the run.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Ubuntu gives packages that open on the most systems.
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev libwayland-dev libxcb1-dev \
+            libdbus-1-dev libjack-jackd2-dev libpipewire-0.3-dev patchelf file
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      # Without the certificate of an Apple developer, the application is signed for nobody and
+      # macOS asks before it opens it. A secret that is not set must not exist at all.
+      - shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for v in ${!APPLE_@}; do [ -n "${!v}" ] || unset "$v"; done
+          cargo xtask package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            target/package/*.deb
+            target/package/*.AppImage
+            target/package/*.dmg
+            target/package/*.exe

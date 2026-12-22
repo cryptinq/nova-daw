@@ -55,6 +55,8 @@ Chapitres utiles : `arrangement-view`, `tracks`, `clip-view`, `audio-clips-tempo
 - `cargo run --release -p nova-app`
 - `cargo xtask check` : format, clippy sans avertissement, tests, licences
 - `cargo xtask snap` : régénère les captures d'interface et liste celles qui changent
+- `cargo xtask package` : installeurs du système courant, dans `target/package`
+- `cargo run --release -p nova-cli -- audio-soak --minutes 60` : un gros morceau joué en silence, coupures comptées
 - `cargo run --release -p nova-cli -- render projet.nova sortie.wav`
 - `cargo run --release -p nova-cli -- plugins --smoke`
 

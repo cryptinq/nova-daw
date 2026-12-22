@@ -1,5 +1,7 @@
 //! The Nova desktop application.
 #![forbid(unsafe_code)]
+// No console beside the window. Debug builds keep theirs, for messages.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio_port;
 
@@ -25,6 +27,7 @@ fn main() -> eframe::Result {
     let project = Project::default();
     let prefs = nova_ui::prefs::Prefs::from_disk();
     let audio = audio_port::LiveAudio::open(prefs.audio.clone(), &Nova::plan_for(&project));
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icons/256x256.png"));
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         // Ctrl+C, X and V are for clips and notes too: the keymap has them.
@@ -32,6 +35,7 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Nova")
             .with_app_id("nova")
+            .with_icon(icon.unwrap_or_default())
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()

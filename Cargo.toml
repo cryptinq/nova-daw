@@ -24,6 +24,12 @@ unimplemented = "deny"
 [profile.release]
 debug = "line-tables-only"
 
+# What goes into the installers.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = "symbols"
+
 # Full debug information made each link take up to 1.9 GB, enough to fill the memory when
 # several run at once. Line tables keep the backtraces.
 [profile.dev]

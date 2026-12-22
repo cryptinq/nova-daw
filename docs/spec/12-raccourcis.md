@@ -13,8 +13,9 @@ Tout passe par une table `keymap` modifiable, avec un contexte par ligne. Sans p
 | Renommer | `Ctrl+R` | `Cmd+R` |
 | Activer ou désactiver | `0` | `0` |
 | Valeur par défaut | `Suppr` | `Suppr` |
-| Enregistrer, enregistrer sous\* | `Ctrl+S`, `Ctrl+Shift+S` | `Cmd+S`, `Cmd+Shift+S` |
-| Exporter\* | `Ctrl+Shift+R` | `Cmd+Shift+R` |
+| Nouveau projet | `Ctrl+N` | `Cmd+N` |
+| Enregistrer, enregistrer sous | `Ctrl+S`, `Ctrl+Shift+S` | `Cmd+S`, `Cmd+Shift+S` |
+| Exporter | `Ctrl+Shift+R` | `Cmd+Shift+R` |
 | Réglages | `Ctrl+,` | `Cmd+,` |
 | Plein écran | `F11` | `Ctrl+Cmd+F` |
 | Palette de commandes (Nova) | `Ctrl+Shift+P` | `Cmd+Shift+P` |
@@ -29,6 +30,7 @@ Tout passe par une table `keymap` modifiable, avec un contexte par ligne. Sans p
 | Vue Clip, Vue Device\* | `Ctrl+Alt+3`, `4` | `Cmd+Option+3`, `4` |
 | Alterner Vue Clip et Vue Device | `Shift+Tab` | `Shift+Tab` |
 | Vue Clip au maximum | `Ctrl+Alt+E` | `Cmd+Option+E` |
+| Groove Pool | `Ctrl+Alt+6` | `Cmd+Option+6` |
 | Fenêtres de plugins | `Ctrl+Alt+P` | `Cmd+Option+P` |
 | Zoomer, dézoomer l'interface | `Ctrl++`, `Ctrl+-` | `Cmd++`, `Cmd+-` |
 | Rechercher dans le navigateur | `Ctrl+F` | `Cmd+F` |
@@ -57,8 +59,8 @@ Tout passe par une table `keymap` modifiable, avec un contexte par ligne. Sans p
 | Fondu, fondu enchaîné | `Ctrl+Alt+F` | `Cmd+Option+F` |
 | Inverser l'audio | `R` | `R` |
 | Couper, coller, dupliquer du temps | `Ctrl+Shift+X`, `V`, `D` | `Cmd+Shift+X`, `V`, `D` |
-| Supprimer du temps\* | `Ctrl+Shift+Suppr` | `Cmd+Shift+Suppr` |
-| Insérer du silence\* | `Ctrl+I` | `Cmd+I` |
+| Supprimer du temps | `Ctrl+Shift+Suppr` | `Cmd+Shift+Suppr` |
+| Insérer du silence | `Ctrl+I` | `Cmd+I` |
 | Zoom sur la sélection, retour | `Z`, `X` | `Z`, `X` |
 | Ajuster hauteur, largeur | `H`, `W` | `H`, `W` |
 | Déplier la piste, toutes les pistes | `U`, `Alt+U` | `U`, `Option+U` |
@@ -76,7 +78,7 @@ Tout passe par une table `keymap` modifiable, avec un contexte par ligne. Sans p
 | Nouveau return | `Ctrl+Alt+T` | `Cmd+Option+T` |
 | Grouper, dégrouper | `Ctrl+G`, `Ctrl+Shift+G` | `Cmd+G`, `Cmd+Shift+G` |
 | Armer, solo | `C`, `S` | `C`, `S` |
-| Geler\* | `Ctrl+Alt+Shift+F` | `Cmd+Option+Shift+F` |
+| Geler | `Ctrl+Alt+Shift+F` | `Cmd+Option+Shift+F` |
 | Bounce sur nouvelle piste | `Ctrl+B` | `Cmd+B` |
 | Coller le rendu | `Ctrl+Alt+V` | `Cmd+Option+V` |
 | Take lanes, ajouter une lane | `Ctrl+Alt+U`, `Shift+Alt+T` | `Cmd+Option+U`, `Shift+Option+T` |
@@ -93,6 +95,7 @@ Tout passe par une table `keymap` modifiable, avec un contexte par ligne. Sans p
 | Couper ou hacher, joindre | `Ctrl+E`, `Ctrl+J` | `Cmd+E`, `Cmd+J` |
 | Étendre les notes à la plage | `Ctrl+Alt+J` | `Cmd+Option+J` |
 | Rogner | `Ctrl+Shift+J` | `Cmd+Shift+J` |
+| Appliquer l'outil MIDI | `Ctrl+Entrée` | `Cmd+Entrée` |
 | Inverser la sélection | `Ctrl+Shift+A` | `Cmd+Shift+A` |
 | Groupe de probabilité, dégrouper | `Ctrl+G`, `Ctrl+Shift+G` | `Cmd+G`, `Cmd+Shift+G` |
 | Marqueur de warp, transitoire | `Ctrl+I`, `Ctrl+Shift+I` | `Cmd+I`, `Cmd+Shift+I` |
@@ -102,10 +105,10 @@ Tout passe par une table `keymap` modifiable, avec un contexte par ligne. Sans p
 | Action | Windows, Linux | macOS |
 |---|---|---|
 | Regrouper en rack, dégrouper | `Ctrl+G`, `Ctrl+Shift+G` | `Cmd+G`, `Cmd+Shift+G` |
-| Hot-swap\* | `Q` | `Q` |
+| Hot-swap | `Q` | `Q` |
 | Drum Rack ou dernier pad | `D` | `D` |
 | Clavier MIDI d'ordinateur | `M` | `M` |
-| Mappage MIDI, mappage clavier\* | `Ctrl+M`, `Ctrl+K` | `Cmd+M`, `Cmd+K` |
+| Mappage MIDI, mappage clavier | `Ctrl+M`, `Ctrl+K` | `Cmd+M`, `Cmd+K` |
 
 ## Modificateurs à la souris
 

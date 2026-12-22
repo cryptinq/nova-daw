@@ -1,6 +1,8 @@
 //! Project automation, run as `cargo xtask <command>`.
 #![forbid(unsafe_code)]
 
+mod package;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -9,13 +11,15 @@ usage: cargo xtask <command>
 
 commands:
   check    format, clippy without warnings, tests, licenses
-  snap     regenerate interface snapshots and list those that changed";
+  snap     regenerate interface snapshots and list those that changed
+  package  build the installers of this system, or the formats named: deb appimage dmg nsis";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("check") => check(),
         Some("snap") => snap(),
+        Some("package") => package::package(&workspace_root(), &args[1..]),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
