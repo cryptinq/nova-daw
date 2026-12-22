@@ -1075,7 +1075,9 @@ impl ProtocolChannel {
                 None => {
                     // Nothing to fall back to: keep speaking on fd 1 as-is, so the protocol
                     // still works even though plugin writes can pollute it.
-                    eprintln!("helper: could not privatise the protocol channel; plugin writes to stdout may corrupt it");
+                    eprintln!(
+                        "helper: could not privatise the protocol channel; plugin writes to stdout may corrupt it"
+                    );
                     libc::STDOUT_FILENO
                 }
             }
@@ -1505,9 +1507,7 @@ impl PluginHostProcess {
                                 )));
                             }
                             self.unparsed_lines += 1;
-                            log::warn!(
-                                "isolation: dropping unparseable line from the helper ({parse_error})"
-                            );
+                            log::warn!("isolation: dropping unparseable line from the helper ({parse_error})");
                         }
                     }
                 }

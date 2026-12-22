@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use crate::arrangement::{
-    Asset, AssetId, COLORS, Clip, ClipContent, DeviceId, Fades, Placement, PlacementId, Track, TrackId, TrackKind,
+    Asset, AssetId, COLORS, Clip, ClipContent, Device, DeviceId, DeviceKind, Fades, Placement, PlacementId, SideChain,
+    Track, TrackId, TrackKind,
 };
-use crate::mixer::{Input, MAX_RETURNS, Output, clean_references, try_edit};
+use crate::mixer::{Input, MAX_RETURNS, Output, Tap, clean_references, try_edit};
 use crate::project::{Locator, Project, TickRange};
 use crate::time::{Meter, Signature, SignatureChange, Ticks};
 use crate::warp::{Warp, WarpMap, WarpMode};
@@ -177,6 +178,7 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
     let mut copies: Vec<Track> = p.tracks[i..end].iter().map(|t| (**t).clone()).collect();
     let ids: Vec<(TrackId, TrackId)> = copies.iter().map(|t| (t.id, TrackId(p.alloc_id()))).collect();
     let renamed = |id: TrackId| ids.iter().find(|(old, _)| *old == id).map_or(id, |(_, new)| *new);
+    let mut devices = Vec::new();
     for t in &mut copies {
         t.id = renamed(t.id);
         t.parent = t.parent.map(renamed);
@@ -194,15 +196,123 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
         }
         for d in &mut t.chain {
             let d = Arc::make_mut(d);
-            d.id = DeviceId(p.alloc_id());
-            if let Some((s, _)) = &mut d.sidechain {
-                *s = renamed(*s);
+            let new = DeviceId(p.alloc_id());
+            devices.push((d.id, new));
+            d.id = new;
+            if let Some(s) = &mut d.sidechain {
+                s.track = renamed(s.track);
+            }
+        }
+    }
+    for t in &mut copies {
+        let aux = match &mut t.routing.input {
+            Input::Track { tap: Tap::Aux { device, .. }, .. } => Some(device),
+            _ => None,
+        };
+        let sides = t.chain.iter_mut().filter_map(|d| match &mut Arc::make_mut(d).sidechain {
+            Some(SideChain { tap: Tap::Aux { device, .. }, .. }) => Some(device),
+            _ => None,
+        });
+        for d in sides.chain(aux) {
+            if let Some((_, new)) = devices.iter().find(|(old, _)| old == d) {
+                *d = *new;
             }
         }
     }
     let new = copies[0].id;
     p.tracks.splice(end..end, copies.into_iter().map(Arc::new));
     Some(new)
+}
+
+/// Track and place of a device.
+pub fn find_device(p: &Project, id: DeviceId) -> Option<(TrackId, usize)> {
+    p.all_tracks().find_map(|t| Some((t.id, t.chain.iter().position(|d| d.id == id)?)))
+}
+
+pub fn device_mut(p: &mut Project, id: DeviceId) -> Option<&mut Device> {
+    let (t, i) = find_device(p, id)?;
+    Some(Arc::make_mut(&mut track_mut(p, t)?.chain[i]))
+}
+
+/// Whether a device can sit on a track. Instruments need notes, which no track carries yet.
+pub fn accepts(t: &Track, kind: &DeviceKind) -> bool {
+    let _ = t;
+    !matches!(kind, DeviceKind::Plugin(p) if p.instrument)
+}
+
+/// Puts a new device at `index` of a track's chain. `None` when the track refuses it.
+pub fn insert_device(p: &mut Project, track: TrackId, index: usize, kind: DeviceKind) -> Option<DeviceId> {
+    if !accepts(p.track(track)?, &kind) {
+        return None;
+    }
+    let id = DeviceId(p.alloc_id());
+    let chain = &mut track_mut(p, track)?.chain;
+    chain.insert(index.min(chain.len()), Arc::new(Device { id, on: true, kind, sidechain: None }));
+    Some(id)
+}
+
+/// Moves devices, or copies them, in front of `index` of a track's chain. Returns their ids
+/// there; empty when the track refuses one of them or a side-chain would loop.
+pub fn place_devices(p: &mut Project, ids: &[DeviceId], track: TrackId, index: usize, copy: bool) -> Vec<DeviceId> {
+    let Some(to) = p.track(track) else { return Vec::new() };
+    let found: Vec<Arc<Device>> =
+        p.all_tracks().flat_map(|t| &t.chain).filter(|d| ids.contains(&d.id)).cloned().collect();
+    if found.is_empty() || found.iter().any(|d| !accepts(to, &d.kind)) {
+        return Vec::new();
+    }
+    let before = to.chain.iter().take(index).filter(|d| copy || !ids.contains(&d.id)).count();
+    let mut placed = Vec::new();
+    let done = crate::mixer::try_edit(p, |p| {
+        if !copy {
+            for t in p.all_tracks_mut().filter(|t| t.chain.iter().any(|d| ids.contains(&d.id))) {
+                Arc::make_mut(t).chain.retain(|d| !ids.contains(&d.id));
+            }
+        }
+        for (k, mut d) in found.into_iter().enumerate() {
+            if copy {
+                Arc::make_mut(&mut d).id = DeviceId(p.alloc_id());
+            }
+            placed.push(d.id);
+            if let Some(t) = track_mut(p, track) {
+                t.chain.insert(before + k, d);
+            }
+        }
+        // An input that listens to an extra output follows its device.
+        follow_devices(p);
+    });
+    if done { placed } else { Vec::new() }
+}
+
+pub fn delete_devices(p: &mut Project, ids: &[DeviceId]) {
+    for t in p.all_tracks_mut().filter(|t| t.chain.iter().any(|d| ids.contains(&d.id))) {
+        Arc::make_mut(t).chain.retain(|d| !ids.contains(&d.id));
+    }
+    follow_devices(p);
+}
+
+/// Points the connections taken at a device to the track it is on now, and drops those whose
+/// device is gone.
+fn follow_devices(p: &mut Project) {
+    let at: Vec<(DeviceId, TrackId)> = p.all_tracks().flat_map(|t| t.chain.iter().map(|d| (d.id, t.id))).collect();
+    let home = |tap: &Tap, track: TrackId| match tap {
+        Tap::Aux { device, .. } => at.iter().find(|(d, _)| d == device).map(|(_, t)| *t),
+        _ => Some(track),
+    };
+    for t in p.all_tracks_mut() {
+        if let Input::Track { track, tap } = t.routing.input
+            && home(&tap, track) != Some(track)
+        {
+            Arc::make_mut(t).routing.input = home(&tap, track).map_or(Input::None, |track| Input::Track { track, tap });
+        }
+        for i in 0..t.chain.len() {
+            if let Some(s) = t.chain[i].sidechain
+                && home(&s.tap, s.track) != Some(s.track)
+            {
+                let new = home(&s.tap, s.track).map(|track| SideChain { track, ..s });
+                Arc::make_mut(&mut Arc::make_mut(t).chain[i]).sidechain = new;
+            }
+        }
+    }
 }
 
 /// Deletes tracks and returns, groups with all they contain. Main stays.
@@ -1297,5 +1407,48 @@ mod tests {
             let f = c.clip.fades;
             f.fade_in >= Ticks::ZERO && f.fade_out >= Ticks::ZERO && f.fade_in + f.fade_out <= c.len
         })
+    }
+
+    fn effect(instrument: bool) -> DeviceKind {
+        use crate::plugin::{Plugin, PluginFormat, PluginId};
+        let id = PluginId { format: PluginFormat::Vst3, uid: "1".into(), name: "E".into(), vendor: "V".into() };
+        DeviceKind::Plugin(Box::new(Plugin::new(id, instrument)))
+    }
+
+    #[test]
+    fn devices_move_copy_and_go() {
+        let mut p = Project::default();
+        let (a, b) = (add_track(&mut p, TrackKind::Audio, None), add_track(&mut p, TrackKind::Audio, None));
+        let [x, y, z] = [0, 1, 2].map(|i| insert_device(&mut p, a, i, effect(false)).unwrap());
+        assert_eq!(insert_device(&mut p, a, 0, effect(true)), None);
+        let ids = |p: &Project, t| p.track(t).unwrap().chain.iter().map(|d| d.id).collect::<Vec<_>>();
+        place_devices(&mut p, &[x], a, 2, false);
+        assert_eq!(ids(&p, a), [y, x, z]);
+        // The connections to an extra output follow the device.
+        let c = add_track(&mut p, TrackKind::Audio, None);
+        let tap = Tap::Aux { device: x, bus: 1 };
+        track_mut(&mut p, c).unwrap().routing.input = Input::Track { track: a, tap };
+        let copy = place_devices(&mut p, &[x, z], b, 0, true);
+        assert_eq!(ids(&p, b), copy);
+        assert!(!copy.contains(&x));
+        place_devices(&mut p, &[x], b, 9, false);
+        assert_eq!(ids(&p, a), [y, z]);
+        assert_eq!(p.track(c).unwrap().routing.input, Input::Track { track: b, tap });
+        delete_devices(&mut p, &[x]);
+        assert_eq!(p.track(c).unwrap().routing.input, Input::None);
+    }
+
+    #[test]
+    fn a_device_does_not_move_where_its_sidechain_would_loop() {
+        let mut p = Project::default();
+        let (a, b) = (add_track(&mut p, TrackKind::Audio, None), add_track(&mut p, TrackKind::Audio, None));
+        let x = insert_device(&mut p, a, 0, effect(false)).unwrap();
+        device_mut(&mut p, x).unwrap().sidechain = Some(SideChain::new(b, Tap::PostFx));
+        track_mut(&mut p, a).unwrap().routing.output = Output::Track(b);
+        track_mut(&mut p, b).unwrap().routing.monitor = crate::mixer::Monitor::In;
+        assert!(crate::mixer::has_cycle(&p));
+        track_mut(&mut p, a).unwrap().routing.output = Output::Main;
+        assert!(place_devices(&mut p, &[x], b, 0, false).is_empty());
+        assert_eq!(p.track(a).unwrap().chain.len(), 1);
     }
 }

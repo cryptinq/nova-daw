@@ -257,17 +257,19 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
         HostCommand::Reconfigure {
             sample_rate: sr,
             block_size,
-        } => with(plugin, |p| match p.reconfigure(sr, block_size as usize) {
-            Ok(()) => {
-                // Track the accepted rate so a post-crash reload uses it. Only on success:
-                // a rejected reconfigure must not desync the tracked rate from the plugin.
-                *sample_rate = sr;
-                HostResponse::Success {
-                    message: "reconfigured".to_string(),
+        } => {
+            with(plugin, |p| match p.reconfigure(sr, block_size as usize) {
+                Ok(()) => {
+                    // Track the accepted rate so a post-crash reload uses it. Only on success:
+                    // a rejected reconfigure must not desync the tracked rate from the plugin.
+                    *sample_rate = sr;
+                    HostResponse::Success {
+                        message: "reconfigured".to_string(),
+                    }
                 }
-            }
-            Err(e) => err("Reconfigure", e),
-        }),
+                Err(e) => err("Reconfigure", e),
+            })
+        }
         HostCommand::SetProcessMode { mode } => with(plugin, |p| match p.set_process_mode(mode) {
             Ok(()) => HostResponse::Success {
                 message: "process mode set".to_string(),

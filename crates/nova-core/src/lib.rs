@@ -5,6 +5,7 @@ pub mod arrangement;
 pub mod edit;
 pub mod history;
 pub mod mixer;
+pub mod plugin;
 pub mod project;
 pub mod time;
 pub mod warp;

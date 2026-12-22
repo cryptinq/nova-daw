@@ -7,12 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+vst2 = ["nova-plugins/vst2"]
+
 [dependencies]
 nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
 nova-dsp = { path = "../nova-dsp" }
 nova-project = { path = "../nova-project" }
 nova-io = { path = "../nova-io" }
+nova-plugins = { path = "../nova-plugins" }
+serde_json = "1"
 hound = "3.5"
 
 [lints]

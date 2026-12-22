@@ -11,9 +11,8 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::graph::{GraphState, Segment};
+use crate::graph::{Chunk, GraphState};
 use crate::plan::RenderPlan;
-use crate::render::MAX_SEGMENTS;
 
 /// Below this share of the block spent in the nodes, waking helpers costs more than it saves.
 const WORTH_IT: f32 = 0.10;
@@ -31,9 +30,7 @@ pub trait HelperSetup: Send + Sync {
 struct Block {
     plan: Arc<RenderPlan>,
     state: Arc<GraphState>,
-    segments: [Segment; MAX_SEGMENTS],
-    count: usize,
-    frames: usize,
+    chunk: Chunk,
 }
 
 /// Position in the work, in one word: level number, end of the level and next node. Taking a
@@ -78,7 +75,7 @@ impl Shared {
                     if let Ok(guard) = self.block.try_read()
                         && let Some(b) = &*guard
                     {
-                        run_node(&b.plan, &b.state, &b.segments[..b.count], b.frames, b.plan.graph.order[k]);
+                        run_node(&b.plan, &b.state, &b.chunk, b.plan.graph.order[k]);
                     } else {
                         debug_assert!(false, "a node was taken outside of a block");
                     }
@@ -90,10 +87,10 @@ impl Shared {
     }
 }
 
-fn run_node(plan: &RenderPlan, state: &GraphState, segments: &[Segment], frames: usize, i: usize) {
+fn run_node(plan: &RenderPlan, state: &GraphState, chunk: &Chunk, i: usize) {
     let start = Instant::now();
-    state.process_node(&plan.graph, i, segments, frames);
-    let block = frames as f32 / plan.rate as f32;
+    state.process_node(plan, i, chunk);
+    let block = chunk.frames as f32 / plan.rate as f32;
     state.set_load(i, start.elapsed().as_secs_f32() / block);
 }
 
@@ -150,13 +147,13 @@ impl Pool {
     }
 
     /// Processes the whole graph for one chunk. Audio thread only.
-    pub fn run(&mut self, plan: &Arc<RenderPlan>, state: &Arc<GraphState>, segments: &[Segment], frames: usize) {
+    pub fn run(&mut self, plan: &Arc<RenderPlan>, state: &Arc<GraphState>, chunk: Chunk) {
         let graph = &plan.graph;
-        let fits = graph.order.len() < FIELD as usize && segments.len() <= MAX_SEGMENTS;
+        let fits = graph.order.len() < FIELD as usize;
         let alone = self.threads.is_empty() || !fits || state.total_load() < self.worth_it;
-        if alone || !self.publish(plan, state, segments, frames) {
+        if alone || !self.publish(plan, state, chunk) {
             for &i in &graph.order {
-                run_node(plan, state, segments, frames, i);
+                run_node(plan, state, &chunk, i);
             }
             return;
         }
@@ -172,7 +169,7 @@ impl Pool {
             }
             let mut mine = 0;
             while let Some(k) = s.take() {
-                run_node(plan, state, segments, frames, graph.order[k]);
+                run_node(plan, state, &chunk, graph.order[k]);
                 mine += 1;
             }
             while s.done.load(Acquire) + mine < end - start {
@@ -187,11 +184,9 @@ impl Pool {
         }
     }
 
-    fn publish(&self, plan: &Arc<RenderPlan>, state: &Arc<GraphState>, segments: &[Segment], frames: usize) -> bool {
+    fn publish(&self, plan: &Arc<RenderPlan>, state: &Arc<GraphState>, chunk: Chunk) -> bool {
         let Ok(mut b) = self.shared.block.try_write() else { return false };
-        let mut all = [Segment::default(); MAX_SEGMENTS];
-        all[..segments.len()].copy_from_slice(segments);
-        *b = Some(Block { plan: plan.clone(), state: state.clone(), segments: all, count: segments.len(), frames });
+        *b = Some(Block { plan: plan.clone(), state: state.clone(), chunk });
         true
     }
 }

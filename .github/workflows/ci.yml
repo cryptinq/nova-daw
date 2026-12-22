@@ -52,16 +52,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             dragonfly-reverb-vst3 dpf-plugins-vst3 zam-plugins dpf-plugins-vst zynaddsubfx-vst \
-            libx11-dev libxcb1-dev
+            libx11-dev libxcb1-dev libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev libclang-dev \
+            xvfb libgl1-mesa-dri
           sudo apt-get install -y --no-install-recommends lsp-plugins-vst3 \
             || sudo apt-get install -y --no-install-recommends -t noble-backports lsp-plugins-vst3
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: spikes/plugins
-      - run: cargo build --release --locked --manifest-path spikes/plugins/Cargo.toml
-      - run: spikes/plugins/target/release/spike-plugins scan
-      - run: spikes/plugins/target/release/spike-plugins bench --min 41
-      - run: spikes/plugins/target/release/spike-plugins vst2bench --min 39
+      - run: cargo build --release --locked -p nova-cli --features vst2
+      # Out of the 254 classes of these packages, and all the others fail for a known reason.
+      - run: target/release/nova-cli plugins --smoke --min 240
+      - run: target/release/nova-cli plugins --reload
+      - run: xvfb-run -a -s "-noreset -screen 0 1600x1200x24" target/release/nova-cli plugins --editors --cycles 2 --min 240
 
   canvas-snapshots:
     name: canvas snapshots (Ubuntu 24.04)

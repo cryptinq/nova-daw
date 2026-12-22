@@ -184,7 +184,7 @@ mod tests {
             Some(MidiEvent::NoteOn {
                 channel: MidiChannel::Ch1,
                 note: 60,
-                velocity: 100,
+                velocity: 100
             })
         );
         assert_eq!(
@@ -192,7 +192,7 @@ mod tests {
             Some(MidiEvent::ControlChange {
                 channel: MidiChannel::Ch1,
                 controller: 1,
-                value: 64,
+                value: 64
             })
         );
         // Program change is forwarded (the host routes it to program selection).
@@ -200,7 +200,7 @@ mod tests {
             parse_midi(&[0xC0, 5]),
             Some(MidiEvent::ProgramChange {
                 channel: MidiChannel::Ch1,
-                program: 5,
+                program: 5
             })
         );
         // SysEx, empty, and other non-channel-voice messages are dropped.

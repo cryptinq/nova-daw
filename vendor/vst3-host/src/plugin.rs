@@ -985,6 +985,10 @@ pub(crate) trait PluginInternal: Send {
         Ok(TransportPosition::default())
     }
 
+    fn take_waiting_messages(&self) -> bool {
+        false
+    }
+
     fn set_song_context(&mut self, _bar: f64, _cycle: Option<(f64, f64)>) -> Result<()> {
         Ok(())
     }
@@ -1812,6 +1816,15 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .set_time_signature(numerator, denominator)
+    }
+
+    /// Whether the plugin's halves sent each other messages since the last call, for the audio
+    /// thread to report after a block: only then is [`Self::service_host_requests`] worth taking
+    /// the `Plugin` for. Takes no lock. (Added by Nova.)
+    pub fn take_waiting_messages(&self) -> bool {
+        self.internal
+            .as_ref()
+            .is_some_and(|i| i.take_waiting_messages())
     }
 
     /// Start of the current bar and the loop, in quarter notes, for the next block. Call it after

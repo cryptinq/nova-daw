@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::mixer::{Mixer, Routing, Tap};
+use crate::plugin::Plugin;
 use crate::time::Ticks;
 use crate::warp::Warp;
 
@@ -49,13 +50,54 @@ pub struct Device {
     pub kind: DeviceKind,
     /// Second input of the device: a track, and where it is taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sidechain: Option<(TrackId, Tap)>,
+    pub sidechain: Option<SideChain>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SideChain {
+    pub track: TrackId,
+    pub tap: Tap,
+    #[serde(default)]
+    pub gain_db: f32,
+    /// 1: the source alone; 0: the device's own input instead.
+    #[serde(default = "one")]
+    pub mix: f32,
+    /// Cuts the source, to hear what it does.
+    #[serde(default)]
+    pub muted: bool,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl SideChain {
+    pub fn new(track: TrackId, tap: Tap) -> SideChain {
+        SideChain { track, tap, gain_db: 0.0, mix: 1.0, muted: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DeviceKind {
     /// For the tests of the engine; never offered in the interface.
     Probe(Probe),
+    Plugin(Box<Plugin>),
+}
+
+impl Device {
+    pub fn plugin(&self) -> Option<&Plugin> {
+        match &self.kind {
+            DeviceKind::Plugin(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn plugin_mut(&mut self) -> Option<&mut Plugin> {
+        match &mut self.kind {
+            DeviceKind::Plugin(p) => Some(p),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

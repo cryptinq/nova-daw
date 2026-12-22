@@ -196,6 +196,7 @@ pub const NO_INPUT: &str = "No Input";
 pub const SENDS_ONLY: &str = "Sends Only";
 pub const PRE_FX: &str = "Pre FX";
 pub const POST_FX: &str = "Post FX";
+pub const PLUGIN_OUTPUT: &str = "Plug-in output";
 pub const POST_MIXER: &str = "Post Mixer";
 pub const MONITOR_IN: &str = "In";
 pub const MONITOR_AUTO: &str = "Auto";

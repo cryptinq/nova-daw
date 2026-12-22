@@ -8,7 +8,7 @@ use nova_core::arrangement::{AssetId, ClipContent, EDGE_FADE_SECONDS, Placement,
 use nova_core::project::{ClickDivision, Project};
 
 use crate::audio_data::AudioData;
-use crate::graph::{GraphPlan, GraphState, Segment};
+use crate::graph::{Chunk, GraphPlan, GraphState, HostedDevices, Segment, Transport};
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
 
 /// Click length: 40 ms.
@@ -184,6 +184,8 @@ pub fn render_events(
 pub struct Library {
     pub rate: u32,
     pub files: HashMap<AssetId, Arc<AudioData>>,
+    /// Loaded plug-ins.
+    pub hosted: HostedDevices,
 }
 
 /// Options that come from the settings rather than the document.
@@ -380,8 +382,34 @@ impl RenderPlan {
             normal: click_wave(rate, 1_320.0, 0.35),
             division: m.division,
         });
-        let graph = GraphPlan::compile(project, rate, opts, |t| cache.events(project, t, &tempo, rate, library, opts));
+        let graph = GraphPlan::compile(project, rate, opts, &library.hosted, |t| {
+            cache.events(project, t, &tempo, rate, library, opts)
+        });
         RenderPlan { rate, tempo, meter: project.meter.clone(), loop_samples, click, graph }
+    }
+
+    /// Transport of a device that hears the song `late` samples behind the start of `chunk`.
+    pub fn transport(&self, chunk: &Chunk, late: usize) -> Transport {
+        let quarters = |t: Ticks| t.as_quarters();
+        // A stopped transport stays where it is.
+        let sample = chunk.song - if chunk.playing { late as i64 } else { 0 };
+        let at = self.tempo.ticks_at_seconds(sample.max(0) as f64 / self.rate as f64);
+        let (start, sig) = self.meter.segment_at(at);
+        let bar = sig.bar_len().0;
+        let cycle = self.loop_samples.map(|(a, b)| {
+            let q = |s: i64| quarters(self.tempo.ticks_at_seconds(s as f64 / self.rate as f64));
+            (q(a), q(b))
+        });
+        Transport {
+            playing: chunk.playing,
+            rate: self.rate as f64,
+            sample,
+            position: quarters(at),
+            bar: quarters(Ticks(start.0 + (at - start).0.div_euclid(bar) * bar)),
+            cycle,
+            bpm: self.tempo.bpm_at(at),
+            signature: (sig.numerator, sig.denominator),
+        }
     }
 
     /// Length of one click step under `signature`.

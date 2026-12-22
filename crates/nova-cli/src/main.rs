@@ -5,7 +5,10 @@
 //! nova-cli audio-stress [--cycles N]   reopen the output with other drivers, rates and buffer
 //!                                      sizes while the transport runs (silent)
 //! nova-cli engine-bench [--tracks N]   time per block, alone and with helper threads
+//! nova-cli plugins [--smoke]           list the installed plug-ins, or try each of them
 #![forbid(unsafe_code)]
+
+mod plugins;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -19,9 +22,13 @@ usage:
   nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N] [--no-edge-fades]
   nova-cli import PROJECT AUDIO_FILE [--bar N]
   nova-cli audio-stress [--cycles N]
-  nova-cli engine-bench [--tracks N] [--block FRAMES]";
+  nova-cli engine-bench [--tracks N] [--block FRAMES]
+  nova-cli plugins [--folder DIR] [--rescan] [--only NAME] [--smoke [--min N]] [--reload] [--editors [--cycles N]]";
 
 fn main() -> ExitCode {
+    if let Some(code) = nova_plugins::catalog::run_probe() {
+        return code;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("new") if args.len() >= 2 => new(&args[1], &args[2..]),
@@ -29,6 +36,7 @@ fn main() -> ExitCode {
         Some("import") if args.len() >= 3 => import(&args[1], &args[2], &args[3..]),
         Some("audio-stress") => audio_stress(&args[1..]),
         Some("engine-bench") => engine_bench(&args[1..]),
+        Some("plugins") => plugins::run(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -90,10 +98,13 @@ fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
     let bars = opt::<i64>(args, "--bars")?.unwrap_or(8);
     let end = p.meter.from_bar_beat(bars + 1, 1, 1);
     let frames = p.tempo.sample_at(end, rate).max(0) as usize;
-    let (library, errors) = nova_io::library::load_all(&p, rate);
+    let (mut library, errors) = nova_io::library::load_all(&p, rate);
     for (id, e) in errors {
         eprintln!("file {id:?} left out: {e}");
     }
+    // Kept until the end: the plug-ins live as long as it does.
+    let rack = plugins::rack_for(&p, rate, args)?;
+    library.hosted = rack.hosted().clone();
     let opts = nova_engine::plan::RenderOptions {
         edge_fades: !args.iter().any(|a| a == "--no-edge-fades"),
         ..Default::default()

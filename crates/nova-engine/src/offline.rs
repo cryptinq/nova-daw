@@ -360,7 +360,7 @@ mod tests {
 
     // Mixer, routing and latency compensation.
 
-    use nova_core::arrangement::{Device, DeviceId, DeviceKind, Probe, TrackKind};
+    use nova_core::arrangement::{Device, DeviceId, DeviceKind, Probe, SideChain, TrackKind};
     use nova_core::edit::{add_return, add_track, group_tracks, track_mut};
     use nova_core::mixer::{Input, MIN_DB, Monitor, Output, Pan, Tap, TrackDelay};
 
@@ -379,6 +379,7 @@ mod tests {
 
     fn insert(p: &mut Project, t: TrackId, kind: Probe, sidechain: Option<(TrackId, Tap)>) {
         let id = DeviceId(p.alloc_id());
+        let sidechain = sidechain.map(|(t, tap)| SideChain::new(t, tap));
         let d = Device { id, on: true, kind: DeviceKind::Probe(kind), sidechain };
         track_mut(p, t).unwrap().chain.push(Arc::new(d));
     }
@@ -612,6 +613,85 @@ mod tests {
         // The tone moves by 0.005 a sample at most, the 5 ms ramp by 0.002.
         assert!(jump < 0.008, "{jump}");
         assert!(db(&all[20_000..]) < -20.0);
+    }
+
+    /// Stands for a plug-in: late by 300 samples, with one extra output that carries the same
+    /// signal, and a note of the transport it was given.
+    #[derive(Debug, Default)]
+    struct FakePlugin(Arc<std::sync::Mutex<Vec<crate::graph::Transport>>>);
+
+    #[derive(Debug)]
+    struct FakeProcessor(crate::graph::DelayLine, Arc<std::sync::Mutex<Vec<crate::graph::Transport>>>);
+
+    impl crate::graph::Hosted for FakePlugin {
+        fn latency(&self) -> usize {
+            300
+        }
+        fn extra_outputs(&self) -> usize {
+            1
+        }
+        fn processor(&self) -> Box<dyn crate::graph::Processor> {
+            Box::new(FakeProcessor(crate::graph::DelayLine::new(300), self.0.clone()))
+        }
+    }
+
+    impl crate::graph::Processor for FakeProcessor {
+        fn process(&mut self, [l, r]: [&mut [f32]; 2], block: crate::graph::Block<'_>) {
+            for i in 0..l.len() {
+                (l[i], r[i]) = self.0.next(l[i], r[i]);
+                (block.aux[0][0][i], block.aux[0][1][i]) = (l[i], r[i]);
+            }
+            self.1.lock().unwrap().push(block.transport);
+        }
+    }
+
+    fn insert_fake(p: &mut Project, lib: &mut Library, t: TrackId) -> (DeviceId, Arc<FakePlugin>) {
+        use nova_core::plugin::{Plugin, PluginFormat, PluginId};
+        let id = PluginId { format: PluginFormat::Vst3, uid: "f".into(), name: "Fake".into(), vendor: "Nova".into() };
+        let kind = DeviceKind::Plugin(Box::new(Plugin::new(id, false)));
+        let id = nova_core::edit::insert_device(p, t, 9, kind).unwrap();
+        let fake = Arc::new(FakePlugin::default());
+        lib.hosted.insert(id, fake.clone());
+        (id, fake)
+    }
+
+    #[test]
+    fn a_plugins_latency_and_extra_output_are_compensated() {
+        let (mut p, mut lib, t) = twins(2);
+        insert(&mut p, t[1], Probe::Invert, None);
+        let (id, _) = insert_fake(&mut p, &mut lib, t[0]);
+        assert!(db(&out(&p, &lib, 48_000)) < -120.0);
+        // The extra output, through a track of its own, instead of the main one.
+        let a = add_track(&mut p, TrackKind::Audio, None);
+        let r = &mut track_mut(&mut p, a).unwrap().routing;
+        r.input = Input::Track { track: t[0], tap: Tap::Aux { device: id, bus: 1 } };
+        r.monitor = Monitor::In;
+        track_mut(&mut p, t[0]).unwrap().routing.output = Output::SendsOnly;
+        assert!(db(&out(&p, &lib, 48_000)) < -120.0);
+        // An output the device does not have is silent; so is the plug-in when it is missing.
+        track_mut(&mut p, t[1]).unwrap().active = false;
+        assert!(db(&out(&p, &lib, 48_000)) > -6.0);
+        lib.hosted.clear();
+        assert!(db(&out(&p, &lib, 48_000)) < -120.0);
+        // Missing, it lets the audio of its track through.
+        track_mut(&mut p, t[0]).unwrap().routing.output = Output::Default;
+        assert!(db(&out(&p, &lib, 48_000)) > -6.0);
+    }
+
+    #[test]
+    fn plugins_get_the_transport_of_what_they_hear() {
+        let (mut p, mut lib, t) = twins(1);
+        p.loop_on = true;
+        p.loop_brace = TickRange { start: Ticks::quarters(4), len: Ticks::quarters(8) };
+        insert(&mut p, t[0], Probe::Delay(480), None);
+        let (_, fake) = insert_fake(&mut p, &mut lib, t[0]);
+        render_with(&p, &lib, NO_FADES, 512, Ticks::quarters(6), 1_024);
+        let first = fake.0.lock().unwrap()[0];
+        let at = p.tempo.sample_at(Ticks::quarters(6), 48_000);
+        assert_eq!((first.playing, first.sample), (true, at - 480));
+        assert!((first.position - 5.98).abs() < 1e-6, "{first:?}");
+        assert_eq!((first.bar, first.cycle, first.bpm), (4.0, Some((4.0, 12.0)), 120.0));
+        assert_eq!(first.signature, (4, 4));
     }
 
     #[test]

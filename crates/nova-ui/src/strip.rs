@@ -397,6 +397,7 @@ fn tap_name(tap: Tap) -> &'static str {
         Tap::PreFx => s::PRE_FX,
         Tap::PostFx => s::POST_FX,
         Tap::PostMixer => s::POST_MIXER,
+        Tap::Aux { .. } => s::PLUGIN_OUTPUT,
     }
 }
 

@@ -53,7 +53,6 @@ Plugins de test : `apt install dragonfly-reverb-vst3 dpf-plugins-vst3 zam-plugin
 | `nova-dsp` | Warp, devices natifs, mesures |
 | `nova-engine` | Plan de rendu, transport, ordonnancement, compensation, rendu hors ligne |
 | `nova-plugins` | Trait commun, VST3, VST2, catalogue |
-| `nova-probe` | Binaire de scan, lancé une fois par plugin |
 | `nova-io` | Périphériques audio et MIDI, décodage, lecture disque, analyse, crêtes |
 | `nova-project` | Format de projet, migrations, dossiers, sauvegardes |
 | `nova-ui` | Thème, widgets, vues |
@@ -147,7 +146,7 @@ Pièges de `vst3-host` :
 - Appelle `link.service()` à chaque image. Sous Linux, tant qu'un éditeur est ouvert, appelle aussi `link.service_run_loop()` et `PluginWindow::service_platform_events()`, et garde l'interface éveillée avec `request_repaint_after(16 ms)`. Sinon l'éditeur se fige.
 - Utilise `create_bus_audio_buffers` et `process_bus_audio`. Active les bus de side-chain avec `set_bus_active` avant `start_processing`.
 - Appelle `reserve_output_parameters` avant de démarrer, sinon `process` peut allouer. Appelle au même moment `capture_parameter_edits`, qui date dans le bloc les gestes faits dans l'éditeur du plugin.
-- Le scan sûr lance un binaire `vst3-host-probe` placé à côté de l'exécutable. Il n'est pas compilé quand la crate est une dépendance : déclare un binaire de ce nom dans `nova-probe`, qui appelle `get_detailed_plugin_info` et écrit le JSON sur la sortie standard. Même principe pour `vst3-host-helper` si tu actives l'isolation.
+- Le scan sûr examine chaque fichier dans un autre processus : Nova se relance lui-même avec `--probe-plugin` (`catalog::run_probe`, appelé en premier dans `main`). Voir `docs/decisions/0011-scan-plugins.md`.
 - Sous Linux, les éditeurs sont en X11 seulement. Sous Wayland, leurs fenêtres passent par XWayland.
 - Exception : sous Windows, l'ouverture prend quand même ce verrou. Le thread audio utilise `try_lock` et rend un bloc de silence s'il échoue.
 

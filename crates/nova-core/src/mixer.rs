@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::arrangement::{Track, TrackId, TrackKind};
+use crate::arrangement::{DeviceId, Track, TrackId, TrackKind};
 use crate::project::Project;
 
 pub const MAX_VOLUME_DB: f32 = 6.0;
@@ -113,6 +113,11 @@ pub enum Tap {
     PostFx,
     #[default]
     PostMixer,
+    /// Extra output of a device, counted from 1.
+    Aux {
+        device: DeviceId,
+        bus: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -211,8 +216,9 @@ pub fn edges(p: &Project) -> Vec<Edge> {
             out.push(Edge { from: track, to: t.id, tap, kind: EdgeKind::Input, db: 0.0 });
         }
         for (i, d) in t.chain.iter().enumerate() {
-            if let Some((from, tap)) = d.sidechain {
-                out.push(Edge { from, to: t.id, tap, kind: EdgeKind::SideChain(i), db: 0.0 });
+            if let Some(s) = d.sidechain {
+                let db = if s.muted { MIN_DB } else { s.gain_db };
+                out.push(Edge { from: s.track, to: t.id, tap: s.tap, kind: EdgeKind::SideChain(i), db });
             }
         }
     }
@@ -280,7 +286,7 @@ pub fn clean_references(p: &mut Project) {
         let stale = t.mixer.sends.keys().any(|r| !returns.contains(r))
             || matches!(t.routing.input, Input::Track { track, .. } if dead(&track))
             || matches!(t.routing.output, Output::Track(o) if dead(&o))
-            || t.chain.iter().any(|d| d.sidechain.is_some_and(|(s, _)| dead(&s)));
+            || t.chain.iter().any(|d| d.sidechain.is_some_and(|s| dead(&s.track)));
         if !stale {
             continue;
         }
@@ -292,7 +298,7 @@ pub fn clean_references(p: &mut Project) {
         if matches!(t.routing.output, Output::Track(o) if dead(&o)) {
             t.routing.output = Output::Default;
         }
-        for d in t.chain.iter_mut().filter(|d| d.sidechain.is_some_and(|(s, _)| dead(&s))) {
+        for d in t.chain.iter_mut().filter(|d| d.sidechain.is_some_and(|s| dead(&s.track))) {
             Arc::make_mut(d).sidechain = None;
         }
     }

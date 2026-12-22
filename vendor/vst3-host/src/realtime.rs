@@ -519,7 +519,7 @@ mod tests {
             MidiEvent::NoteOn {
                 channel: MidiChannel::Ch1,
                 note: 60,
-                velocity: 100,
+                velocity: 100
             },
             128,
         ));
@@ -527,7 +527,7 @@ mod tests {
         assert!(control.send_midi(MidiEvent::NoteOff {
             channel: MidiChannel::Ch1,
             note: 60,
-            velocity: 0,
+            velocity: 0
         }));
 
         match rx.pop().expect("scheduled note queued") {

@@ -363,6 +363,8 @@ pub struct ConnectionProxy {
     control_thread: ThreadId,
     /// Off-thread messages waiting for [`Self::deliver_queued`], oldest first.
     queued: Mutex<std::collections::VecDeque<MessageSnapshot>>,
+    /// Raised with each queued message, so that the audio thread can look without the lock.
+    waiting: AtomicBool,
     /// Messages lost: off-thread ones that could not be copied, or pushed out of a full queue.
     dropped: AtomicU64,
     /// Which direction this proxy carries, for the drop log ("component→controller").
@@ -379,6 +381,7 @@ impl ConnectionProxy {
             destination: Mutex::new(Some(destination)),
             control_thread,
             queued: Mutex::new(std::collections::VecDeque::new()),
+            waiting: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             direction,
         }
@@ -427,6 +430,7 @@ impl ConnectionProxy {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             queued.push_back(snapshot);
+            self.waiting.store(true, Ordering::Release);
             if queued.len() > MAX_QUEUED_MESSAGES {
                 queued.pop_front();
                 true
@@ -595,6 +599,19 @@ impl ConnectionPair {
         self.component_to_controller
             .deliver_queued()
             .saturating_add(self.controller_to_component.deliver_queued())
+    }
+
+    /// Whether a message was queued since the last call. Takes no lock.
+    pub fn take_waiting(&self) -> bool {
+        let a = self
+            .component_to_controller
+            .waiting
+            .swap(false, Ordering::AcqRel);
+        let b = self
+            .controller_to_component
+            .waiting
+            .swap(false, Ordering::AcqRel);
+        a || b
     }
 
     /// Disconnect both plugin endpoints. Safe to call more than once.
@@ -2981,16 +2998,26 @@ impl IParameterChangesTrait for ParameterChanges {
                     let queue = &queues[index as usize];
                     match queue.as_com_ref::<IParamValueQueue>() {
                         Some(ptr) => {
-                            log::trace!("Internal ParameterChanges: getParameterData returning queue for index {}", index);
+                            log::trace!(
+                                "Internal ParameterChanges: getParameterData returning queue for index {}",
+                                index
+                            );
                             ptr.as_ptr()
                         }
                         None => {
-                            log::error!("Internal ParameterChanges: Failed to convert queue to COM pointer for index {}", index);
+                            log::error!(
+                                "Internal ParameterChanges: Failed to convert queue to COM pointer for index {}",
+                                index
+                            );
                             ptr::null_mut()
                         }
                     }
                 } else {
-                    log::warn!("Internal ParameterChanges: getParameterData index {} out of bounds (count: {})", index, used);
+                    log::warn!(
+                        "Internal ParameterChanges: getParameterData index {} out of bounds (count: {})",
+                        index,
+                        used
+                    );
                     ptr::null_mut()
                 }
             }
@@ -3024,13 +3051,10 @@ impl IParameterChangesTrait for ParameterChanges {
                             "Internal ParameterChanges: Found existing queue for parameter {}",
                             param_id
                         );
-                        return queue
-                            .as_com_ref::<IParamValueQueue>()
-                            .map(|ptr| ptr.as_ptr())
-                            .unwrap_or_else(|| {
-                                log::error!("Internal ParameterChanges: Failed to convert existing queue to COM pointer");
-                                ptr::null_mut()
-                            });
+                        return queue.as_com_ref::<IParamValueQueue>().map(|ptr| ptr.as_ptr()).unwrap_or_else(|| {
+                            log::error!("Internal ParameterChanges: Failed to convert existing queue to COM pointer");
+                            ptr::null_mut()
+                        });
                     }
                 }
 
@@ -3267,22 +3291,22 @@ mod component_handler_tests {
                 ParameterEdit {
                     id: 5,
                     kind: ParameterEditKind::BeginGesture,
-                    value: None,
+                    value: None
                 },
                 ParameterEdit {
                     id: 5,
                     kind: ParameterEditKind::ValueChange,
-                    value: Some(0.25),
+                    value: Some(0.25)
                 },
                 ParameterEdit {
                     id: 5,
                     kind: ParameterEditKind::ValueChange,
-                    value: Some(0.5),
+                    value: Some(0.5)
                 },
                 ParameterEdit {
                     id: 5,
                     kind: ParameterEditKind::EndGesture,
-                    value: None,
+                    value: None
                 },
             ]
         );
@@ -3446,7 +3470,7 @@ mod component_handler_tests {
                     item_id: 0,
                     name: "Reset".to_string(),
                     tag: 17,
-                    flags: 0,
+                    flags: 0
                 },
                 ContextMenuItem {
                     item_id: 1,
@@ -3511,11 +3535,11 @@ mod component_handler_tests {
                 HostNotification::UnitSelectionChanged { unit_id: 7 },
                 HostNotification::ProgramListChanged {
                     list_id: 11,
-                    program_index: Some(3),
+                    program_index: Some(3)
                 },
                 HostNotification::ProgramListChanged {
                     list_id: 11,
-                    program_index: None,
+                    program_index: None
                 },
                 HostNotification::UnitByBusChanged,
             ]
@@ -3676,7 +3700,7 @@ mod host_application_tests {
                 },
                 HostNotification::ProgressUpdated {
                     id,
-                    value: crate::plugin::ProgressValue::new(0.5).unwrap(),
+                    value: crate::plugin::ProgressValue::new(0.5).unwrap()
                 },
                 HostNotification::ProgressFinished { id },
             ]

@@ -1,0 +1,289 @@
+//! The loaded plug-ins of a project, kept in step with the document.
+//!
+//! The document rules: what the user changes goes there first, and [`Rack::sync`] passes it
+//! on. What a plug-in changes by itself comes back as [`Change`]s for the interface to write.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use nova_core::arrangement::{Device, DeviceId};
+use nova_core::plugin::{Blob, PluginId, Settings};
+use nova_core::project::Project;
+use nova_engine::graph::HostedDevices;
+
+use crate::catalog::Catalog;
+use crate::instance::{Gesture, Instance};
+
+/// Why a device is silent or passes its audio unchanged.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trouble {
+    /// Not installed, or not scanned yet.
+    Missing,
+    Failed(String),
+}
+
+#[derive(Debug)]
+struct Loaded {
+    id: PluginId,
+    instance: Box<dyn Instance>,
+    /// What the instance has been given.
+    given: Settings,
+    /// Values of the parameters right after the state was restored: those the document does not
+    /// mention are back to them.
+    base: BTreeMap<u32, f64>,
+    /// Told when the device was on, to notice when it is turned on again.
+    on: bool,
+}
+
+/// How plug-ins are made, so that the interface can be tested without any.
+pub type Loader = Box<dyn Fn(&Catalog, &PluginId, u32) -> Result<Box<dyn Instance>, Trouble>>;
+
+/// Something a plug-in did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Change {
+    Gesture(DeviceId, Gesture),
+    /// The plug-in moved its parameters by itself.
+    Values(DeviceId),
+}
+
+pub struct Rack {
+    loader: Loader,
+    rate: u32,
+    loaded: HashMap<DeviceId, Loaded>,
+    trouble: HashMap<DeviceId, (PluginId, Trouble)>,
+    /// States of deleted devices, so that undoing brings back what the document cannot know.
+    kept: HashMap<DeviceId, (Settings, Blob)>,
+    hosted: HostedDevices,
+    version: u64,
+}
+
+impl std::fmt::Debug for Rack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rack").field("loaded", &self.loaded).field("trouble", &self.trouble).finish_non_exhaustive()
+    }
+}
+
+impl Default for Rack {
+    fn default() -> Self {
+        Rack::new(Box::new(|catalog, id, rate| {
+            let entry = catalog.find(id).ok_or(Trouble::Missing)?;
+            crate::load(entry, rate).map_err(Trouble::Failed)
+        }))
+    }
+}
+
+impl Rack {
+    pub fn new(loader: Loader) -> Rack {
+        Rack {
+            loader,
+            rate: 48_000,
+            loaded: HashMap::new(),
+            trouble: HashMap::new(),
+            kept: HashMap::new(),
+            hosted: HashMap::new(),
+            version: 0,
+        }
+    }
+
+    /// Changes when plans must be compiled again: plug-ins that came, went, or have a new
+    /// latency.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn hosted(&self) -> &HostedDevices {
+        &self.hosted
+    }
+
+    pub fn get(&self, id: DeviceId) -> Option<&dyn Instance> {
+        self.loaded.get(&id).map(|l| &*l.instance)
+    }
+
+    pub fn get_mut(&mut self, id: DeviceId) -> Option<&mut (dyn Instance + 'static)> {
+        self.loaded.get_mut(&id).map(|l| &mut *l.instance)
+    }
+
+    pub fn trouble(&self, id: DeviceId) -> Option<&Trouble> {
+        self.trouble.get(&id).map(|(_, t)| t)
+    }
+
+    /// Tries again what could not be loaded, after a scan.
+    pub fn retry(&mut self) {
+        self.trouble.clear();
+    }
+
+    /// Ends every plug-in: another project is opened.
+    pub fn clear(&mut self) {
+        self.loaded.clear();
+        self.trouble.clear();
+        self.kept.clear();
+        self.hosted.clear();
+        self.version += 1;
+    }
+
+    /// Loads, ends and sets the plug-ins to match the document. Cheap when nothing changed.
+    pub fn sync(&mut self, p: &Project, catalog: &Catalog, rate: u32) {
+        let devices: HashMap<DeviceId, &Arc<Device>> =
+            p.all_tracks().flat_map(|t| &t.chain).filter(|d| d.plugin().is_some()).map(|d| (d.id, d)).collect();
+        let same = |id: &DeviceId, plugin: &PluginId| {
+            devices.get(id).and_then(|d| d.plugin()).is_some_and(|p| p.id == *plugin)
+        };
+        let gone: Vec<DeviceId> = self.loaded.iter().filter(|(i, l)| !same(i, &l.id)).map(|(i, _)| *i).collect();
+        for id in gone {
+            if let Some(l) = self.loaded.remove(&id) {
+                if let Ok(state) = l.instance.state() {
+                    self.kept.insert(id, (l.given, state));
+                }
+                self.hosted.remove(&id);
+                self.version += 1;
+            }
+        }
+        self.trouble.retain(|id, (plugin, _)| same(id, plugin));
+        if self.rate != rate {
+            self.rate = rate;
+            self.version += 1;
+            for (id, l) in &mut self.loaded {
+                if let Err(e) = l.instance.configure(rate, false) {
+                    self.trouble.insert(*id, (l.id.clone(), Trouble::Failed(e)));
+                }
+            }
+        }
+        for (id, d) in devices {
+            let Some(plugin) = d.plugin() else { continue };
+            if !self.loaded.contains_key(&id) {
+                if self.trouble.contains_key(&id) {
+                    continue;
+                }
+                match (self.loader)(catalog, &plugin.id, rate) {
+                    Ok(mut instance) => {
+                        // The document's state, or a newer one if the device was just deleted.
+                        let kept = self.kept.remove(&id).filter(|(s, _)| *s == plugin.now).map(|(_, b)| b);
+                        let mut given = Settings::default();
+                        if let Some(state) = kept.as_ref().or(plugin.now.state.as_ref()) {
+                            // It plays anyway, as it starts; the document keeps its state.
+                            if let Err(e) = instance.restore(state) {
+                                self.trouble.insert(id, (plugin.id.clone(), Trouble::Failed(e)));
+                            }
+                            given.state = plugin.now.state.clone();
+                        }
+                        self.hosted.insert(id, instance.hosted());
+                        self.version += 1;
+                        let base = values(&*instance);
+                        let l = Loaded { id: plugin.id.clone(), instance, given, base, on: d.on };
+                        self.loaded.insert(id, l);
+                    }
+                    Err(t) => {
+                        self.trouble.insert(id, (plugin.id.clone(), t));
+                        continue;
+                    }
+                }
+            }
+            let Some(l) = self.loaded.get_mut(&id) else { continue };
+            if d.on && !l.on {
+                l.instance.clear_fault();
+            }
+            l.on = d.on;
+            if l.given == plugin.now {
+                continue;
+            }
+            if l.given.state != plugin.now.state {
+                // Without a state to go back to, a plug-in as it starts.
+                let r = match &plugin.now.state {
+                    Some(s) => l.instance.restore(s),
+                    None => {
+                        self.loaded.remove(&id);
+                        self.hosted.remove(&id);
+                        self.version += 1;
+                        // Made again on the next call.
+                        continue;
+                    }
+                };
+                if let Err(e) = r {
+                    self.trouble.insert(id, (plugin.id.clone(), Trouble::Failed(e)));
+                }
+                l.given = Settings { state: plugin.now.state.clone(), values: BTreeMap::new() };
+                l.base = values(&*l.instance);
+            }
+            for (k, v) in &plugin.now.values {
+                if l.given.values.get(k) != Some(v) {
+                    l.instance.set(*k, *v);
+                }
+            }
+            for k in l.given.values.keys().filter(|k| !plugin.now.values.contains_key(k)) {
+                if let Some(v) = l.base.get(k) {
+                    l.instance.set(*k, *v);
+                }
+            }
+            l.given.values = plugin.now.values.clone();
+        }
+    }
+
+    /// Runs the windows and collects what the plug-ins did. On every frame.
+    pub fn poll(&mut self) -> Vec<Change> {
+        let mut out = Vec::new();
+        for (id, l) in &mut self.loaded {
+            let news = l.instance.poll();
+            for g in news.gestures {
+                if let Gesture::Value(k, v) = g {
+                    // Already heard: the document only takes note.
+                    l.given.values.insert(k, v);
+                }
+                out.push(Change::Gesture(*id, g));
+            }
+            if news.latency {
+                self.version += 1;
+            }
+            if news.values {
+                out.push(Change::Values(*id));
+            }
+        }
+        out
+    }
+
+    /// The current sound of a device, complete.
+    pub fn capture(&self, id: DeviceId, now: &Settings) -> Settings {
+        match self.loaded.get(&id).and_then(|l| l.instance.state().ok()) {
+            // It holds the moved parameters too. Setting them again could undo part of it: a
+            // program, for one, moves the others.
+            Some(state) => Settings { state: Some(state), values: BTreeMap::new() },
+            None => now.clone(),
+        }
+    }
+
+    /// The project with the current state of every plug-in, to save it. A missing plug-in keeps
+    /// what it had.
+    pub fn stamp(&self, p: &Project) -> Project {
+        let mut p = p.clone();
+        for t in p.all_tracks_mut().filter(|t| t.chain.iter().any(|d| self.loaded.contains_key(&d.id))) {
+            for d in &mut Arc::make_mut(t).chain {
+                if !self.loaded.contains_key(&d.id) {
+                    continue;
+                }
+                let id = d.id;
+                if let Some(plugin) = Arc::make_mut(d).plugin_mut() {
+                    plugin.now = self.capture(id, &plugin.now);
+                }
+            }
+        }
+        p
+    }
+
+    /// Prepares every plug-in for an export, or back for playing.
+    pub fn configure(&mut self, rate: u32, offline: bool) -> Result<(), String> {
+        self.rate = rate;
+        self.version += 1;
+        self.loaded.values_mut().try_for_each(|l| l.instance.configure(rate, offline))
+    }
+
+    pub fn close_editors(&mut self) {
+        self.loaded.values_mut().for_each(|l| l.instance.close_editor());
+    }
+
+    pub fn open_editors(&self) -> Vec<DeviceId> {
+        self.loaded.iter().filter(|(_, l)| l.instance.editor_open()).map(|(i, _)| *i).collect()
+    }
+}
+
+fn values(i: &dyn Instance) -> BTreeMap<u32, f64> {
+    i.params().iter().filter(|p| !p.read_only).map(|p| (p.id, i.value(p.id))).collect()
+}

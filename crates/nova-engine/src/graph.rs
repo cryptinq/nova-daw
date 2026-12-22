@@ -14,7 +14,7 @@ use nova_core::arrangement::{DeviceId, DeviceKind, Probe, TrackId, TrackKind};
 use nova_core::mixer::{self, EdgeKind, Monitor, Output, Tap, db_gain};
 use nova_core::project::Project;
 
-use crate::plan::{ClipEvent, RenderOptions, render_events};
+use crate::plan::{ClipEvent, RenderOptions, RenderPlan, render_events};
 
 /// Largest number of frames the graph processes at once.
 pub const CHUNK: usize = 512;
@@ -37,11 +37,14 @@ pub struct EdgePlan {
     pub kind: EdgeKind,
     pub delay: usize,
     pub gain: f32,
+    /// Place of the device and of its extra output, when that is what is read.
+    aux: Option<(usize, usize)>,
 }
 
 impl EdgePlan {
     fn same_layout(&self, o: &EdgePlan) -> bool {
-        (self.src, self.tap, self.kind, self.delay) == (o.src, o.tap, o.kind, o.delay) && self.src_id == o.src_id
+        (self.src, self.tap, self.kind, self.delay, self.aux) == (o.src, o.tap, o.kind, o.delay, o.aux)
+            && self.src_id == o.src_id
     }
 }
 
@@ -51,6 +54,45 @@ pub struct DevicePlan {
     pub kind: DeviceKind,
     /// Wait for a side-chain that comes later than the track's own signal.
     pub delay: usize,
+    pub hosted: Option<HostedRef>,
+    /// Latency of the signal that enters it.
+    pub at: usize,
+    /// Share of the source in the side-chain; the rest is the device's own input.
+    pub mix: f32,
+}
+
+impl DevicePlan {
+    /// Whether a processor made for `o` still serves. A plug-in follows its document by itself.
+    fn same_processor(&self, o: &DevicePlan) -> bool {
+        self.id == o.id
+            && self.hosted == o.hosted
+            && match (&self.kind, &o.kind) {
+                (DeviceKind::Plugin(a), DeviceKind::Plugin(b)) => a.id == b.id,
+                (a, b) => a == b,
+            }
+    }
+
+    fn extra_outputs(&self) -> usize {
+        self.hosted.as_ref().map_or(0, |h| h.0.extra_outputs())
+    }
+
+    fn latency(&self) -> usize {
+        match (&self.hosted, &self.kind) {
+            (Some(h), _) => h.0.latency(),
+            (None, DeviceKind::Probe(Probe::Delay(n))) => *n as usize,
+            _ => 0,
+        }
+    }
+}
+
+/// Compared by identity.
+#[derive(Debug, Clone)]
+pub struct HostedRef(pub Arc<dyn Hosted>);
+
+impl PartialEq for HostedRef {
+    fn eq(&self, o: &HostedRef) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -97,13 +139,6 @@ pub struct GraphPlan {
     pub index: Vec<(TrackId, usize)>,
 }
 
-fn device_latency(k: &DeviceKind) -> usize {
-    match k {
-        DeviceKind::Probe(Probe::Delay(n)) => *n as usize,
-        DeviceKind::Probe(_) => 0,
-    }
-}
-
 /// Order of the nodes by level. A loop cannot come from the interface; in a damaged file, the
 /// connections that close it are dropped.
 fn levels(n: usize, edges: &mut Vec<(usize, usize, mixer::Edge)>) -> Vec<usize> {
@@ -140,6 +175,7 @@ impl GraphPlan {
         p: &Project,
         rate: u32,
         opts: RenderOptions,
+        hosted: &HostedDevices,
         mut events: impl FnMut(&nova_core::arrangement::Track) -> Arc<[ClipEvent]>,
     ) -> GraphPlan {
         let tracks: Vec<_> = p.all_tracks().collect();
@@ -169,6 +205,8 @@ impl GraphPlan {
         let mut before = vec![0i64; tracks.len()];
         let mut after = vec![0i64; tracks.len()];
         let mut nodes: Vec<Option<NodePlan>> = tracks.iter().map(|_| None).collect();
+        // Latency at the output of each device that has extra outputs.
+        let mut aux_at: std::collections::HashMap<DeviceId, (usize, i64)> = Default::default();
         // Negative track delays play earlier: the others wait.
         let shift = |i: usize, tap: Tap, kind: EdgeKind| -> i64 {
             let moved = tap == Tap::PostMixer || kind == EdgeKind::Send;
@@ -178,7 +216,11 @@ impl GraphPlan {
             let t = tracks[v];
             let incoming: Vec<_> = edges.iter().filter(|(_, b, _)| *b == v).map(|(a, _, e)| (*a, e)).collect();
             let arrives = |a: usize, e: &mixer::Edge, after: &[i64]| -> i64 {
-                let l = if e.tap == Tap::PreFx { before[a] } else { after[a] };
+                let l = match e.tap {
+                    Tap::PreFx => before[a],
+                    Tap::Aux { device, .. } => aux_at.get(&device).map_or(after[a], |(_, at)| *at),
+                    _ => after[a],
+                };
                 l - shift(a, e.tap, e.kind)
             };
             let is_side = |e: &mixer::Edge| matches!(e.kind, EdgeKind::SideChain(_));
@@ -187,13 +229,25 @@ impl GraphPlan {
             let mut at = start;
             let mut device_at = Vec::new();
             let mut devices = Vec::new();
+            let mut extra = Vec::new();
             for (i, d) in t.chain.iter().enumerate() {
                 let side = incoming.iter().filter(|(_, e)| e.kind == EdgeKind::SideChain(i) && d.on);
                 let ready = side.map(|(a, e)| arrives(*a, e, &after)).fold(at, i64::max);
                 device_at.push((d.on).then_some((ready, devices.len())));
                 if d.on {
-                    devices.push(DevicePlan { id: d.id, kind: d.kind.clone(), delay: (ready - at) as usize });
-                    at = ready + if on { device_latency(&d.kind) as i64 } else { 0 };
+                    let device = DevicePlan {
+                        id: d.id,
+                        kind: d.kind.clone(),
+                        delay: (ready - at) as usize,
+                        hosted: hosted.get(&d.id).cloned().map(HostedRef),
+                        at: ready.max(0) as usize,
+                        mix: d.sidechain.map_or(1.0, |s| s.mix),
+                    };
+                    at = ready + if on { device.latency() as i64 } else { 0 };
+                    if device.extra_outputs() > 0 {
+                        extra.push((d.id, (devices.len(), at)));
+                    }
+                    devices.push(device);
                 }
             }
             let plans = incoming.iter().filter_map(|(a, e)| {
@@ -201,7 +255,17 @@ impl GraphPlan {
                     EdgeKind::SideChain(i) => device_at[i].map(|(at, k)| (at, EdgeKind::SideChain(k)))?,
                     k => (start, k),
                 };
+                let aux = match e.tap {
+                    // Silent when the device is off, missing, or has fewer outputs.
+                    Tap::Aux { device, bus } => {
+                        let k = aux_at.get(&device)?.0;
+                        let n = nodes[*a].as_ref()?.devices[k].extra_outputs();
+                        Some((k, (bus as usize).checked_sub(1).filter(|b| *b < n)?))
+                    }
+                    _ => None,
+                };
                 Some(EdgePlan {
+                    aux,
                     src: *a,
                     src_id: e.from,
                     tap: e.tap,
@@ -211,6 +275,7 @@ impl GraphPlan {
                 })
             });
             let edges = plans.collect();
+            aux_at.extend(extra);
             let volume = if t.active { db_gain(t.mixer.volume_db) } else { 0.0 };
             let heard = solo.as_ref().is_none_or(|s| s.sources.contains(&t.id));
             nodes[v] = Some(NodePlan {
@@ -258,7 +323,8 @@ impl GraphPlan {
         let node = |(a, b): (&NodePlan, &NodePlan)| {
             a.id == b.id
                 && a.clip_delay == b.clip_delay
-                && a.devices == b.devices
+                && a.devices.len() == b.devices.len()
+                && a.devices.iter().zip(&b.devices).all(|(x, y)| x.delay == y.delay && x.same_processor(y))
                 && a.edges.len() == b.edges.len()
                 && a.edges.iter().zip(&b.edges).all(|(x, y)| x.same_layout(y))
         };
@@ -339,11 +405,61 @@ impl DelayLine {
     }
 }
 
-/// A device at work. `process` runs on an audio thread: no allocation, no lock.
-pub trait Processor: Send + Sync + std::fmt::Debug {
-    /// Processes in place. `side` is the side-chain, silent when there is none.
-    fn process(&mut self, io: [&mut [f32]; 2], side: [&[f32]; 2]);
+/// Where the song is, for the first sample of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Transport {
+    pub playing: bool,
+    pub rate: f64,
+    pub sample: i64,
+    /// In quarter notes, like the bar and the loop.
+    pub position: f64,
+    pub bar: f64,
+    pub cycle: Option<(f64, f64)>,
+    pub bpm: f64,
+    pub signature: (u8, u8),
 }
+
+/// A note that starts or ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoteEvent {
+    /// Sample in the block.
+    pub offset: usize,
+    pub channel: u8,
+    pub key: u8,
+    /// 1 to 127; a note that ends has its release velocity.
+    pub velocity: u8,
+    pub on: bool,
+}
+
+/// What a device gets besides its audio.
+#[derive(Debug)]
+pub struct Block<'a> {
+    /// The side-chain, `None` when the device has no source.
+    pub side: Option<[&'a [f32]; 2]>,
+    pub transport: Transport,
+    /// Notes for this block, in order.
+    pub notes: &'a [NoteEvent],
+    /// Extra outputs, to fill.
+    pub aux: &'a mut [Stereo<f32>],
+}
+
+/// A device at work. `process` runs on an audio thread: no allocation, no blocking lock. At
+/// most [`CHUNK`] samples at a time.
+pub trait Processor: Send + Sync + std::fmt::Debug {
+    fn process(&mut self, io: [&mut [f32]; 2], block: Block<'_>);
+}
+
+/// A plug-in instance that outlives the plans, owned by the interface thread.
+pub trait Hosted: Send + Sync + std::fmt::Debug {
+    /// Latency in samples.
+    fn latency(&self) -> usize;
+    /// Stereo outputs besides the main one.
+    fn extra_outputs(&self) -> usize;
+    fn processor(&self) -> Box<dyn Processor>;
+}
+
+/// The loaded plug-ins, by device.
+pub type HostedDevices = std::collections::HashMap<DeviceId, Arc<dyn Hosted>>;
 
 #[derive(Debug)]
 enum ProbeState {
@@ -353,19 +469,32 @@ enum ProbeState {
 }
 
 impl Processor for ProbeState {
-    fn process(&mut self, [l, r]: [&mut [f32]; 2], side: [&[f32]; 2]) {
+    fn process(&mut self, [l, r]: [&mut [f32]; 2], block: Block<'_>) {
+        let side = |c: usize, i: usize| block.side.map_or(0.0, |s| s[c][i]);
         for i in 0..l.len() {
             (l[i], r[i]) = match self {
                 ProbeState::Delay(d) => d.next(l[i], r[i]),
                 ProbeState::Invert => (-l[i], -r[i]),
-                ProbeState::Subtract => (l[i] - side[0][i], r[i] - side[1][i]),
+                ProbeState::Subtract => (l[i] - side(0, i), r[i] - side(1, i)),
             };
         }
     }
 }
 
-fn build(kind: &DeviceKind) -> Box<dyn Processor> {
-    Box::new(match kind {
+/// Stands in for a plug-in that is missing: the audio passes unchanged.
+#[derive(Debug)]
+struct Through;
+
+impl Processor for Through {
+    fn process(&mut self, _: [&mut [f32]; 2], _: Block<'_>) {}
+}
+
+fn build(d: &DevicePlan) -> Box<dyn Processor> {
+    if let Some(h) = &d.hosted {
+        return h.0.processor();
+    }
+    Box::new(match &d.kind {
+        DeviceKind::Plugin(_) => return Box::new(Through),
         DeviceKind::Probe(Probe::Delay(n)) => ProbeState::Delay(DelayLine::new(*n as usize)),
         DeviceKind::Probe(Probe::Invert) => ProbeState::Invert,
         DeviceKind::Probe(Probe::Subtract) => ProbeState::Subtract,
@@ -382,6 +511,7 @@ struct EdgeState {
 struct DeviceState {
     delay: DelayLine,
     processor: Box<dyn Processor>,
+    aux: Vec<Stereo<f32>>,
 }
 
 #[derive(Debug)]
@@ -458,12 +588,36 @@ pub struct Segment {
     pub song: i64,
 }
 
+/// What is rendered in one pass: up to [`CHUNK`] samples.
+#[derive(Debug, Clone, Copy)]
+pub struct Chunk {
+    pub list: [Segment; MAX_SEGMENTS],
+    pub count: usize,
+    pub frames: usize,
+    pub playing: bool,
+    /// Song position of the first sample.
+    pub song: i64,
+}
+
+impl Chunk {
+    pub fn segments(&self) -> &[Segment] {
+        &self.list[..self.count]
+    }
+}
+
+/// Moves of the position handled in one chunk; more of them make shorter chunks.
+pub const MAX_SEGMENTS: usize = 16;
+
 impl GraphState {
     /// Allocates: not for the audio thread.
     pub fn new(plan: &GraphPlan) -> GraphState {
         let edge = |delay: usize, gain: f32| EdgeState { delay: DelayLine::new(delay), gain: Ramp::new(gain) };
         let node = |n: &NodePlan| {
-            let device = |d: &DevicePlan| DeviceState { delay: DelayLine::new(d.delay), processor: build(&d.kind) };
+            let device = |d: &DevicePlan| DeviceState {
+                delay: DelayLine::new(d.delay),
+                processor: build(d),
+                aux: (0..d.extra_outputs()).map(|_| stereo()).collect(),
+            };
             RwLock::new(NodeState {
                 pre: stereo(),
                 fx: stereo(),
@@ -516,7 +670,7 @@ impl GraphState {
                 }
             }
             for (d, ds) in n.devices.iter().zip(&mut s.devices) {
-                if let Some(j) = on.devices.iter().position(|x| x.id == d.id && x.kind == d.kind) {
+                if let Some(j) = on.devices.iter().position(|x| x.same_processor(d)) {
                     std::mem::swap(&mut ds.processor, &mut o.devices[j].processor);
                     ds.delay.take_over(&mut o.devices[j].delay);
                 }
@@ -541,7 +695,8 @@ impl GraphState {
     ///
     /// The locks are never contended: the order of the levels keeps a node's writer and its
     /// readers apart. `try_*` makes that explicit, and an audio thread never waits.
-    pub fn process_node(&self, plan: &GraphPlan, i: usize, segments: &[Segment], n: usize) {
+    pub fn process_node(&self, render: &RenderPlan, i: usize, chunk: &Chunk) {
+        let (plan, segments, n) = (&render.graph, chunk.segments(), chunk.frames);
         let np = &plan.nodes[i];
         let Ok(mut guard) = self.nodes[i].try_write() else {
             debug_assert!(false, "node {i} processed twice at once");
@@ -603,22 +758,36 @@ impl GraphState {
             }
             s.fx[c][..n].copy_from_slice(&s.pre[c][..n]);
         }
-        for (k, d) in s.devices.iter_mut().enumerate() {
+        for (k, (d, dp)) in s.devices.iter_mut().zip(&np.devices).enumerate() {
             for b in &mut s.side {
                 b[..n].fill(0.0);
             }
+            let mut fed = false;
             let [l, r] = &mut s.fx;
             for f in 0..n {
                 (l[f], r[f]) = d.delay.next(l[f], r[f]);
             }
             for (e, es) in np.edges.iter().zip(&mut s.edges).filter(|(e, _)| e.kind == EdgeKind::SideChain(k)) {
                 let side = &mut s.side;
+                fed = true;
                 self.read(plan, e, es, n, |f, l, r| {
                     side[0][f] += l;
                     side[1][f] += r;
                 });
             }
-            d.processor.process([&mut l[..n], &mut r[..n]], [&s.side[0][..n], &s.side[1][..n]]);
+            if fed && dp.mix < 1.0 {
+                for f in 0..n {
+                    s.side[0][f] = s.side[0][f] * dp.mix + l[f] * (1.0 - dp.mix);
+                    s.side[1][f] = s.side[1][f] * dp.mix + r[f] * (1.0 - dp.mix);
+                }
+            }
+            let block = Block {
+                side: fed.then_some([&s.side[0][..n], &s.side[1][..n]]),
+                transport: render.transport(chunk, dp.at),
+                notes: &[],
+                aux: &mut d.aux,
+            };
+            d.processor.process([&mut l[..n], &mut r[..n]], block);
         }
         for (g, t) in s.matrix.iter_mut().zip(np.matrix) {
             g.aim(t, plan.ramp);
@@ -661,10 +830,11 @@ impl GraphState {
             debug_assert!(false, "node {} read before it is done", e.src);
             return;
         };
-        let buf = match e.tap {
-            Tap::PreFx => &src.pre,
-            Tap::PostFx => &src.fx,
-            Tap::PostMixer => &src.post,
+        let buf = match (e.aux, e.tap) {
+            (Some((d, bus)), _) => &src.devices[d].aux[bus],
+            (None, Tap::PreFx) => &src.pre,
+            (None, Tap::PostFx) => &src.fx,
+            (None, _) => &src.post,
         };
         for f in 0..n {
             let (l, r) = es.delay.next(buf[0][f], buf[1][f]);

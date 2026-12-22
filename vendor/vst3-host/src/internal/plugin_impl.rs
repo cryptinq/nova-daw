@@ -1827,10 +1827,8 @@ impl PluginImpl {
                             && set_state_result != kNotImplemented
                             && set_state_result != kResultFalse
                         {
-                            return Err(Error::PluginLoadFailed(format!(
-                                "initial controller state synchronization failed: \
-                                 {set_state_result:#x}"
-                            )));
+                            // Nova: the plugin works without it, other hosts ignore the answer.
+                            log::warn!("initial controller state synchronization failed: {set_state_result:#x}");
                         }
                     } else if get_state_result != kNotImplemented
                         && get_state_result != kResultFalse
@@ -2795,16 +2793,16 @@ impl PluginImpl {
                 let expected_active = active.get(index).copied().unwrap_or(false);
                 if supplied.active != expected_active {
                     return Err(Error::Other(format!(
-                        "{label} bus {index} activation is stale: expected {expected_active}, got {}",
-                        supplied.active
-                    )));
+                            "{label} bus {index} activation is stale: expected {expected_active}, got {}",
+                            supplied.active
+                        )));
                 }
                 let expected_channels = expected.numChannels.max(0) as usize;
                 if supplied.channels.len() != expected_channels {
                     return Err(Error::Other(format!(
-                        "{label} bus {index} channel count mismatch: expected {expected_channels}, got {}",
-                        supplied.channels.len()
-                    )));
+                            "{label} bus {index} channel count mismatch: expected {expected_channels}, got {}",
+                            supplied.channels.len()
+                        )));
                 }
             }
             Ok(())
@@ -3019,7 +3017,11 @@ impl PluginInternal for PluginImpl {
 
     fn get_all_parameters(&self) -> Result<Vec<Parameter>> {
         self.drain_deferred_controller_sync();
-        Ok(self.controller.as_ref().map(list_parameters).unwrap_or_default())
+        Ok(self
+            .controller
+            .as_ref()
+            .map(list_parameters)
+            .unwrap_or_default())
     }
 
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
@@ -3028,6 +3030,10 @@ impl PluginInternal for PluginImpl {
             Some(controller) => format_value(controller, id, normalized),
             None => Err(Error::InterfaceError("No controller available".to_string())),
         }
+    }
+
+    fn take_waiting_messages(&self) -> bool {
+        self.connection.as_ref().is_some_and(|c| c.take_waiting())
     }
 
     fn set_song_context(&mut self, bar: f64, cycle: Option<(f64, f64)>) -> Result<()> {
@@ -4627,7 +4633,11 @@ impl PluginInternal for PluginImpl {
                     Error::InterfaceError("Failed to create component state stream".into())
                 })?;
                 let result = self.component.setState(comp_ptr.as_ptr());
-                if result != kResultOk && result != kNotImplemented {
+                // Nova: a plugin that saved nothing may refuse to read nothing.
+                if result != kResultOk
+                    && result != kNotImplemented
+                    && !snapshot.component.is_empty()
+                {
                     return Err(Error::Other(format!(
                         "Failed to restore component state (setState: {result:#x})"
                     )));
@@ -5422,8 +5432,15 @@ impl ControlShared {
         if thread::current().id() != self.control_thread {
             return Err(Error::Other("not the plugin control thread".to_string()));
         }
-        let controller = self.controller.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
-        controller.as_ref().map(f).ok_or_else(|| Error::Other("the plugin is gone".to_string()))
+        let controller = self
+            .controller
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        controller
+            .as_ref()
+            .map(f)
+            .ok_or_else(|| Error::Other("the plugin is gone".to_string()))
     }
 
     pub(crate) fn parameters(&self) -> Result<Vec<Parameter>> {

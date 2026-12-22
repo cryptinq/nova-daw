@@ -322,6 +322,13 @@ struct PluginParametersInstance {
 unsafe impl Send for PluginParametersInstance {}
 unsafe impl Sync for PluginParametersInstance {}
 
+impl PluginInstance {
+    /// Latency in samples, as the plug-in declares it now (Nova addition).
+    pub fn latency(&self) -> i32 {
+        unsafe { (*self.get_effect()).initialDelay }
+    }
+}
+
 impl Drop for PluginInstance {
     fn drop(&mut self) {
         self.dispatch(plugin::OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
@@ -712,7 +719,9 @@ impl Plugin for PluginInstance {
     }
 
     fn get_editor(&mut self) -> Option<Box<dyn Editor>> {
-        if self.is_editor_active {
+        // Nova fix 7: most plug-ins without an editor say so by this flag only.
+        let flags = PluginFlags::from_bits_truncate(unsafe { (*self.get_effect()).flags });
+        if self.is_editor_active || !flags.contains(PluginFlags::HAS_EDITOR) {
             // An editor is already active, the caller should be using the active editor instead of
             // requesting for a new one.
             return None;
@@ -783,6 +792,10 @@ impl PluginParameters for PluginParametersInstance {
             &mut ptr as *mut *mut u8 as *mut c_void,
             0.0,
         );
+        // Nova fix 6: a plug-in may have nothing to give.
+        if ptr.is_null() || len <= 0 {
+            return Vec::new();
+        }
         let slice = unsafe { slice::from_raw_parts(ptr, len as usize) };
         slice.to_vec()
     }
@@ -797,6 +810,10 @@ impl PluginParameters for PluginParametersInstance {
             &mut ptr as *mut *mut u8 as *mut c_void,
             0.0,
         );
+        // Nova fix 6: a plug-in may have nothing to give.
+        if ptr.is_null() || len <= 0 {
+            return Vec::new();
+        }
         let slice = unsafe { slice::from_raw_parts(ptr, len as usize) };
         slice.to_vec()
     }

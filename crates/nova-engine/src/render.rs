@@ -6,13 +6,11 @@ use std::sync::Arc;
 
 use nova_core::time::Ticks;
 
-use crate::graph::{CHUNK, GraphState, Segment};
+use crate::graph::{CHUNK, Chunk, GraphState, MAX_SEGMENTS, Segment};
 use crate::plan::{PlanUpdate, RenderPlan};
 use crate::pool::Pool;
 
 const MAX_VOICES: usize = 8;
-/// Moves of the position handled in one chunk; more of them make shorter chunks.
-pub const MAX_SEGMENTS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
 struct Voice {
@@ -180,6 +178,7 @@ impl Renderer {
     fn process_chunk(&mut self, out: &mut [f32], channels: usize, frames: usize) -> usize {
         self.mix[..frames].fill(0.0);
         let mut segments = [Segment::default(); MAX_SEGMENTS];
+        let mut start = None;
         let mut count = 0;
         let mut done = 0;
         while done < frames && self.playing && count < MAX_SEGMENTS {
@@ -205,6 +204,7 @@ impl Renderer {
             let n = n as usize;
             self.continue_voices(done, done + n);
             self.start_clicks(done, n);
+            start.get_or_insert(pos);
             segments[count] = Segment { offset: done, n, song: pos };
             count += 1;
             self.song_sample += n as i64;
@@ -220,7 +220,9 @@ impl Renderer {
         // Stopped: the graph still runs, for the delays and the devices to empty.
         let frames = if self.playing { done } else { frames };
         let graph = &self.plan.graph;
-        self.pool.run(&self.plan, &self.state, &segments[..count], frames);
+        let chunk =
+            Chunk { list: segments, count, frames, playing: self.playing, song: start.unwrap_or(self.song_sample) };
+        self.pool.run(&self.plan, &self.state, chunk);
         let out = &mut out[..frames * channels];
         out.fill(0.0);
         self.state.write_outputs(graph, &self.mix[..frames], out, channels);
