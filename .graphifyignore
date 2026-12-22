@@ -1,0 +1,10 @@
+# Test captures and icons: nothing to learn from them.
+*.png
+*.ico
+*.icns
+# What docs/ says already, and papers of others.
+PROMPT.md
+vendor/**/*.md
+**/LICENSE*
+**/OFL.txt
+**/proptest-regressions/

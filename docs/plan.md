@@ -15,7 +15,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 8 | Warp | fait |
 | 9 | Devices natifs et racks | fait |
 | 10 | Navigateur, projets, export | fait |
-| 11 | Finitions et distribution | à faire |
+| 11 | Finitions et distribution | fait |
 
 Une phase est finie quand tous ses critères sont vérifiés par un test automatique, sauf mention « à la main ».
 
@@ -85,7 +85,7 @@ Critères :
 - Éditions aléatoires (`nova-core`, `edit::tests`, 6 000 cas) : ni chevauchement ni lecture hors du fichier, annulation et rétablissement exacts, warp et étirement compris. Sauver, recharger, sauver : fichiers identiques (`nova-project`).
 - Budget d'image (`zoom_bench`, 3 000 clips, 2560 × 1440) : p95 4,97 ms pour 6 ms. La mesure était de 3,73 ms avant la vue d'ensemble et les locators : à surveiller en phase 3.
 - Interface : décisions `0005` à `0008`, captures `arrangement`, `navigation`, `clip_view`, `clip_view_warped`.
-- Reporté, absent de l'interface : boucle de clip audio (phase 8, avec le warp) ; transposition, ajustement fin, haute qualité, analyse à l'import et réglages par défaut du fichier (phase 8) ; plein écran de la Vue Clip et palette de commandes (phase 11).
+- Reporté, absent de l'interface : boucle de clip audio (phase 8, avec le warp) ; transposition, ajustement fin, haute qualité, analyse à l'import et réglages par défaut du fichier (phase 8) ; plein écran de la Vue Clip et palette de commandes (faits en phase 11).
 
 ## Phase 3 : mixer, routing, compensation de latence
 
@@ -190,7 +190,7 @@ Critères :
 - Quatre passes, quatre take lanes, puis les gestes du comping : `four_loop_passes_make_four_take_lanes_to_comp`, capture `take_lanes_x1`.
 - Processus tué par `SIGKILL` pendant une prise : `a_killed_take_loses_less_than_a_second`.
 - Deux clips voisins ont un vrai fondu enchaîné : `neighbours_crossfade_without_a_dip`. Décision `0019`.
-- Reporté, absent de l'interface : fichiers AIFF ; warp des prises quand le tempo n'a pas changé (phase 8) ; take lanes de pistes liées (phase 11).
+- Reporté, absent de l'interface : fichiers AIFF (faits en phase 11) ; warp des prises quand le tempo n'a pas changé (phase 8) ; take lanes de pistes liées (phase 11).
 
 ## Phase 8 : warp
 
@@ -258,3 +258,18 @@ Critères :
 
 À livrer : thème clair, mappage MIDI et clavier, MIDI Tools, grooves, édition de pistes liées, réglages complets, accessibilité, installeurs (`cargo-packager` : dmg signé, installeur Windows, AppImage et deb), une heure de lecture sans coupure sur un gros projet.
 
+
+Critère mesurable : une heure de lecture sans coupure. Le reste est vérifié par les tests cités.
+
+État au 22/12/2026 (`decisions/0028` à `0033`) :
+
+- **Une heure sans coupure** (`nova-cli audio-soak --minutes 60`) : 40 pistes warpées, 16 synthés, EQ et compresseur partout, deux returns, automation, à 1 024 échantillons sous JACK. Zéro coupure, charge moyenne de 21 %. Pointe à 94 % pendant une compilation lancée à côté, 29 % sinon.
+- Réglages et thème clair : `settings_are_kept_and_dress_the_window`, `light_theme`. Le contraste de chaque texte est testé dans `theme.rs`. Prises en WAV ou AIFF : `a_take_has_its_first_and_its_last_sample`.
+- Palette et raccourcis : `the_palette_finds_and_runs_any_command`, `shortcuts_are_changed_in_the_settings`.
+- Mappage MIDI et clavier : décision `0028`. Horloge MIDI : `the_clock_follows_the_song`, `the_song_follows_a_midi_clock`.
+- MIDI Tools : `midi_tools_change_and_make_notes`. Grooves : `a_groove_moves_sounds_and_committing_it_changes_nothing`, `grooves_come_from_the_browser_and_from_clips`. Pistes liées : `linked_tracks_are_edited_together`.
+- Accessibilité : chaque contrôle a un nom, vérifié dans toutes les vues. Clips et notes sont lus et se sélectionnent : `a_screen_reader_finds_clips_and_notes`.
+- Installeurs Linux : deb et AppImage installés et ouverts dans des conteneurs Ubuntu 22.04 et 24.04 vierges. L'AppImage examine 37 plugins VST3 sur 37.
+- Windows : compilé avec MinGW, l'installeur NSIS s'installe et ouvre Nova sous Wine, les tests de tous les crates sauf l'interface y passent. Jamais essayé sur un vrai Windows.
+- macOS : le code Rust compile (`cargo check`). Le `.dmg` n'a jamais été construit : il faut un Mac, donc le workflow « Installers » de la CI, jamais lancé puisque le dépôt n'est pas poussé. Sa signature demande ton certificat Apple.
+- Reporté, absent de l'interface : timecode MIDI ; expression par note dans les MIDI Tools ; banques `.stacks` et pad Tonnetz ; éditeurs VST2, position des fenêtres de plugins et touche Espace dans ces fenêtres hors de Linux ; ouverture d'un projet depuis le Finder.

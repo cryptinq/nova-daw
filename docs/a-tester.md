@@ -149,3 +149,23 @@ Lancement : `pw-jack cargo run --release -p nova-app`. Le navigateur est à gauc
 - [ ] **Export.** Exporte Main en WAV 24 bits, réimporte-le sur une piste, inverse sa phase avec « Utility » : silence. Vérifie la mesure LUFS avec un autre outil.
 - [ ] **Projet.** Enregistre, « Collect All and Save », déplace le dossier, rouvre : rien ne manque. Renomme un sample utilisé : la barre d'état le signale, « Search Folder… » le retrouve.
 - [ ] **Geler.** `Ctrl+Alt+Shift+F` sur une piste lourde : la charge baisse. Déplace et coupe ses clips. Dégèle. `Ctrl+B` sur une sélection.
+
+## Phase 11 : finitions et distribution
+
+Lancement : `pw-jack cargo run --release -p nova-app`. Installeurs : `cargo xtask package`, fichiers dans `target/package`.
+
+- [ ] **Installer.** `sudo apt install ./target/package/nova_0.1.0_amd64.deb`. Nova est dans le menu des applications avec son icône. Double-clic sur un projet `.nova` : il s'ouvre. Puis lance l'AppImage d'un double-clic.
+- [ ] **Son des paquets.** Avec le deb puis l'AppImage : choisis JACK ou ALSA dans les réglages, joue un morceau, ouvre un plugin.
+- [ ] **CI et autres systèmes.** Pousse le dépôt, lance « Installers » dans l'onglet Actions, récupère le `.dmg` et le `.exe`. Installe-les sur un vrai Mac et un vrai Windows : son, plugin VST3 et sa fenêtre, enregistrement d'un micro (macOS doit demander l'accès).
+- [ ] **Signature.** Pour un `.dmg` signé et notarisé, ajoute au dépôt les secrets `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_PASSWORD` et `APPLE_TEAM_ID`. Sans eux, macOS avertit à la première ouverture. Windows avertit aussi tant que l'installeur n'est pas signé.
+- [ ] **Réglages.** Thème clair, taille de l'interface, animations : tout revient au lancement suivant. Travaille dix minutes en thème clair : note ce qui se lit mal.
+- [ ] **Palette et raccourcis.** `Ctrl+Shift+P`, tape une action. Change un raccourci dans les réglages, vérifie-le, rétablis-le.
+- [ ] **Prises en AIFF.** « File Type » AIFF, enregistre, relis le fichier dans un autre logiciel.
+- [ ] **Mappage MIDI.** `Ctrl+M`, clique un fader, bouge un bouton du contrôleur. Essaie un encodeur relatif et chaque mode de reprise. Les voyants du contrôleur suivent si « Remote » est actif en sortie.
+- [ ] **Mappage clavier.** `Ctrl+K`, clique un bouton, tape une lettre.
+- [ ] **Horloge MIDI.** Envoie-la à une boîte à rythmes : elle reste calée cinq minutes. Puis « External Sync » : Nova suit la machine, départs et arrêts compris.
+- [ ] **MIDI Tools.** Onglets « Transform » et « Generate » d'un clip MIDI. Chaque outil à l'oreille, avec et sans « Auto Apply ».
+- [ ] **Grooves.** `Ctrl+Alt+6`, glisse une boucle audio sur le pool pour en extraire le groove, applique-le à un clip MIDI, règle « Timing » et la quantité globale. « Commit » ne change rien au son.
+- [ ] **Pistes liées.** Sélectionne deux pistes, clic droit, « Link Tracks ». Déplace, coupe, compe et arme : les deux suivent.
+- [ ] **Lecteur d'écran.** Active Orca : parcours la barre de contrôle, les en-têtes, les clips et les notes. Note ce qui est muet ou confus.
+- [ ] **Longue séance.** Une heure de vrai travail sur un de tes morceaux, plugins ouverts.
