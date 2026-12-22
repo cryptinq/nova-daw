@@ -1,0 +1,15 @@
+[package]
+name = "spike-audio"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cpal = { version = "0.18", features = ["jack"] }
+rtrb = "0.4"
+assert_no_alloc = "1.1"
+
+[workspace]
+
+[profile.dev]
+opt-level = 2
