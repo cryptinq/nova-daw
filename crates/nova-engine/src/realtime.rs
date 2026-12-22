@@ -7,15 +7,17 @@ use std::time::{Duration, Instant};
 
 use nova_core::time::Ticks;
 
-use crate::capture::Entry;
+use crate::capture::{Entry, Packet};
 use crate::live::{LiveEvent, OutEvent};
 use crate::plan::PlanUpdate;
-use crate::render::{Renderer, Status};
+use crate::render::{InputPeaks, Renderer, Status};
 
 const QUEUE: usize = 256;
 const MIDI_QUEUE: usize = 4_096;
 /// Minutes of playing: a hidden window reads nothing.
 const LOG_QUEUE: usize = 65_536;
+/// Seconds of a few tracks, for a disk that stalls.
+const TAPE_QUEUE: usize = 16_384;
 
 #[derive(Debug)]
 pub enum Command {
@@ -65,6 +67,8 @@ pub struct AudioEngine {
     log: rtrb::Producer<Entry>,
     /// Time between the start of a callback and its first sample being heard.
     pub output_latency: Duration,
+    /// From the sound that comes in to the sound that goes out in the same frame, in samples.
+    pub input_lag: i64,
 }
 
 pub struct EngineHandle {
@@ -74,6 +78,8 @@ pub struct EngineHandle {
     log: rtrb::Consumer<Entry>,
     /// For whoever reads the MIDI ports.
     midi: Option<(rtrb::Producer<LiveEvent>, rtrb::Consumer<OutEvent>)>,
+    tape: Option<rtrb::Consumer<Packet>>,
+    inputs: std::sync::Arc<InputPeaks>,
 }
 
 impl std::fmt::Debug for EngineHandle {
@@ -89,10 +95,14 @@ pub fn engine(plan: PlanUpdate) -> (AudioEngine, EngineHandle) {
     let (lp, lc) = rtrb::RingBuffer::new(MIDI_QUEUE);
     let (op, oc) = rtrb::RingBuffer::new(MIDI_QUEUE);
     let (gp, gc) = rtrb::RingBuffer::new(LOG_QUEUE);
+    let (tp, tc) = rtrb::RingBuffer::new(TAPE_QUEUE);
+    let mut renderer = Renderer::new(plan);
+    renderer.set_tape(tp);
+    let inputs = renderer.input_peaks();
     let (si, so) = triple_buffer::triple_buffer(&Status::default());
     (
         AudioEngine {
-            renderer: Renderer::new(plan),
+            renderer,
             commands: cc,
             retired: rp,
             status: si,
@@ -100,14 +110,20 @@ pub fn engine(plan: PlanUpdate) -> (AudioEngine, EngineHandle) {
             midi_out: op,
             log: gp,
             output_latency: Duration::ZERO,
+            input_lag: 0,
         },
-        EngineHandle { commands: cp, retired: rc, status: so, log: gc, midi: Some((lp, oc)) },
+        EngineHandle { commands: cp, retired: rc, status: so, log: gc, midi: Some((lp, oc)), tape: Some(tc), inputs },
     )
 }
 
 impl AudioEngine {
     /// The audio callback body. No allocation, no lock, no free.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
+        self.process_duplex(&[], 0, out, channels);
+    }
+
+    /// The same with what the device takes in.
+    pub fn process_duplex(&mut self, input: &[f32], inputs: usize, out: &mut [f32], channels: usize) {
         let now = Instant::now();
         let frames = out.len() / channels.max(1);
         let rate = f64::from(self.renderer.plan().rate);
@@ -131,7 +147,8 @@ impl AudioEngine {
             let frame = (frames as f64 - age).max(0.0) as usize;
             self.renderer.play_live(frame.min(frames.saturating_sub(1)), e);
         }
-        self.renderer.process(out, channels);
+        self.renderer.input_lag = self.input_lag;
+        self.renderer.process_duplex(input, inputs, out, channels);
         let log = &mut self.log;
         self.renderer.drain_log(|e| log.push(e).is_ok());
         let late = self.renderer.plan().graph.latency;
@@ -168,6 +185,15 @@ impl EngineHandle {
     /// The live notes to give, and those to send to the ports. Once per engine.
     pub fn take_midi(&mut self) -> Option<(rtrb::Producer<LiveEvent>, rtrb::Consumer<OutEvent>)> {
         self.midi.take()
+    }
+
+    /// The sound of the armed tracks, for the files. Once per engine.
+    pub fn take_tape(&mut self) -> Option<rtrb::Consumer<Packet>> {
+        self.tape.take()
+    }
+
+    pub fn input_peaks(&self) -> std::sync::Arc<InputPeaks> {
+        self.inputs.clone()
     }
 
     /// Latest status from the audio thread.

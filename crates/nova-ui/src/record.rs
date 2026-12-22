@@ -4,16 +4,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nova_core::arrangement::{PlacementId, TrackId, TrackKind};
+use nova_core::arrangement::{Asset, PlacementId, TrackId, TrackKind};
 use nova_core::clip_envelope::{ClipParam, Moves};
 use nova_core::edit;
 use nova_core::mixer::Monitor;
 use nova_core::notes::{Note, NoteId};
 use nova_core::project::{CountIn, Project, TickRange};
-use nova_core::record::{self, Recorded, Take};
+use nova_core::record::{self, Recorded, Sound, Take};
 use nova_core::time::{TempoMap, Ticks};
 use nova_engine::capture::{Log, Pass, Played};
 use nova_engine::realtime::Command;
+use nova_io::tape::{Reel, Setup};
 
 use crate::app::Nova;
 use crate::arrange::Selection;
@@ -46,7 +47,14 @@ pub struct Recorder {
     /// Notes put by step recording for the keys still held: when the key was pressed, and the
     /// note.
     steps: Vec<(i64, u8, PlacementId, NoteId)>,
+    /// Files of the take, as far as they are written.
+    reels: Vec<Reel>,
+    /// The end was seen then: the files should follow.
+    ended: Option<std::time::Instant>,
 }
+
+/// The files are waited for this long.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Default for Recorder {
     fn default() -> Self {
@@ -60,6 +68,8 @@ impl Default for Recorder {
             now: 0,
             rate: 48_000,
             steps: Vec::new(),
+            reels: Vec::new(),
+            ended: None,
         }
     }
 }
@@ -105,7 +115,7 @@ pub fn toggle(nova: &mut Nova, other: bool) {
         nova.audio.send(Command::Record(false));
         return;
     }
-    if !nova.automation.arm && !nova.project().tracks.iter().any(|t| t.kind == TrackKind::Midi && t.mixer.arm) {
+    if !nova.automation.arm && !nova.project().tracks.iter().any(|t| t.kind.has_clips() && t.mixer.arm) {
         nova.view.message = s::NOTHING_ARMED.to_owned();
     }
     nova.audio.send(Command::Record(true));
@@ -121,8 +131,8 @@ fn tick(r: &Recorder, p: &Project, parts: &[Pass], clock: i64) -> Ticks {
     r.tempo(x.tempo, p).ticks_at_seconds(((x.song + clock - x.clock) as f64 + 0.5) / f64::from(r.rate))
 }
 
-/// The takes of a track so far, in song time.
-fn takes(p: &Project, r: &Recorder, track: TrackId) -> Vec<Take> {
+/// The passes of the take in song time, each with its parts.
+fn passes(p: &Project, r: &Recorder) -> Vec<(TickRange, Vec<Pass>)> {
     let (a, b) = p.punch_range();
     // Each pass, cut where the tempo changed.
     let mut passes: Vec<(TickRange, Vec<Pass>)> = Vec::new();
@@ -151,6 +161,38 @@ fn takes(p: &Project, r: &Recorder, track: TrackId) -> Vec<Take> {
             _ => passes.push((range, vec![pass])),
         }
     }
+    passes
+}
+
+/// The files of a track, cut to the passes.
+fn recordings(p: &mut Project, r: &Recorder, track: TrackId, passes: &[(TickRange, Vec<Pass>)]) -> Vec<Sound> {
+    let mut out = Vec::new();
+    for (range, parts) in passes {
+        let (first, last) = (parts[0].clock, parts[parts.len() - 1].end());
+        for reel in r.reels.iter().filter(|x| x.track == track && x.frames > 0) {
+            // Clocks of the song that the file covers.
+            let from = reel.clock - reel.late;
+            let (a, b) = (first.max(from), last.min(from + reel.frames));
+            if a >= b {
+                continue;
+            }
+            let start = if a == first { range.start } else { tick(r, p, parts, a) };
+            let end = if b == last { range.end() } else { tick(r, p, parts, b) };
+            // Where the tempo changed: the sound was played at the one before, then at the next.
+            let joints = parts[1..].iter().filter(|x| x.clock > a && x.clock < b);
+            let joints = joints.map(|x| (tick(r, p, parts, x.clock), x.clock - from)).collect();
+            let path = reel.path.to_string_lossy().into_owned();
+            let asset = Asset { path, rate: reel.rate, channels: reel.channels, frames: reel.frames };
+            let name = reel.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let asset = edit::add_asset(p, asset);
+            out.push(Sound { range: TickRange::new(start, end), asset, frame: a - from, joints, end: b - from, name });
+        }
+    }
+    out
+}
+
+/// The takes of a MIDI track so far.
+fn takes(p: &Project, r: &Recorder, track: TrackId, passes: &[(TickRange, Vec<Pass>)]) -> Vec<Take> {
     let one = |(i, (range, parts)): (usize, &(TickRange, Vec<Pass>))| {
         let (from, to) = (parts[0].clock, parts[parts.len() - 1].end());
         let notes = r.log.notes_of(track, from, to, i == 0).map(|(n, from, to)| {
@@ -179,18 +221,35 @@ fn before(r: &Recorder, track: TrackId, from: i64, moves: &mut [Moves]) {
     }
 }
 
+/// Writes the take; tells which clips are new, with their new notes.
 fn write(p: &mut Project, r: &Recorder) -> Vec<Recorded> {
-    let takes: Vec<(TrackId, Vec<Take>)> = r.tracks.iter().map(|t| (*t, takes(p, r, *t))).collect();
-    takes.iter().flat_map(|(t, takes)| record::write(p, *t, takes)).collect()
+    let passes = passes(p, r);
+    let mut out = Vec::new();
+    for t in &r.tracks {
+        if p.track(*t).is_some_and(|t| t.kind == TrackKind::Midi) {
+            let takes = takes(p, r, *t, &passes);
+            out.extend(record::write(p, *t, &takes));
+        } else {
+            let sounds = recordings(p, r, *t, &passes);
+            out.extend(record::write_audio(p, *t, &sounds).into_iter().map(|id| (id, Vec::new())));
+        }
+    }
+    out
 }
 
 /// Puts the take in the document. Its quantization can be undone alone.
 fn finish(nova: &mut Nova) {
+    nova.recorder.reels = nova.audio.reels();
+    nova.media.live.clear();
+    let lost: i64 = nova.recorder.reels.iter().map(|r| r.missing).sum();
+    if lost > 0 {
+        nova.view.message = s::lost_samples(lost);
+    }
     let r = std::mem::take(&mut nova.recorder);
     let mut made = Vec::new();
     nova.history.edit(s::UNDO_RECORD, |p| made = write(p, &r));
     nova.history.edit(s::UNDO_RECORD_QUANTIZATION, |p| record::quantize(p, &made));
-    nova.recorder = Recorder { preview: None, tracks: Vec::new(), ending: false, ..r };
+    nova.recorder = Recorder { preview: None, tracks: Vec::new(), reels: Vec::new(), ending: false, ended: None, ..r };
     nova.recorder.log.take = None;
     if !made.is_empty() {
         nova.arrange.selection = Selection::Clips(made.iter().map(|m| m.0).collect());
@@ -201,6 +260,9 @@ fn finish(nova: &mut Nova) {
 pub fn engine_replaced(nova: &mut Nova) {
     if nova.recorder.log.take.is_some() {
         finish(nova);
+    } else {
+        // Files of a take that is already in the document: their clocks mean nothing now.
+        drop(nova.audio.reels());
     }
     nova.recorder.log = Log::default();
     nova.recorder.steps.clear();
@@ -212,8 +274,26 @@ pub fn update(nova: &mut Nova) {
         while let Some(e) = nova.audio.next_logged() {
             nova.recorder.log.push(e);
         }
-        finish(nova);
+        // The files end a little later than the notes.
+        let since = *nova.recorder.ended.get_or_insert_with(std::time::Instant::now);
+        let end = nova.recorder.log.take.and_then(|t| t.1);
+        let sound = |t: &TrackId| nova.project().track(*t).is_some_and(|t| t.kind == TrackKind::Audio);
+        let complete = nova.audio.take_ended() == end || !nova.recorder.tracks.iter().any(sound);
+        if complete || since.elapsed() > PATIENCE {
+            finish(nova);
+        }
         return;
+    }
+    let names = nova.project().tracks.iter().filter(|t| t.kind == TrackKind::Audio);
+    let setup = Setup {
+        dir: crate::commands::recorded_dir(nova),
+        bits: nova.view.bits,
+        names: names.map(|t| (t.id, t.name.clone())).collect(),
+    };
+    let error = (nova.view.driver_error * nova.status.rate as f32 / 1e3).round() as i32;
+    nova.audio.set_recording(&setup, error);
+    if let Some(e) = nova.audio.tape_error() {
+        nova.view.message = e;
     }
     let r = &mut nova.recorder;
     while let Some(e) = nova.audio.next_logged() {
@@ -221,14 +301,19 @@ pub fn update(nova: &mut Nova) {
     }
     (r.now, r.rate) = (nova.status.clock - nova.status.late, nova.status.rate.max(1));
     let Some((_, end)) = r.log.take else { return };
-    for t in nova.history.project().tracks.iter().filter(|t| t.kind == TrackKind::Midi && t.mixer.arm) {
+    for t in nova.history.project().tracks.iter().filter(|t| t.kind.has_clips() && t.mixer.arm) {
         if !r.tracks.contains(&t.id) {
             r.tracks.push(t.id);
         }
     }
     r.ending = end.is_some();
+    r.reels = nova.audio.reels();
     let mut p = nova.history.project().clone();
     write(&mut p, r);
+    // The files are in the preview under the numbers it gave them.
+    let id = |path: &str| p.assets.iter().find(|a| a.1.path == path).map(|a| *a.0);
+    let peaks = r.reels.iter().filter_map(|r| Some((id(&r.path.to_string_lossy())?, r.peaks.clone())));
+    nova.media.live = peaks.collect();
     r.preview = Some(Arc::new(p));
 }
 

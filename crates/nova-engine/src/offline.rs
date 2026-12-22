@@ -1487,4 +1487,119 @@ mod tests {
         assert_eq!(late[0].0, 36_000);
         assert!((i32::from(late[0].1) - 4_096).abs() < 12);
     }
+
+    /// Runs a take on a device that gives back what it plays `ROUND_TRIP` samples later, and
+    /// tells where in the song each track heard its loudest samples, with their level.
+    fn loopback(p: &Project, library: &Library, song: i64) -> Vec<(TrackId, i64, [f32; 2])> {
+        use crate::capture::{Log, Packed};
+        const ROUND_TRIP: usize = 700;
+        let plan = PlanUpdate::fresh(RenderPlan::compile_with(p, 48_000, library, RenderOptions::default()));
+        let (mut engine, mut handle) = crate::realtime::engine(plan);
+        engine.input_lag = ROUND_TRIP as i64;
+        let mut tape = handle.take_tape().unwrap();
+        handle.send(crate::realtime::Command::Record(true));
+        handle.send(crate::realtime::Command::Play(Ticks::ZERO));
+        let mut played = vec![0.0f32; 2 * ROUND_TRIP];
+        let mut out: Vec<(TrackId, i64, [f32; 2])> = Vec::new();
+        let mut log = Log::default();
+        for n in [256, 1_024, 37, 512].into_iter().cycle().take(120) {
+            let input: Vec<f32> = played[played.len() - 2 * ROUND_TRIP..].iter().copied().take(2 * n).collect();
+            // Blocks longer than the trip would hear themselves.
+            let n = input.len() / 2;
+            let mut buf = vec![0.0f32; 2 * n];
+            engine.process_duplex(&input, 2, &mut buf, 2);
+            played.extend(&buf);
+            while let Some(e) = handle.next_logged() {
+                log.push(e);
+            }
+            while let Ok(k) = tape.pop() {
+                let Packed::Sound { track, late, .. } = k.what else { continue };
+                for (i, x) in k.frames[..k.n].iter().enumerate() {
+                    let Some((at, _)) = log.song_at(k.clock + i as i64 - late).filter(|a| a.0 < song) else { continue };
+                    match out.iter_mut().find(|o| o.0 == track) {
+                        Some(o) if o.2[0].abs() >= x[0].abs() => {}
+                        Some(o) => *o = (track, at, *x),
+                        None => out.push((track, at, *x)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn what_comes_back_is_recorded_where_it_was_played() {
+        const AT: i64 = 9_000;
+        let (mut p, mut library, t) = clip_project(20_000);
+        let mut data =
+            crate::audio_data::AudioData { rate: 48_000, frames: 20_000, channels: vec![vec![0.0; 20_000]; 2] };
+        (data.channels[0][AT as usize], data.channels[1][AT as usize]) = (0.8, 0.4);
+        library.files.values_mut().for_each(|f| *f = std::sync::Arc::new(data.clone()));
+        let song = p.tempo.sample_at(p.track(t).unwrap().clips[0].start, 48_000) + AT;
+        // Something late in the song: all of it comes out later.
+        let slow = add_track(&mut p, TrackKind::Audio, None);
+        insert(&mut p, slow, Probe::Delay(333), None);
+        let mut armed = |input: Input, monitor: Monitor| {
+            let id = add_track(&mut p, TrackKind::Audio, None);
+            let t = track_mut(&mut p, id).unwrap();
+            (t.routing.input, t.routing.monitor, t.mixer.arm) = (input, monitor, true);
+            // Heard nowhere: the test listens to the takes.
+            t.routing.output = Output::SendsOnly;
+            id
+        };
+        let ids = [
+            armed(Input::External { first: 0, stereo: true }, Monitor::Off),
+            armed(Input::External { first: 1, stereo: false }, Monitor::Off),
+            armed(Input::Track { track: t, tap: Tap::PreFx }, Monitor::Off),
+            armed(Input::Track { track: t, tap: Tap::PostMixer }, Monitor::Off),
+            armed(Input::Main, Monitor::Off),
+        ];
+        let kept = armed(Input::External { first: 0, stereo: true }, Monitor::In);
+        let heard = loopback(&p, &library, song + 5_000);
+        let of = |id: TrackId| *heard.iter().find(|h| h.0 == id).unwrap();
+        for (id, level) in ids.into_iter().zip([[0.8, 0.4], [0.4, 0.4], [0.8, 0.4], [0.8, 0.4], [0.8, 0.4]]) {
+            assert_eq!(of(id), (id, song, level));
+        }
+        // As late as it was heard: the way through the device, and what waits for the slow track.
+        assert_eq!(of(kept), (kept, song + 700 + 333, [0.8, 0.4]));
+    }
+
+    #[test]
+    fn a_track_that_resamples_is_silent_meanwhile() {
+        let (mut p, library, t) = clip_project(48_000);
+        let r = &mut track_mut(&mut p, t).unwrap();
+        (r.routing.input, r.mixer.arm) = (Input::Main, true);
+        let (mut r, _) = live(&p, &library);
+        r.play(p.track(t).unwrap().clips[0].start);
+        let mut out = vec![0.0f32; 2 * 4_800];
+        r.process(&mut out, 2);
+        assert!(out.iter().any(|x| x.abs() > 0.1));
+        r.record(true);
+        r.process(&mut out, 2);
+        r.process(&mut out, 2);
+        assert!(out.iter().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn the_device_is_heard_when_it_is_monitored() {
+        let mut p = Project::default();
+        let t = add_track(&mut p, TrackKind::Audio, None);
+        track_mut(&mut p, t).unwrap().routing.input = Input::External { first: 1, stereo: false };
+        let input: Vec<f32> = (0..2_000).flat_map(|_| [0.0, 0.5]).collect();
+        for (monitor, arm, level) in [
+            (Monitor::Off, true, 0.0),
+            (Monitor::Auto, false, 0.0),
+            (Monitor::Auto, true, 0.5),
+            (Monitor::In, false, 0.5),
+        ] {
+            let x = track_mut(&mut p, t).unwrap();
+            (x.routing.monitor, x.mixer.arm) = (monitor, arm);
+            let (mut r, _) = live(&p, &Library::default());
+            let peaks = r.input_peaks();
+            let mut out = vec![0.0f32; 2 * 2_000];
+            r.process_duplex(&input, 2, &mut out, 2);
+            assert_eq!([out[3_998], out[3_999]], [level; 2], "{monitor:?} {arm}");
+            assert_eq!([peaks.take(0), peaks.take(1), peaks.take(1)], [0.0, 0.5, 0.0]);
+        }
+    }
 }

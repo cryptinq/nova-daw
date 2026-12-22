@@ -14,7 +14,7 @@ use nova_core::arrangement::{DeviceId, DeviceKind, Probe, TrackId, TrackKind};
 use nova_core::automation::ParamId;
 use nova_core::clip_envelope::ClipParam;
 use nova_core::midi::Message;
-use nova_core::mixer::{self, EdgeKind, MidiSource, MidiTarget, Monitor, Output, Tap, db_gain};
+use nova_core::mixer::{self, EdgeKind, Input, MidiSource, MidiTarget, Monitor, Output, Tap, db_gain};
 use nova_core::project::Project;
 
 use crate::automation::{Curve, Curves, MixerMoves, Moving, POINTS_PER_CHUNK, ParamPoint, STEP, follow, send_gain};
@@ -173,6 +173,10 @@ pub struct NodePlan {
     pub clips_on: bool,
     pub monitor: Monitor,
     pub arm: bool,
+    /// Device channels it listens to.
+    pub external: Option<(u16, bool)>,
+    /// Records Main: silent meanwhile.
+    pub resamples: bool,
     /// Volume, pan and activator.
     pub matrix: [f32; 4],
     /// The same when they are automated, and how late the song is there.
@@ -201,8 +205,37 @@ pub struct OutPlan {
     pub gain: f32,
 }
 
+/// Something to record from: a place on a track, and how long it waits for the others.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakeSource {
+    pub src: usize,
+    pub tap: Tap,
+    aux: Option<(usize, usize)>,
+    pub delay: usize,
+}
+
+/// What an armed audio track records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakePlan {
+    pub track: TrackId,
+    pub external: Option<(u16, bool)>,
+    pub sources: Vec<TakeSource>,
+    /// How late the song is where the sound is taken; `None`: as late as the musician heard it.
+    pub late: Option<usize>,
+}
+
+impl TakePlan {
+    pub fn mono(&self) -> bool {
+        self.sources.is_empty() && matches!(self.external, Some((_, false)))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GraphPlan {
+    /// Armed audio tracks.
+    pub takes: Vec<TakePlan>,
+    /// Channels of the device that are listened to.
+    pub inputs: usize,
     pub nodes: Vec<NodePlan>,
     /// Nodes in the order they can be processed; those of one level do not depend on each other.
     pub order: Vec<usize>,
@@ -419,7 +452,15 @@ impl GraphPlan {
                 heard,
                 clips_on: heard && t.routing.monitor != Monitor::In,
                 monitor: t.routing.monitor,
-                arm: t.mixer.arm,
+                arm: t.mixer.arm
+                    && (t.kind == TrackKind::Midi
+                        || t.routing.input != Input::None
+                        || tracks.iter().any(|o| o.routing.output == Output::Track(t.id))),
+                external: match t.routing.input {
+                    Input::External { first, stereo } if t.kind == TrackKind::Audio => Some((first, stereo)),
+                    _ => None,
+                },
+                resamples: t.kind == TrackKind::Audio && t.routing.input == Input::Main,
                 matrix: t.mixer.pan.matrix().map(|g| g * volume),
                 moves: MixerMoves::compile(t, curves),
                 out_at: at.max(0) as usize,
@@ -427,6 +468,49 @@ impl GraphPlan {
             before[v] = start;
             after[v] = at;
         }
+
+        // Taken once the whole graph is done: a take depends on no order.
+        let armed = tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Audio && t.mixer.arm);
+        let take = |(v, t): (usize, &&Arc<nova_core::arrangement::Track>)| -> Option<TakePlan> {
+            let place = |src: usize, tap: Tap| {
+                let (aux, at) = match tap {
+                    Tap::PreFx => (None, before[src]),
+                    Tap::Aux { device, bus } => {
+                        let (k, at) = *aux_at.get(&device)?;
+                        let n = nodes[src].as_ref()?.devices[k].extra_outputs();
+                        (Some((k, (bus as usize).checked_sub(1).filter(|b| *b < n)?)), at)
+                    }
+                    _ => (None, after[src]),
+                };
+                Some((src, tap, aux, at - shift(src, tap, EdgeKind::Input)))
+            };
+            let chosen = match t.routing.input {
+                Input::Track { track, tap } => node(track).and_then(|i| place(i, tap)),
+                Input::Main => node(p.main.id).and_then(|i| place(i, Tap::PostMixer)),
+                _ => None,
+            };
+            let sent = (0..tracks.len()).filter(|&i| tracks[i].routing.output == Output::Track(t.id));
+            let found: Vec<_> = chosen.into_iter().chain(sent.filter_map(|i| place(i, Tap::PostMixer))).collect();
+            let external = nodes[v].as_ref()?.external;
+            if external.is_none() && found.is_empty() {
+                return None;
+            }
+            let keeps = t.routing.keep_latency && t.routing.monitor != Monitor::Off;
+            // With the input of the device, others are recorded as they are heard with it.
+            let least = if external.is_some() { before[v] } else { 0 };
+            let late = found.iter().map(|f| f.3).fold(least, i64::max);
+            let source =
+                |(src, tap, aux, at): (usize, Tap, _, i64)| TakeSource { src, tap, aux, delay: (late - at) as usize };
+            Some(TakePlan {
+                track: t.id,
+                late: (external.is_none() || keeps || !found.is_empty()).then_some(late as usize),
+                external,
+                sources: found.into_iter().map(source).collect(),
+            })
+        };
+        let takes: Vec<TakePlan> = armed.filter_map(take).collect();
+        let listened = nodes.iter().flatten().filter_map(|n| n.external);
+        let inputs = listened.map(|(first, stereo)| first as usize + if stereo { 2 } else { 1 }).max().unwrap_or(0);
 
         let mut outs: Vec<(OutPlan, i64)> = Vec::new();
         for (i, t) in tracks.iter().enumerate() {
@@ -442,6 +526,8 @@ impl GraphPlan {
         }
         let latency = outs.iter().map(|(_, at)| *at).fold(0, i64::max);
         GraphPlan {
+            takes,
+            inputs,
             nodes: nodes.into_iter().flatten().collect(),
             order,
             levels: ends,
@@ -466,6 +552,9 @@ impl GraphPlan {
                 && a.edges.iter().zip(&b.edges).all(|(x, y)| x.same_layout(y))
         };
         self.nodes.len() == o.nodes.len()
+            && self.inputs == o.inputs
+            && self.takes.len() == o.takes.len()
+            && self.takes.iter().zip(&o.takes).all(|(a, b)| a.track == b.track && a.sources == b.sources)
             && self.latency == o.latency
             && self.outs.len() == o.outs.len()
             && self.outs.iter().zip(&o.outs).all(|(a, b)| (a.src, a.delay) == (b.src, b.delay))
@@ -699,6 +788,7 @@ struct NodeState {
     devices: Vec<DeviceState>,
     clip_delay: DelayLine,
     clip_gain: Ramp,
+    external_gain: Ramp,
     input_gain: Ramp,
     matrix: [Ramp; 4],
     mean_square: [f32; 2],
@@ -778,6 +868,10 @@ pub struct GraphState {
     chains: Vec<ChainMeters>,
     /// What is played during the coming chunk, by sample.
     live: RwLock<Vec<(usize, LiveEvent)>>,
+    /// Channels of the device, for the coming chunk.
+    device_in: RwLock<Vec<Vec<f32>>>,
+    /// Waits of the sources of each take.
+    takes: RwLock<Vec<Vec<DelayLine>>>,
 }
 
 /// Part of a chunk that plays in one piece: `n` samples at `offset`, from `song` in the song.
@@ -889,6 +983,7 @@ impl GraphState {
                 devices: n.devices.iter().map(device).collect(),
                 clip_delay: DelayLine::new(n.clip_delay),
                 clip_gain: Ramp::new(if n.own_sound() { 1.0 } else { 0.0 }),
+                external_gain: Ramp::new(if n.heard { 1.0 } else { 0.0 }),
                 input_gain: Ramp::new(if n.monitor == Monitor::In || n.arm { 1.0 } else { 0.0 }),
                 matrix: n.matrix.map(|g| if n.moves.is_some() { Ramp::unset() } else { Ramp::new(g) }),
                 mean_square: [0.0; 2],
@@ -900,7 +995,10 @@ impl GraphState {
                 late_notes: NoteDelay::default(),
             })
         };
+        let waits = |t: &TakePlan| t.sources.iter().map(|s| DelayLine::new(s.delay)).collect();
         GraphState {
+            device_in: RwLock::new(vec![vec![0.0; CHUNK]; plan.inputs]),
+            takes: RwLock::new(plan.takes.iter().map(waits).collect()),
             live: RwLock::new(Vec::with_capacity(MAX_EVENTS + SPARE)),
             nodes: plan.nodes.iter().map(node).collect(),
             outs: RwLock::new(OutState {
@@ -961,12 +1059,19 @@ impl GraphState {
             }
             s.clip_delay.take_over(&mut o.clip_delay);
             (s.clip_gain, s.input_gain, s.matrix) = (o.clip_gain, o.input_gain, o.matrix);
+            s.external_gain = o.external_gain;
             s.mean_square = o.mean_square;
             std::mem::swap(&mut s.player, &mut o.player);
             std::mem::swap(&mut s.keys, &mut o.keys);
             std::mem::swap(&mut s.taken, &mut o.taken);
             std::mem::swap(&mut s.fed, &mut o.fed);
             std::mem::swap(&mut s.late_notes, &mut o.late_notes);
+        }
+        if let (Ok(mut s), Ok(mut o)) = (self.takes.try_write(), old.takes.try_write()) {
+            for (t, waits) in plan.takes.iter().zip(s.iter_mut()) {
+                let Some(j) = old_plan.takes.iter().position(|x| x.track == t.track) else { continue };
+                waits.iter_mut().zip(&mut o[j]).for_each(|(a, b)| a.take_over(b));
+            }
         }
         if let (Ok(mut s), Ok(mut o)) = (self.outs.try_write(), old.outs.try_write()) {
             s.click.take_over(&mut o.click);
@@ -1012,6 +1117,19 @@ impl GraphState {
                 into[1][f] += r as f64;
             });
         }
+        if let Some((first, stereo)) = np.external.filter(|_| np.monitor != Monitor::Off)
+            && let Ok(device) = self.device_in.try_read()
+        {
+            monitored = true;
+            s.external_gain.aim(if np.heard { 1.0 } else { 0.0 }, plan.ramp);
+            let first = first as usize;
+            let second = if stereo { first + 1 } else { first };
+            for f in 0..n {
+                let g = s.external_gain.next();
+                s.input[0][f] += (device[first][f] * g) as f64;
+                s.input[1][f] += (device[second][f] * g) as f64;
+            }
+        }
         // The track's own clips, late by as much as its inputs.
         s.busy[..n].fill(false);
         let kept = |song: i64| np.clips_on && !(np.arm && chunk.replace && chunk.records(song));
@@ -1025,13 +1143,17 @@ impl GraphState {
             self.meters[i].1.notes.fetch_max(v as u32, Relaxed);
         }
         let instrument = np.instrument();
-        s.clip_gain.aim(if np.own_sound() { 1.0 } else { 0.0 }, plan.ramp);
+        let silent = np.resamples && np.arm && chunk.recorded.is_some();
+        s.clip_gain.aim(if np.own_sound() && !silent { 1.0 } else { 0.0 }, plan.ramp);
         let has_clips = instrument.is_none() && (!np.events.is_empty() || np.clip_delay > 0);
         if has_clips {
             let [l, r] = &mut s.fx;
             l[..n].fill(0.0);
             r[..n].fill(0.0);
-            render_events(&np.events, np.gain.as_ref(), segments, l, r, &mut s.busy);
+            // What is recorded replaces what is there.
+            for g in segments.iter().filter(|g| !(np.arm && chunk.records(g.song))) {
+                render_events(&np.events, np.gain.as_ref(), std::slice::from_ref(g), l, r, &mut s.busy);
+            }
             for f in 0..n {
                 let (l, r) = s.clip_delay.next(l[f], r[f]);
                 let g = s.clip_gain.next();
@@ -1250,6 +1372,43 @@ impl GraphState {
         let same = |e: &EdgePlan, id: TrackId, c: u8| e.kind == EdgeKind::Feed(k, c) && e.src_id == id && e.gain > 0.0;
         let gone = |id: TrackId, c: u8| !np.edges.iter().any(|e| same(e, id, c));
         held.release(gone, |_, channel, message| to.push(MidiEvent { offset: 0, channel, message }, 0));
+    }
+
+    /// Sets what the device gives during the coming chunk, interleaved.
+    pub fn set_input(&self, input: &[f32], channels: usize, frames: usize) {
+        let Ok(mut device) = self.device_in.try_write() else { return };
+        for (c, to) in device.iter_mut().enumerate() {
+            if c < channels {
+                to.iter_mut().zip(input[c..].iter().step_by(channels)).take(frames).for_each(|(t, x)| *t = *x);
+            } else {
+                to[..frames].fill(0.0);
+            }
+        }
+    }
+
+    /// What the armed tracks take in during the last chunk, one sample after the other.
+    pub fn take(&self, plan: &GraphPlan, frames: usize, mut to: impl FnMut(&TakePlan, usize, [f32; 2])) {
+        let (Ok(mut waits), Ok(device)) = (self.takes.try_write(), self.device_in.try_read()) else { return };
+        for (t, waits) in plan.takes.iter().zip(waits.iter_mut()) {
+            for f in 0..frames {
+                let mut sum = t.external.map_or([0.0; 2], |(first, stereo)| {
+                    let first = first as usize;
+                    [device[first][f], device[if stereo { first + 1 } else { first }][f]]
+                });
+                for (s, wait) in t.sources.iter().zip(waits.iter_mut()) {
+                    let Ok(src) = self.nodes[s.src].try_read() else { continue };
+                    let buf = match (s.aux, s.tap) {
+                        (Some((d, bus)), _) => &src.devices[d].aux[bus],
+                        (None, Tap::PreFx) => &src.pre,
+                        (None, Tap::PostFx) => &src.fx,
+                        (None, _) => &src.post,
+                    };
+                    let (l, r) = wait.next(buf[0][f], buf[1][f]);
+                    sum = [sum[0] + l, sum[1] + r];
+                }
+                to(t, f, sum);
+            }
+        }
     }
 
     /// Sets what is played during the coming chunk. Allocates nothing.

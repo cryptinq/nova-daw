@@ -25,6 +25,36 @@ pub enum Logged {
     Key { track: TrackId, channel: u8, message: Message },
 }
 
+/// Frames in one packet.
+pub const PACKET: usize = 128;
+
+/// What a packet is about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Packed {
+    /// Sound an armed track takes in. `late`: its samples were played over what the song
+    /// rendered that much earlier.
+    Sound { track: TrackId, late: i64, mono: bool },
+    /// Same as [`Logged::Record`].
+    Record(bool),
+    /// Nothing more: the clock went on until here.
+    Tick,
+}
+
+/// Sound for the files, dated by the clock of the log.
+#[derive(Debug, Clone, Copy)]
+pub struct Packet {
+    pub clock: i64,
+    pub what: Packed,
+    pub n: usize,
+    pub frames: [[f32; 2]; PACKET],
+}
+
+impl Packet {
+    pub fn new(clock: i64, what: Packed) -> Packet {
+        Packet { clock, what, n: 0, frames: [[0.0; 2]; PACKET] }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Entry {
     pub clock: i64,

@@ -146,6 +146,13 @@ pub fn write_wav(path: &Path, data: &AudioData) -> Result<(), String> {
     w.finalize().map_err(|e| e.to_string())
 }
 
+/// What Nova keeps for the user: recordings of projects that were never saved.
+pub fn data_dir() -> PathBuf {
+    directories::ProjectDirs::from("org", "Nova", "Nova")
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("nova-data"))
+}
+
 /// Nova's cache directory.
 pub fn cache_dir() -> PathBuf {
     directories::ProjectDirs::from("org", "Nova", "Nova")

@@ -4,9 +4,10 @@
 //! block size is the server quantum: Nova cannot pick it, it shows it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
+use crate::duplex::{OutputEnd, duplex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use nova_engine::pool::{HelperSetup, Pool};
 use nova_engine::realtime::AudioEngine;
@@ -19,8 +20,17 @@ pub const MAX_FRAMES: usize = 4096;
 pub struct AudioSettings {
     pub host: Option<String>,
     pub output: Option<String>,
+    pub input: InputDevice,
     pub rate: Option<u32>,
     pub buffer: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum InputDevice {
+    #[default]
+    Default,
+    None,
+    Named(String),
 }
 
 /// What a host offers, for the settings window.
@@ -29,6 +39,8 @@ pub struct HostInfo {
     pub name: String,
     pub outputs: Vec<String>,
     pub default_output: Option<String>,
+    pub inputs: Vec<String>,
+    pub default_input: Option<String>,
 }
 
 /// Rates and buffer sizes an output device accepts.
@@ -84,6 +96,8 @@ pub fn host_info(host: Option<&str>) -> Result<HostInfo, String> {
         name: h.id().name().to_owned(),
         outputs,
         default_output: h.default_output_device().map(|d| device_name(&d)),
+        inputs: h.input_devices().map(|l| l.map(|d| device_name(&d)).collect()).unwrap_or_default(),
+        default_input: h.default_input_device().map(|d| device_name(&d)),
     })
 }
 
@@ -165,6 +179,72 @@ impl HelperSetup for RealTime {
     }
 }
 
+impl std::fmt::Debug for AudioInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioInput").field("device", &self.device).finish_non_exhaustive()
+    }
+}
+
+/// A running input stream.
+pub struct AudioInput {
+    _stream: cpal::Stream,
+    pub device: String,
+    pub channels: u16,
+    /// Last callback size seen, in frames.
+    pub frames: Arc<AtomicU32>,
+    /// Input latency the driver declares, in microseconds.
+    pub declared_latency_us: Arc<AtomicU32>,
+}
+
+fn open_input(
+    h: &cpal::Host,
+    wanted: &InputDevice,
+    rate: u32,
+    buffer: cpal::BufferSize,
+    failed: Arc<AtomicBool>,
+    xruns: Arc<AtomicU32>,
+) -> Result<Option<(AudioInput, OutputEnd)>, String> {
+    let d = match wanted {
+        InputDevice::None => return Ok(None),
+        InputDevice::Default => match h.default_input_device() {
+            Some(d) => d,
+            None => return Ok(None),
+        },
+        InputDevice::Named(n) => h
+            .input_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| device_name(d) == *n)
+            .ok_or_else(|| format!("input device {n} is not available"))?,
+    };
+    let channels = d.default_input_config().map_err(|e| e.to_string())?.channels().max(1);
+    let config = cpal::StreamConfig { channels, sample_rate: rate, buffer_size: buffer };
+    let (mut from, to) = duplex(channels as usize, rate, MAX_FRAMES);
+    let (frames, latency) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (f2, l2) = (frames.clone(), latency.clone());
+    let stream = d
+        .build_input_stream::<f32, _, _>(
+            config,
+            move |data, info| {
+                let ts = info.timestamp();
+                assert_no_alloc::assert_no_alloc(|| from.push(data, ts.capture.as_nanos() as i64));
+                f2.store((data.len() / channels as usize) as u32, Relaxed);
+                l2.store(ts.callback.saturating_duration_since(ts.capture).as_micros() as u32, Relaxed);
+            },
+            move |e: cpal::Error| {
+                if e.kind() == cpal::ErrorKind::Xrun {
+                    xruns.fetch_add(1, Relaxed);
+                } else {
+                    failed.store(true, Relaxed);
+                }
+            },
+            None,
+        )
+        .map_err(|e| format!("input: {e}"))?;
+    stream.play().map_err(|e| format!("input: {e}"))?;
+    let device = device_name(&d);
+    Ok(Some((AudioInput { _stream: stream, device, channels, frames, declared_latency_us: latency }, to)))
+}
+
 /// A running output stream. Dropping it stops the audio.
 pub struct AudioOutput {
     _stream: cpal::Stream,
@@ -183,6 +263,13 @@ pub struct AudioOutput {
     /// Set when the device reports an error (disconnected, xrun, ...).
     pub failed: Arc<AtomicBool>,
     pub xruns: Arc<AtomicU32>,
+    pub input: Option<AudioInput>,
+    /// Why there is no input, when one was wanted.
+    pub input_error: Option<String>,
+    /// From the sound that comes in to the sound that goes out with it, in samples.
+    pub round_trip: Arc<AtomicU32>,
+    /// "Driver Error Compensation", in samples: what the declared latencies leave out.
+    pub compensation: Arc<AtomicI32>,
 }
 
 impl std::fmt::Debug for AudioOutput {
@@ -215,6 +302,15 @@ pub fn open(settings: &AudioSettings, make_engine: impl FnOnce(u32) -> AudioEngi
     let (f2, l2, ld2) = (frames.clone(), latency.clone(), load.clone());
     let (fa2, x2) = (failed.clone(), xruns.clone());
     let ch = channels as usize;
+    let size = buffer.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
+    let input = open_input(&h, &settings.input, rate, size, failed.clone(), xruns.clone());
+    let (input, input_error) = match input {
+        Ok(i) => (i, None),
+        Err(e) => (None, Some(e)),
+    };
+    let (input, mut from) = input.map_or((None, None), |(i, end)| (Some(i), Some(end)));
+    let (round_trip, compensation) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicI32::new(0)));
+    let (rt2, co2) = (round_trip.clone(), compensation.clone());
     let mut overload = Overload::default();
     let stream = d
         .build_output_stream::<f32, _, _>(
@@ -225,7 +321,17 @@ pub fn open(settings: &AudioSettings, make_engine: impl FnOnce(u32) -> AudioEngi
                 engine.output_latency = ts.playback.saturating_duration_since(ts.callback);
                 assert_no_alloc::assert_no_alloc(|| {
                     if overload.render() {
-                        nova_dsp::denormals::flush_to_zero(|| engine.process(out, ch));
+                        nova_dsp::denormals::flush_to_zero(|| {
+                            let Some(end) = &mut from else { return engine.process(out, ch) };
+                            // The ring gives as many frames as the engine was made for.
+                            for (k, part) in out.chunks_mut(MAX_FRAMES * ch).enumerate() {
+                                let heard = (k * MAX_FRAMES) as i64 * 1_000_000_000 / i64::from(rate);
+                                end.pull(part.len() / ch, ts.playback.as_nanos() as i64 + heard);
+                                engine.input_lag = end.lag() + i64::from(co2.load(Relaxed));
+                                engine.process_duplex(end.block(), end.channels(), part, ch);
+                            }
+                            rt2.store(end.lag().max(0) as u32, Relaxed);
+                        });
                     } else {
                         out.fill(0.0);
                     }
@@ -262,6 +368,10 @@ pub fn open(settings: &AudioSettings, make_engine: impl FnOnce(u32) -> AudioEngi
         load,
         failed,
         xruns,
+        input,
+        input_error,
+        round_trip,
+        compensation,
     })
 }
 

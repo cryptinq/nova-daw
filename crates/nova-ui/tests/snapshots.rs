@@ -12,17 +12,43 @@ use nova_engine::realtime::Command;
 use nova_engine::render::{Renderer, Status};
 use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus, Nova};
 
-/// A device that renders in step with the test instead of in a callback.
+/// A device that renders in step with the test instead of in a callback. What it plays comes
+/// back to its input one block later.
 struct StepPort {
     renderer: Renderer,
     sent: Vec<String>,
     log: std::collections::VecDeque<nova_engine::capture::Entry>,
+    tape: rtrb::Consumer<nova_engine::capture::Packet>,
+    writer: nova_io::tape::Writer,
+    dir: std::path::PathBuf,
+    played: Vec<f32>,
+}
+
+impl Drop for StepPort {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 impl StepPort {
     fn new() -> StepPort {
         let plan = PlanUpdate::fresh(RenderPlan::compile(&Project::default(), 48_000));
-        StepPort { renderer: Renderer::new(plan), sent: Vec::new(), log: Default::default() }
+        let mut renderer = Renderer::new(plan);
+        let (tx, tape) = rtrb::RingBuffer::new(4_096);
+        renderer.set_tape(tx);
+        renderer.input_lag = 1_024;
+        // A folder per device: tests run side by side.
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        StepPort {
+            renderer,
+            sent: Vec::new(),
+            log: Default::default(),
+            tape,
+            writer: nova_io::tape::Writer::new(48_000),
+            dir: std::env::temp_dir().join(format!("nova-ui-test-{}-{n}", std::process::id())),
+            played: vec![0.0; 2_048],
+        }
     }
 }
 
@@ -34,7 +60,11 @@ impl AudioPort for StepPort {
     }
     fn status(&mut self) -> Status {
         let mut buf = vec![0.0f32; 2048];
-        self.renderer.process(&mut buf, 2);
+        self.renderer.process_duplex(&self.played, 2, &mut buf, 2);
+        self.played = buf;
+        while let Ok(p) = self.tape.pop() {
+            self.writer.push(&p);
+        }
         self.renderer.drain_log(|e| {
             self.log.push_back(e);
             true
@@ -53,6 +83,14 @@ impl AudioPort for StepPort {
             output_latency_us: 21_333,
             load: 0.04,
             dropouts: 0,
+            input: Some(nova_ui::app::InputStatus {
+                device: "Test input".into(),
+                channels: 2,
+                frames: 1024,
+                latency_us: 21_333,
+                round_trip: 1_024,
+            }),
+            input_error: None,
             error: None,
         })
     }
@@ -61,6 +99,25 @@ impl AudioPort for StepPort {
     }
     fn outputs(&self, _host: &str) -> Result<(Vec<String>, Option<String>), String> {
         Ok((vec!["Test output".into()], Some("Test output".into())))
+    }
+    fn inputs(&self, _host: &str) -> Result<(Vec<String>, Option<String>), String> {
+        Ok((vec!["Test input".into()], Some("Test input".into())))
+    }
+    fn input_peak(&self, channel: usize) -> f32 {
+        self.renderer.input_peaks().take(channel)
+    }
+    fn set_recording(&mut self, setup: &nova_io::tape::Setup, _error: i32) {
+        self.writer.setup = setup.clone();
+        self.writer.setup.dir = self.dir.clone();
+    }
+    fn reels(&mut self) -> Vec<nova_io::tape::Reel> {
+        self.writer.reels()
+    }
+    fn take_ended(&self) -> Option<i64> {
+        self.writer.ended()
+    }
+    fn tape_error(&mut self) -> Option<String> {
+        self.writer.take_error()
     }
     fn caps(&self, _c: &AudioChoice) -> Result<DeviceCaps, String> {
         Ok(DeviceCaps { rates: vec![44_100, 48_000], buffer: None })
@@ -1912,4 +1969,56 @@ fn audio_clips_have_envelopes_over_their_wave() {
     let p = points(&h);
     assert!(p.len() == 2 && p[1].0 == 6.0, "{p:?}");
     h.snapshot("clip_envelopes_audio_x1");
+}
+
+#[test]
+fn audio_is_recorded_where_it_was_heard() {
+    use egui::Key;
+    use nova_core::arrangement::ClipContent;
+    use nova_core::mixer::Input;
+    let mut h = arrangement_harness(1.0);
+    h.set_size(egui::vec2(1280.0, 720.0));
+    let new = {
+        let mut id = None;
+        h.state_mut().history.edit("setup", |p| {
+            let t = nova_core::edit::add_track(p, nova_core::arrangement::TrackKind::Audio, None);
+            nova_core::edit::track_mut(p, t).unwrap().routing.input = Input::External { first: 0, stereo: true };
+            id = Some(t);
+        });
+        id.unwrap()
+    };
+    h.state_mut().view.insert = Ticks::quarters(4);
+    h.run_steps(3);
+    let name = h.state().project().track(new).unwrap().name.clone();
+    h.get_by_label(&format!("Arm of {name}")).click();
+    h.run_steps(2);
+    h.key_press(Key::F9);
+    play_until(&mut h, 6.0);
+    // Drawn as it is written; the document waits for the end.
+    h.snapshot("recording_audio_x1");
+    assert!(h.state().project().track(new).unwrap().clips.is_empty());
+    play_until(&mut h, 7.0);
+    h.key_press(Key::F9);
+    h.run_steps(6);
+    assert!(h.state().status.playing && !h.state().status.recording);
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    h.state_mut().media.wait();
+    let n = h.state();
+    let p = n.project();
+    let clips = &p.track(new).unwrap().clips;
+    assert_eq!((clips.len(), clips[0].start), (1, Ticks::quarters(4)));
+    assert!(clips[0].len > Ticks::quarters(3) && clips[0].clip.warp.is_none());
+    let ClipContent::Audio { asset, offset } = clips[0].clip.content else { panic!("an audio clip") };
+    let a = &p.assets[&asset];
+    assert!(a.path.contains(&name) && std::path::Path::new(&a.path).exists());
+    // What the song played, on the same samples.
+    let take = nova_io::decode::decode(std::path::Path::new(&a.path)).unwrap();
+    let mut alone = p.clone();
+    nova_core::edit::track_mut(&mut alone, new).unwrap().active = false;
+    let (library, options) = (n.media.library(), n.render_options());
+    let song = nova_engine::offline::render_with(&alone, library, options, 512, Ticks::quarters(4), 48_000);
+    let worst = (4_800..48_000).map(|i| (take.channels[0][offset as usize + i] - song[2 * i].clamp(-1.0, 1.0)).abs());
+    let worst = worst.fold(0.0, f32::max);
+    assert!(worst < 1e-3, "{worst}");
 }

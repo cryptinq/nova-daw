@@ -135,10 +135,17 @@ pub enum Tap {
 pub enum Input {
     #[default]
     None,
+    /// Device channels from `first`, counted from zero.
+    External {
+        first: u16,
+        stereo: bool,
+    },
     Track {
         track: TrackId,
         tap: Tap,
     },
+    /// "Resampling": records Main, without the track itself.
+    Main,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -165,11 +172,24 @@ pub enum Monitor {
     Off,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Routing {
     pub input: Input,
     pub monitor: Monitor,
     pub output: Output,
+    /// "Keep Monitoring Latency": a monitored take is as late as it was heard.
+    #[serde(default = "yes")]
+    pub keep_latency: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Routing { input: Input::None, monitor: Monitor::Off, output: Output::Default, keep_latency: true }
+    }
 }
 
 /// Where a MIDI track takes the notes it plays live and records.

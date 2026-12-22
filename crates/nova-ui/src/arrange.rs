@@ -897,7 +897,9 @@ pub(crate) fn cpu_waveform(
     let level = ((frames_per_px / ppp as f64 / nova_engine::audio_data::PEAK_BASE as f64).max(1.0).log2().floor()
         as usize)
         .min(nova_engine::audio_data::PEAK_LEVELS - 1);
-    let lv = &peaks.levels[level];
+    // The finest levels of a file being recorded are not there yet.
+    let level = (level..peaks.levels.len()).find(|l| !peaks.levels[*l].is_empty()).unwrap_or(level);
+    let Some(lv) = peaks.levels.get(level) else { return };
     let texel = (nova_engine::audio_data::PEAK_BASE << level) as f64;
     let mid = band.center().y;
     let half = band.height() / 2.0 - 1.0;

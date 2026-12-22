@@ -46,6 +46,12 @@ impl Peaks {
             })
             .collect();
         let mut levels = vec![base];
+        Peaks::extend(&mut levels);
+        Peaks { frames: data.frames, levels }
+    }
+
+    /// Adds the levels that are missing, each from the one before.
+    pub fn extend(levels: &mut Vec<Vec<[f32; 4]>>) {
         while levels.len() < PEAK_LEVELS {
             let prev = &levels[levels.len() - 1];
             let next = prev
@@ -59,7 +65,6 @@ impl Peaks {
                 .collect();
             levels.push(next);
         }
-        Peaks { frames: data.frames, levels }
     }
 
     /// Serialized form for the analysis cache: little-endian frames, then every level.

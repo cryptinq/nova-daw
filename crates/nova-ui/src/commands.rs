@@ -409,6 +409,15 @@ pub fn processed_dir(nova: &Nova, kind: &str) -> PathBuf {
     base.join(kind)
 }
 
+/// Where takes go: next to the saved project, else where they stay until it is saved.
+pub fn recorded_dir(nova: &Nova) -> PathBuf {
+    let base = match &nova.view.file {
+        Some(f) => f.parent().map(Path::to_path_buf).unwrap_or_default(),
+        None => nova_io::decode::data_dir().join("Unsaved"),
+    };
+    base.join("Samples").join("Recorded")
+}
+
 fn unique_path(dir: &Path, stem: &str) -> PathBuf {
     let clean: String = stem.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
     for n in 1.. {

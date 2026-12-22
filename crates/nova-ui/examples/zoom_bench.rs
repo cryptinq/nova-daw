@@ -47,6 +47,22 @@ impl AudioPort for NoAudio {
     fn outputs(&self, _host: &str) -> Result<(Vec<String>, Option<String>), String> {
         Ok((Vec::new(), None))
     }
+    fn inputs(&self, _host: &str) -> Result<(Vec<String>, Option<String>), String> {
+        Ok((Vec::new(), None))
+    }
+    fn input_peak(&self, _channel: usize) -> f32 {
+        0.0
+    }
+    fn set_recording(&mut self, _setup: &nova_io::tape::Setup, _error: i32) {}
+    fn reels(&mut self) -> Vec<nova_io::tape::Reel> {
+        Vec::new()
+    }
+    fn take_ended(&self) -> Option<i64> {
+        None
+    }
+    fn tape_error(&mut self) -> Option<String> {
+        None
+    }
     fn caps(&self, _c: &AudioChoice) -> Result<DeviceCaps, String> {
         Err(String::new())
     }

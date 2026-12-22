@@ -55,6 +55,33 @@ pub const OUTPUT_CHANNELS: &str = "Output Channels";
 pub const OUTPUT_LATENCY: &str = "Output Latency";
 pub const OVERALL_LATENCY: &str = "Overall Latency";
 pub const DROPOUTS: &str = "Dropouts";
+pub const INPUT_DEVICE: &str = "Audio Input Device";
+pub const INPUT_CHANNELS: &str = "Input Channels";
+pub const INPUT_LATENCY: &str = "Input Latency";
+pub const DRIVER_ERROR: &str = "Driver Error Compensation";
+pub const DRIVER_ERROR_TIP: &str = "What the driver leaves out of its latencies: moves the takes earlier";
+pub const TAB_RECORD: &str = "Record";
+pub const BIT_DEPTH: &str = "Bit Depth";
+pub const RECORDED_IN: &str = "Recordings go to";
+pub const RESAMPLING: &str = "Resampling";
+pub const KEEP_LATENCY: &str = "Keep Monitoring Latency in Recorded Audio";
+pub const UNDO_KEEP_LATENCY: &str = "Keep Monitoring Latency";
+
+pub fn input_pair(first: u16) -> String {
+    format!("Ext. In {first}/{}", first + 1)
+}
+
+pub fn input_mono(channel: u16) -> String {
+    format!("Ext. In {channel}")
+}
+
+pub fn bits(n: u16) -> String {
+    format!("{n} bit")
+}
+
+pub fn lost_samples(n: i64) -> String {
+    format!("{n} samples could not be recorded in time")
+}
 pub const DEFAULT_DEVICE: &str = "Default";
 pub const CLOSE: &str = "Close";
 pub const SAMPLES: &str = "samples";
@@ -344,7 +371,7 @@ pub const CAPTURE_MIDI: &str = "Capture MIDI";
 pub const CAPTURE_TIP: &str = "Capture MIDI: make a clip of what was just played";
 pub const COUNT_IN: &str = "Count-In";
 pub const COUNT_IN_NONE: &str = "None";
-pub const NOTHING_ARMED: &str = "No MIDI track is armed";
+pub const NOTHING_ARMED: &str = "No track is armed";
 pub const NOTHING_TO_CAPTURE: &str = "Nothing was played on an armed or monitored track";
 pub const UNDO_RECORD: &str = "Record";
 pub const UNDO_RECORD_QUANTIZATION: &str = "Record Quantization";

@@ -27,6 +27,8 @@ struct Done {
 pub struct Media {
     library: Library,
     peaks: HashMap<AssetId, Arc<Peaks>>,
+    /// Those of the files being recorded.
+    pub live: HashMap<AssetId, Arc<Peaks>>,
     errors: HashMap<AssetId, String>,
     pending: HashSet<AssetId>,
     jobs: Sender<Job>,
@@ -80,6 +82,7 @@ impl Media {
         Media {
             library: Library { rate, ..Default::default() },
             peaks: HashMap::new(),
+            live: HashMap::new(),
             errors: HashMap::new(),
             pending: HashSet::new(),
             jobs: jt,
@@ -97,7 +100,7 @@ impl Media {
     }
 
     pub fn peaks(&self, asset: AssetId) -> Option<&Arc<Peaks>> {
-        self.peaks.get(&asset)
+        self.live.get(&asset).or_else(|| self.peaks.get(&asset))
     }
 
     pub fn all_peaks(&self) -> &HashMap<AssetId, Arc<Peaks>> {

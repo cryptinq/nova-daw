@@ -3,11 +3,12 @@
 //! Real-time safe once constructed: `process` never allocates, locks or frees.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use nova_core::arrangement::TrackId;
 use nova_core::time::Ticks;
 
-use crate::capture::{Entry, Logged, MAX_LOGGED};
+use crate::capture::{Entry, Logged, MAX_LOGGED, PACKET, Packed, Packet};
 use crate::graph::{CHUNK, Chunk, GraphState, MAX_SEGMENTS, Segment};
 use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, SPARE, SentEvent};
 use crate::plan::{ClickOn, PlanUpdate, RenderPlan};
@@ -80,6 +81,40 @@ pub struct Renderer {
     /// the latency of the graph.
     pub lag: i64,
     logged: Vec<Entry>,
+    /// Time from the sound that comes in to the sound that goes out in the same frame, in
+    /// samples, without the latency of the graph.
+    pub input_lag: i64,
+    /// To the files of the takes.
+    tape: Option<rtrb::Producer<Packet>>,
+    /// Peak of each channel of the device.
+    inputs: Arc<InputPeaks>,
+}
+
+/// Levels of the channels of the device, as bits.
+#[derive(Debug)]
+pub struct InputPeaks([AtomicU32; MAX_INPUTS]);
+
+impl Default for InputPeaks {
+    fn default() -> Self {
+        InputPeaks(std::array::from_fn(|_| AtomicU32::new(0)))
+    }
+}
+
+/// Channels of the device that have a meter.
+pub const MAX_INPUTS: usize = 64;
+
+impl InputPeaks {
+    fn raise(&self, input: &[f32], channels: usize) {
+        for (c, to) in self.0.iter().enumerate().take(channels) {
+            let peak = input[c..].iter().step_by(channels).fold(0.0f32, |a, x| a.max(x.abs()));
+            to.fetch_max(peak.to_bits(), Relaxed);
+        }
+    }
+
+    /// Peak since the last call.
+    pub fn take(&self, channel: usize) -> f32 {
+        self.0.get(channel).map_or(0.0, |x| f32::from_bits(x.swap(0, Relaxed)))
+    }
 }
 
 impl Renderer {
@@ -108,6 +143,9 @@ impl Renderer {
             recording: false,
             lag: 0,
             logged: Vec::with_capacity(MAX_LOGGED),
+            input_lag: 0,
+            tape: None,
+            inputs: Default::default(),
         }
     }
 
@@ -127,6 +165,15 @@ impl Renderer {
     /// What the last call sends to the ports, in the order of each track.
     pub fn sent(&self) -> &[SentEvent] {
         &self.sent
+    }
+
+    /// Where armed tracks send what they take in.
+    pub fn set_tape(&mut self, tape: rtrb::Producer<Packet>) {
+        self.tape = Some(tape);
+    }
+
+    pub fn input_peaks(&self) -> Arc<InputPeaks> {
+        self.inputs.clone()
     }
 
     /// Shares the work with helper threads.
@@ -195,6 +242,7 @@ impl Renderer {
             self.recording = on;
             let late = if self.running() { self.late() } else { 0 };
             self.log(self.clock - late, Logged::Record(on));
+            self.pack(Packet::new(self.clock - late, Packed::Record(on)));
         }
     }
 
@@ -216,6 +264,32 @@ impl Renderer {
         if self.logged.len() < self.logged.capacity() {
             self.logged.push(Entry { clock, what });
         }
+    }
+
+    fn pack(&mut self, p: Packet) {
+        // Full: the files cannot follow. They keep the place of what is missing.
+        if let Some(t) = &mut self.tape {
+            let _ = t.push(p);
+        }
+    }
+
+    /// Sends what the armed tracks took in during the chunk that started at `clock`.
+    fn send_takes(&mut self, clock: i64, frames: usize) {
+        let Some(tape) = &mut self.tape else { return };
+        let heard = self.input_lag + self.plan.graph.latency as i64;
+        let mut p = Packet::new(clock, Packed::Tick);
+        self.state.take(&self.plan.graph, frames, |t, f, x| {
+            if f % PACKET == 0 {
+                let late = t.late.map_or(heard, |l| l as i64);
+                p = Packet::new(clock + f as i64, Packed::Sound { track: t.track, late, mono: t.mono() });
+            }
+            p.frames[p.n] = x;
+            p.n += 1;
+            if p.n == PACKET || f + 1 == frames {
+                let _ = tape.push(p);
+            }
+        });
+        let _ = tape.push(Packet::new(clock + frames as i64, Packed::Tick));
     }
 
     fn log_move(&mut self) {
@@ -300,19 +374,41 @@ impl Renderer {
     /// Renders `out.len() / channels` frames of interleaved audio. Large
     /// blocks are rendered in several passes.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
+        self.process_duplex(&[], 0, out, channels);
+    }
+
+    /// The same with what the device takes in: as many frames as `out`, or nothing.
+    pub fn process_duplex(&mut self, input: &[f32], inputs: usize, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let total = out.len() / channels;
+        let (input, inputs) = if input.len() >= total * inputs { (input, inputs) } else { (&[][..], 0) };
+        if inputs > 0 {
+            self.inputs.raise(input, inputs);
+        }
         let mut done = 0;
         self.sent.clear();
         while done < total {
-            done += self.process_chunk(&mut out[done * channels..], channels, (total - done).min(CHUNK), done);
+            done += self.process_chunk(
+                (&input[done * inputs..], inputs),
+                &mut out[done * channels..],
+                channels,
+                (total - done).min(CHUNK),
+                done,
+            );
         }
         self.live.clear();
     }
 
     /// Renders up to `frames` frames at the start of `out`; returns how many.
     /// `first` is the frame of the call it starts at.
-    fn process_chunk(&mut self, out: &mut [f32], channels: usize, frames: usize, first: usize) -> usize {
+    fn process_chunk(
+        &mut self,
+        input: (&[f32], usize),
+        out: &mut [f32],
+        channels: usize,
+        frames: usize,
+        first: usize,
+    ) -> usize {
         self.mix[..frames].fill(0.0);
         let mut segments = [Segment::default(); MAX_SEGMENTS];
         let mut start = None;
@@ -397,7 +493,9 @@ impl Renderer {
         };
         let now = self.live.iter().filter(|(f, _)| (first..first + frames).contains(f));
         self.state.set_live(now.map(|(f, e)| (f - first, *e)));
+        self.state.set_input(input.0, input.1, frames);
         self.pool.run(&self.plan, &self.state, chunk);
+        self.send_takes(clock, frames);
         self.collect_sent(first);
         self.collect_log(clock);
         if let Some(c) = &mut self.count_in {

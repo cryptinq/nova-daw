@@ -386,7 +386,8 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         ui.checkbox(&mut nova.mixer.exclusive_solo, s::EXCLUSIVE_SOLO);
         ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
     });
-    if t.kind.has_clips() {
+    let fed = || nova.project().tracks.iter().any(|o| o.routing.output == Output::Track(t.id));
+    if t.kind == TrackKind::Midi || t.kind == TrackKind::Audio && (t.routing.input != Input::None || fed()) {
         let name = s::of(s::ARM, &t.name);
         if widgets::toggle(ui, t.mixer.arm, icon::RECORD, &name, th.rec, s::ARM).clicked() {
             let more = ui.input(|i| i.modifiers.command);
@@ -608,6 +609,8 @@ pub fn input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
     let p = nova.project().clone();
     let text = match t.routing.input {
         Input::None => s::NO_INPUT.to_owned(),
+        Input::External { first, stereo } => input_text(first, stereo),
+        Input::Main => s::RESAMPLING.to_owned(),
         Input::Track { tap: Tap::Aux { device, bus }, .. } => plugin_output(&p, device, bus),
         Input::Track { track, tap } => {
             format!("{} · {}", p.track(track).map_or("", |t| &t.name), tap_name(tap))
@@ -615,7 +618,35 @@ pub fn input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
     };
     widgets::menu_button(ui, &text, &s::of(s::INPUT, &t.name), width, |ui| {
         if ui.radio(t.routing.input == Input::None, s::NO_INPUT).clicked() {
-            set_route(nova, t.id, s::UNDO_INPUT, |t| t.routing.input = Input::None);
+            set_route(nova, t.id, s::UNDO_INPUT, |t| {
+                t.routing.input = Input::None;
+                t.mixer.arm = false;
+            });
+            ui.close();
+        }
+        ui.separator();
+        let channels = nova.audio.device().and_then(|d| d.input).map_or(0, |i| i.channels);
+        let peaks: Vec<f32> = (0..channels).map(|c| nova.audio.input_peak(c as usize)).collect();
+        let pairs = (0..channels / 2).map(|k| (k * 2, true));
+        let mut choices: Vec<(u16, bool)> = pairs.chain((0..channels).map(|c| (c, false))).collect();
+        // The one in use stays when its device is gone.
+        if let Input::External { first, stereo } = t.routing.input
+            && !choices.contains(&(first, stereo))
+        {
+            choices.push((first, stereo));
+        }
+        for (first, stereo) in choices {
+            let input = Input::External { first, stereo };
+            let r = ui.radio(t.routing.input == input, input_text(first, stereo));
+            let of = first as usize..first as usize + if stereo { 2 } else { 1 };
+            input_level(ui, &r, peaks.get(of).unwrap_or_default());
+            if r.clicked() {
+                set_route(nova, t.id, s::UNDO_INPUT, |t| t.routing.input = input);
+                ui.close();
+            }
+        }
+        if ui.radio(t.routing.input == Input::Main, s::RESAMPLING).clicked() {
+            set_route(nova, t.id, s::UNDO_INPUT, |t| t.routing.input = Input::Main);
             ui.close();
         }
         ui.separator();
@@ -652,13 +683,44 @@ pub fn monitor(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         let on = t.routing.monitor == m;
         let name = s::of(&s::monitor(text), &t.name);
         let color = if m == Monitor::In { th.solo } else { th.accent };
-        if widgets::small_toggle(ui, on, text, &name, color, &s::monitor(text)).clicked() && !on {
+        let r = widgets::small_toggle(ui, on, text, &name, color, &s::monitor(text));
+        if t.kind == TrackKind::Audio && m != Monitor::Off {
+            r.context_menu(|ui| {
+                let mut keep = t.routing.keep_latency;
+                if ui.checkbox(&mut keep, s::KEEP_LATENCY).changed() {
+                    set_route(nova, t.id, s::UNDO_KEEP_LATENCY, |t| t.routing.keep_latency = keep);
+                    ui.close();
+                }
+            });
+        }
+        if r.clicked() && !on {
             if route_allowed(nova.project(), t.id, |t| t.routing.monitor = m) {
                 set_route(nova, t.id, s::UNDO_MONITOR, |t| t.routing.monitor = m);
             } else {
                 nova.view.message = s::ROUTE_LOOPS.to_owned();
             }
         }
+    }
+}
+
+fn input_text(first: u16, stereo: bool) -> String {
+    if stereo { s::input_pair(first + 1) } else { s::input_mono(first + 1) }
+}
+
+/// Levels of the channels of an input, in its line of the menu.
+fn input_level(ui: &Ui, r: &egui::Response, peaks: &[f32]) {
+    let th = Theme::current(ui.ctx());
+    for (i, p) in peaks.iter().enumerate() {
+        let y = r.rect.center().y + (i as f32 - (peaks.len() - 1) as f32 / 2.0) * theme::GRID;
+        let right = ui.max_rect().right();
+        let whole = egui::Rect::from_min_max(
+            egui::pos2(right - 10.0 * theme::GRID, y - theme::GRID / 4.0),
+            egui::pos2(right, y + theme::GRID / 4.0),
+        );
+        ui.painter().rect_filled(whole, 0.0, th.lane);
+        let pos = level_pos(20.0 * p.max(1e-9).log10(), 0.0).clamp(0.0, 1.0);
+        let lit = whole.with_max_x(whole.left() + pos * whole.width());
+        ui.painter().rect_filled(lit, 0.0, if *p >= 1.0 { th.rec } else { th.play });
     }
 }
 

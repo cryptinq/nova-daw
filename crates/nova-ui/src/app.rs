@@ -14,7 +14,9 @@ use nova_engine::live::LiveEvent;
 use nova_engine::plan::{Compiler, PlanUpdate, RenderOptions, RenderPlan};
 use nova_engine::realtime::Command;
 use nova_engine::render::Status;
+use nova_io::audio::InputDevice;
 use nova_io::midi::Wanted;
+use nova_io::tape::{Bits, Reel, Setup};
 
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::{self, Theme};
@@ -33,6 +35,18 @@ pub trait AudioPort {
     fn hosts(&self) -> Vec<String>;
     /// Output devices of `host`, and the default one.
     fn outputs(&self, host: &str) -> Result<(Vec<String>, Option<String>), String>;
+    /// Input devices of `host`, and the default one.
+    fn inputs(&self, host: &str) -> Result<(Vec<String>, Option<String>), String>;
+    /// Peak of an input channel since the last call.
+    fn input_peak(&self, channel: usize) -> f32;
+    /// Where takes are written, and what the declared latencies leave out, in samples.
+    fn set_recording(&mut self, setup: &Setup, error: i32);
+    /// Files of the last take, or of the one in progress.
+    fn reels(&mut self) -> Vec<Reel>;
+    /// Clock at the end of the last take whose files are complete.
+    fn take_ended(&self) -> Option<i64>;
+    /// What went wrong while writing, once.
+    fn tape_error(&mut self) -> Option<String>;
     fn caps(&self, choice: &AudioChoice) -> Result<DeviceCaps, String>;
     /// Reopens the device. `plan` builds the render plan for the new rate. On failure the
     /// previous device is restored when possible.
@@ -54,6 +68,7 @@ pub trait AudioPort {
 pub struct AudioChoice {
     pub host: Option<String>,
     pub output: Option<String>,
+    pub input: InputDevice,
     pub rate: Option<u32>,
     pub buffer: Option<u32>,
 }
@@ -78,7 +93,20 @@ pub struct DeviceStatus {
     /// Callback time over period, 0..=1 (and above when late).
     pub load: f32,
     pub dropouts: u32,
+    pub input: Option<InputStatus>,
+    /// Why there is no input, when one was wanted.
+    pub input_error: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InputStatus {
+    pub device: String,
+    pub channels: u16,
+    pub frames: u32,
+    pub latency_us: u32,
+    /// From the sound that comes in to the sound that goes out with it, in samples.
+    pub round_trip: u32,
 }
 
 /// State of the view that is not part of the document.
@@ -105,6 +133,10 @@ pub struct ViewState {
     pub chase_notes: bool,
     /// "MIDI Envelope Auto-Reset".
     pub auto_reset: bool,
+    /// Bit depth of the recorded files.
+    pub bits: Bits,
+    /// "Driver Error Compensation", in milliseconds.
+    pub driver_error: f32,
     /// Area that receives the keyboard: the last one clicked.
     pub focus: crate::keymap::Context,
 }
@@ -124,6 +156,8 @@ impl Default for ViewState {
             compensation: true,
             chase_notes: true,
             auto_reset: true,
+            bits: Bits::default(),
+            driver_error: 0.0,
             focus: crate::keymap::Context::Arrangement,
         }
     }

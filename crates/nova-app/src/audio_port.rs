@@ -10,7 +10,8 @@ use nova_engine::realtime::{Command, EngineHandle, engine};
 use nova_engine::render::Status;
 use nova_io::audio::{self, AudioOutput, AudioSettings};
 use nova_io::midi::{MidiPorts, Wanted};
-use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus};
+use nova_io::tape::{Reel, Setup, Tape};
+use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus, InputStatus};
 
 #[derive(Debug, Default)]
 pub struct LiveAudio {
@@ -20,10 +21,20 @@ pub struct LiveAudio {
     last: Status,
     error: Option<String>,
     midi: MidiPorts,
+    tape: Option<Tape>,
+    setup: Setup,
+    /// Files of the engine before this one.
+    kept: Vec<Reel>,
 }
 
 fn settings(c: &AudioChoice) -> AudioSettings {
-    AudioSettings { host: c.host.clone(), output: c.output.clone(), rate: c.rate, buffer: c.buffer }
+    AudioSettings {
+        host: c.host.clone(),
+        output: c.output.clone(),
+        input: c.input.clone(),
+        rate: c.rate,
+        buffer: c.buffer,
+    }
 }
 
 impl LiveAudio {
@@ -47,6 +58,8 @@ impl LiveAudio {
         if let Some((live, sent)) = handle.as_mut().and_then(EngineHandle::take_midi) {
             self.midi.attach(live, sent);
         }
+        self.tape =
+            handle.as_mut().and_then(EngineHandle::take_tape).map(|t| Tape::start(t, out.rate, self.setup.clone()));
         self.out = Some(out);
         self.handle = handle;
         self.error = None;
@@ -61,6 +74,10 @@ impl LiveAudio {
             h.collect();
         }
         self.handle = None;
+        if let Some(mut t) = self.tape.take() {
+            t.close();
+            self.kept = t.lock().reels();
+        }
         st
     }
 }
@@ -95,6 +112,14 @@ impl AudioPort for LiveAudio {
             output_latency_us: o.declared_latency_us.load(Relaxed),
             load: o.load.load(Relaxed) as f32 / 1000.0,
             dropouts: o.xruns.load(Relaxed),
+            input: o.input.as_ref().map(|i| InputStatus {
+                device: i.device.clone(),
+                channels: i.channels,
+                frames: i.frames.load(Relaxed),
+                latency_us: i.declared_latency_us.load(Relaxed),
+                round_trip: o.round_trip.load(Relaxed),
+            }),
+            input_error: o.input_error.clone(),
             error: o.failed.load(Relaxed).then(|| "the device stopped".to_owned()).or_else(|| self.error.clone()),
         })
     }
@@ -106,6 +131,40 @@ impl AudioPort for LiveAudio {
     fn outputs(&self, host: &str) -> Result<(Vec<String>, Option<String>), String> {
         let info = audio::host_info(Some(host))?;
         Ok((info.outputs, info.default_output))
+    }
+
+    fn inputs(&self, host: &str) -> Result<(Vec<String>, Option<String>), String> {
+        let info = audio::host_info(Some(host))?;
+        Ok((info.inputs, info.default_input))
+    }
+
+    fn input_peak(&self, channel: usize) -> f32 {
+        self.handle.as_ref().map_or(0.0, |h| h.input_peaks().take(channel))
+    }
+
+    fn set_recording(&mut self, setup: &Setup, error: i32) {
+        if self.setup != *setup {
+            self.setup = setup.clone();
+            if let Some(t) = &self.tape {
+                t.lock().setup = setup.clone();
+            }
+        }
+        if let Some(o) = &self.out {
+            o.compensation.store(error, Relaxed);
+        }
+    }
+
+    fn reels(&mut self) -> Vec<Reel> {
+        let reels = self.tape.as_ref().map(|t| t.lock().reels()).unwrap_or_default();
+        if reels.is_empty() { std::mem::take(&mut self.kept) } else { reels }
+    }
+
+    fn take_ended(&self) -> Option<i64> {
+        self.tape.as_ref()?.lock().ended()
+    }
+
+    fn tape_error(&mut self) -> Option<String> {
+        self.tape.as_ref()?.lock().take_error()
     }
 
     fn caps(&self, choice: &AudioChoice) -> Result<DeviceCaps, String> {

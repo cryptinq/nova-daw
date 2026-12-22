@@ -2,7 +2,9 @@
 
 use egui::Grid;
 use nova_core::plugin::PluginFormat;
+use nova_io::audio::InputDevice;
 use nova_io::midi::Wanted;
+use nova_io::tape::Bits;
 use nova_plugins::catalog::Failure;
 
 use crate::app::{AudioChoice, DeviceCaps, Nova};
@@ -16,6 +18,8 @@ pub struct Cache {
     hosts: Vec<String>,
     outputs: Vec<String>,
     default_output: Option<String>,
+    inputs: Vec<String>,
+    default_input: Option<String>,
     caps: DeviceCaps,
     error: Option<String>,
 }
@@ -24,6 +28,7 @@ pub struct Cache {
 pub enum Tab {
     #[default]
     Audio,
+    Record,
     Midi,
     Plugins,
 }
@@ -42,6 +47,10 @@ fn load(nova: &Nova) -> Cache {
         }
         Err(e) => c.error = Some(e),
     }
+    match nova.audio.inputs(&host) {
+        Ok((i, d)) => (c.inputs, c.default_input) = (i, d),
+        Err(e) => c.error = Some(e),
+    }
     match nova.audio.caps(&choice) {
         Ok(caps) => c.caps = caps,
         Err(e) => c.error = Some(e),
@@ -58,7 +67,12 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
     egui::Window::new(s::SETTINGS).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
         let th = Theme::current(ui.ctx());
         ui.horizontal(|ui| {
-            for (tab, name) in [(Tab::Audio, s::TAB_AUDIO), (Tab::Midi, s::TAB_MIDI), (Tab::Plugins, s::TAB_PLUGINS)] {
+            for (tab, name) in [
+                (Tab::Audio, s::TAB_AUDIO),
+                (Tab::Record, s::TAB_RECORD),
+                (Tab::Midi, s::TAB_MIDI),
+                (Tab::Plugins, s::TAB_PLUGINS),
+            ] {
                 let text = egui::RichText::new(name).font(theme::body(theme::SIZE_LARGE));
                 if ui.selectable_label(nova.view.settings_tab == tab, text).clicked() {
                     nova.view.settings_tab = tab;
@@ -68,6 +82,9 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         ui.add_space(theme::GRID * 2.0);
         if nova.view.settings_tab == Tab::Plugins {
             return plugins_tab(nova, ui);
+        }
+        if nova.view.settings_tab == Tab::Record {
+            return record_tab(nova, ui);
         }
         if nova.view.settings_tab == Tab::Midi {
             return midi_tab(nova, ui);
@@ -110,6 +127,29 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
                                 buffer: None,
                                 ..choice.clone()
                             });
+                        }
+                    }
+                });
+            let _ = combo.response.labelled_by(label);
+            ui.end_row();
+
+            let label = ui.label(s::INPUT_DEVICE).id;
+            let default = cache.default_input.as_ref().map(|d| format!("{} ({d})", s::DEFAULT_DEVICE));
+            let default = default.unwrap_or_else(|| s::DEFAULT_DEVICE.to_owned());
+            let named = |d: &InputDevice| match d {
+                InputDevice::Default => default.clone(),
+                InputDevice::None => s::NONE.to_owned(),
+                InputDevice::Named(n) => n.clone(),
+            };
+            let combo = egui::ComboBox::from_id_salt(s::INPUT_DEVICE)
+                .selected_text(named(&choice.input))
+                .width(theme::GRID * 64.0)
+                .show_ui(ui, |ui| {
+                    let devices = cache.inputs.iter().cloned().map(InputDevice::Named);
+                    for d in [InputDevice::Default, InputDevice::None].into_iter().chain(devices) {
+                        let on = choice.input == d;
+                        if ui.selectable_label(on, named(&d)).clicked() && !on {
+                            apply = Some(AudioChoice { input: d, ..choice.clone() });
                         }
                     }
                 });
@@ -160,12 +200,36 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
                 let samples = (d.output_latency_us as u64 * d.rate as u64 / 1_000_000) as u32;
                 ui.label(format!("{:.2} {} ({samples} {})", d.output_latency_us as f64 / 1000.0, s::MS, s::SAMPLES));
                 ui.end_row();
+                let time = |samples: f64| {
+                    format!("{:.2} {} ({samples:.0} {})", samples * 1e3 / d.rate as f64, s::MS, s::SAMPLES)
+                };
+                if let Some(i) = &d.input {
+                    ui.label(s::INPUT_CHANNELS);
+                    ui.label(format!("{} ({} {})", i.channels, i.frames, s::SAMPLES));
+                    ui.end_row();
+                    ui.label(s::INPUT_LATENCY);
+                    ui.label(time(f64::from(i.latency_us) * f64::from(d.rate) / 1e6));
+                    ui.end_row();
+                    let label = ui.label(s::DRIVER_ERROR).id;
+                    let error = egui::DragValue::new(&mut nova.view.driver_error)
+                        .range(-100.0..=100.0)
+                        .speed(0.05)
+                        .fixed_decimals(2)
+                        .suffix(format!(" {}", s::MS));
+                    ui.add(error).labelled_by(label).on_hover_text(s::DRIVER_ERROR_TIP);
+                    ui.end_row();
+                    ui.label(s::OVERALL_LATENCY);
+                    let error = f64::from(nova.view.driver_error) * f64::from(d.rate) / 1e3;
+                    ui.label(time(f64::from(i.round_trip) + error));
+                    ui.end_row();
+                }
                 ui.label(s::DROPOUTS);
                 ui.label(d.dropouts.to_string());
                 ui.end_row();
             }
         });
-        if let Some(e) = &nova.view.settings.error {
+        let input = dev.as_ref().and_then(|d| d.input_error.as_ref());
+        if let Some(e) = nova.view.settings.error.as_ref().or(input) {
             ui.add_space(theme::GRID * 2.0);
             ui.colored_label(th.rec, e);
         }
@@ -176,7 +240,6 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         ui.checkbox(&mut nova.mixer.exclusive_arm, s::EXCLUSIVE_ARM);
         ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
         ui.checkbox(&mut nova.view.compensation, s::DELAY_COMPENSATION);
-        ui.checkbox(&mut nova.view.edge_fades, s::CLIP_EDGE_FADES);
     });
     if let Some(c) = apply {
         let project = nova.project().clone();
@@ -188,6 +251,29 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         }
     }
     nova.view.settings_open = open;
+}
+
+fn record_tab(nova: &mut Nova, ui: &mut egui::Ui) {
+    let th = Theme::current(ui.ctx());
+    ui.set_min_width(80.0 * theme::GRID);
+    ui.horizontal(|ui| {
+        let label = ui.label(s::BIT_DEPTH).id;
+        let combo = egui::ComboBox::from_id_salt(s::BIT_DEPTH).selected_text(s::bits(nova.view.bits.count())).show_ui(
+            ui,
+            |ui| {
+                for b in Bits::ALL {
+                    ui.selectable_value(&mut nova.view.bits, b, s::bits(b.count()));
+                }
+            },
+        );
+        let _ = combo.response.labelled_by(label);
+    });
+    ui.checkbox(&mut nova.recorder.starts_playback, s::START_WITH_RECORD);
+    ui.checkbox(&mut nova.view.edge_fades, s::CLIP_EDGE_FADES);
+    ui.add_space(theme::GRID * 2.0);
+    ui.label(egui::RichText::new(s::RECORDED_IN).color(th.text2));
+    let dir = crate::commands::recorded_dir(nova).display().to_string();
+    ui.add(egui::Label::new(egui::RichText::new(dir).color(th.text2)).truncate());
 }
 
 fn midi_tab(nova: &mut Nova, ui: &mut egui::Ui) {

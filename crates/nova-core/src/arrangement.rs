@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::automation::{Envelope, ParamId};
 use crate::clip_envelope::ClipEnvelopes;
-use crate::mixer::{MidiRouting, Mixer, Monitor, Routing, Tap};
+use crate::mixer::{Input, MidiRouting, Mixer, Monitor, Routing, Tap};
 use crate::notes::Midi;
 use crate::plugin::Plugin;
 use crate::time::Ticks;
@@ -185,6 +185,10 @@ impl Track {
             mixer: Mixer::default(),
             routing: Routing {
                 monitor: if kind == TrackKind::Midi { Monitor::Auto } else { Monitor::Off },
+                input: match kind {
+                    TrackKind::Audio => Input::External { first: 0, stereo: false },
+                    _ => Input::None,
+                },
                 ..Default::default()
             },
             midi: MidiRouting::default(),

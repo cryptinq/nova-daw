@@ -4,6 +4,8 @@
 //! nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N]
 //! nova-cli audio-stress [--cycles N]   reopen the output with other drivers, rates and buffer
 //!                                      sizes while the transport runs (silent)
+//! nova-cli audio-loopback             record a click that is played: the output must be wired to
+//!                                      the input
 //! nova-cli engine-bench [--tracks N]   time per block, alone and with helper threads
 //! nova-cli plugins [--smoke]           list the installed plug-ins, or try each of them
 #![forbid(unsafe_code)]
@@ -22,6 +24,7 @@ usage:
   nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N] [--no-edge-fades]
   nova-cli import PROJECT AUDIO_FILE [--bar N]
   nova-cli audio-stress [--cycles N]
+  nova-cli audio-loopback [--rate HZ] [--wait SECONDS]
   nova-cli engine-bench [--tracks N] [--block FRAMES]
   nova-cli plugins [--folder DIR] [--rescan] [--only NAME] [--smoke [--min N]] [--reload] [--editors [--cycles N]]";
 
@@ -35,6 +38,7 @@ fn main() -> ExitCode {
         Some("render") if args.len() >= 3 => render(&args[1], &args[2], &args[3..]),
         Some("import") if args.len() >= 3 => import(&args[1], &args[2], &args[3..]),
         Some("audio-stress") => audio_stress(&args[1..]),
+        Some("audio-loopback") => audio_loopback(&args[1..]),
         Some("engine-bench") => engine_bench(&args[1..]),
         Some("plugins") => plugins::run(&args[1..]),
         _ => Err(USAGE.to_owned()),
@@ -146,7 +150,12 @@ fn audio_stress(args: &[String]) -> Result<(), String> {
                 None => vec![None],
             };
             for b in buffers {
-                configs.push(AudioSettings { host: Some(host.clone()), output: None, rate: Some(rate), buffer: b });
+                configs.push(AudioSettings {
+                    host: Some(host.clone()),
+                    rate: Some(rate),
+                    buffer: b,
+                    ..Default::default()
+                });
             }
         }
     }
@@ -192,6 +201,81 @@ fn audio_stress(args: &[String]) -> Result<(), String> {
         held = Some((out, h));
     }
     println!("{cycles} reopenings without a crash, transport kept its position");
+    Ok(())
+}
+
+/// Plays a click, records it with the real streams and tells where it lands.
+fn audio_loopback(args: &[String]) -> Result<(), String> {
+    use nova_core::arrangement::{Asset, TrackKind};
+    use nova_core::edit;
+    use nova_core::mixer::Input;
+    use nova_engine::audio_data::AudioData;
+    use nova_engine::capture::Log;
+    use nova_engine::plan::{Library, PlanUpdate, RenderOptions, RenderPlan};
+    use nova_engine::realtime::{Command, engine};
+    use nova_io::audio::{self, AudioSettings};
+    use nova_io::tape::{Setup, Tape};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+
+    let settings = AudioSettings { rate: opt(args, "--rate")?, ..Default::default() };
+    let mut slot = None;
+    let mut click = 0;
+    let out = audio::open(&settings, |rate| {
+        let mut p = Project::default();
+        let mut lib = Library { rate, ..Default::default() };
+        click = rate as usize;
+        let mut sound = vec![0.0; click * 2];
+        sound[click] = 0.8;
+        let played = edit::add_track(&mut p, TrackKind::Audio, None);
+        let asset = Asset { path: "click".into(), rate, channels: 1, frames: sound.len() as i64 };
+        edit::import_audio(&mut p, played, asset, Ticks::ZERO, "click");
+        let data = Arc::new(AudioData { rate, frames: sound.len(), channels: vec![sound] });
+        lib.files.extend(p.assets.keys().map(|id| (*id, data.clone())));
+        let armed = edit::add_track(&mut p, TrackKind::Audio, None);
+        if let Some(t) = edit::track_mut(&mut p, armed) {
+            t.routing.input = Input::External { first: 0, stereo: false };
+            t.mixer.arm = true;
+        }
+        let (eng, h) = engine(PlanUpdate::fresh(RenderPlan::compile_with(&p, rate, &lib, RenderOptions::default())));
+        slot = Some(h);
+        eng
+    })?;
+    let mut h = slot.ok_or("engine not created")?;
+    if let Some(e) = &out.input_error {
+        return Err(e.clone());
+    }
+    let input = out.input.as_ref().ok_or("no audio input")?;
+    println!("{} -> {} at {} Hz", out.device, input.device, out.rate);
+    let dir = std::env::temp_dir().join(format!("nova-loopback-{}", std::process::id()));
+    let packets = h.take_tape().ok_or("the engine has no tape")?;
+    let mut tape = Tape::start(packets, out.rate, Setup { dir: dir.clone(), ..Default::default() });
+    // Time to wire the ports, and for the dates to settle.
+    std::thread::sleep(Duration::from_secs(opt(args, "--wait")?.unwrap_or(2)));
+    h.send(Command::Record(true));
+    h.send(Command::Play(Ticks::ZERO));
+    std::thread::sleep(Duration::from_secs(2));
+    h.send(Command::Record(false));
+    std::thread::sleep(Duration::from_millis(500));
+    let mut log = Log::default();
+    while let Some(e) = h.next_logged() {
+        log.push(e);
+    }
+    let round_trip = out.round_trip.load(Relaxed);
+    let blocks = (out.frames.load(Relaxed), input.frames.load(Relaxed));
+    let xruns = out.xruns.load(Relaxed);
+    drop((out, h));
+    tape.close();
+    let reels = tape.lock().reels();
+    let reel = reels.first().ok_or("nothing was written")?;
+    let pass = log.take_passes(i64::MAX).into_iter().next().ok_or("nothing was recorded")?;
+    let sound = nova_io::decode::decode(&reel.path)?;
+    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    println!("blocks {blocks:?}, round trip {round_trip} samples, {} lost, {xruns} dropouts", reel.missing);
+    let at = sound.channels[0].iter().position(|x| x.abs() > 0.1).ok_or("the click did not come back")?;
+    let landed = reel.clock - reel.late + at as i64 - pass.clock + pass.song;
+    println!("click played at {click}, recorded at {landed}: {:+} samples", landed - click as i64);
     Ok(())
 }
 

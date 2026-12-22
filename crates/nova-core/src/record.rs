@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
-use crate::arrangement::{Clip, ClipContent, Fades, PlacementId, TrackId, TrackKind};
+use crate::arrangement::{AssetId, Clip, ClipContent, Fades, PlacementId, TrackId, TrackKind};
 use crate::automation::{Envelope, Point};
 use crate::clip_envelope::{ClipParam, Moves, joined};
 use crate::edit;
 use crate::notes::{Midi, Note, NoteId};
 use crate::project::{Project, RecordQuantization, TickRange};
 use crate::time::{Meter, Ticks};
+use crate::warp::{Warp, WarpMap, WarpMarker, WarpMode};
 
 /// A stretch of the song recorded in one go, and its notes in song time.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +19,42 @@ pub struct Take {
     pub notes: Vec<Note>,
     /// Controllers, in song time.
     pub moves: Vec<Moves>,
+}
+
+/// A stretch of the song recorded from a sound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sound {
+    pub range: TickRange,
+    pub asset: AssetId,
+    /// Frame of the file at the start of `range`, and at its end.
+    pub frame: i64,
+    pub end: i64,
+    /// Frames where the tempo changed while it was played, in song time.
+    pub joints: Vec<(Ticks, i64)>,
+    pub name: String,
+}
+
+/// Writes sounds on an audio track in the order they were played, the last one over the others.
+pub fn write_audio(p: &mut Project, track: TrackId, sounds: &[Sound]) -> Vec<PlacementId> {
+    let mut out = Vec::new();
+    for s in sounds.iter().filter(|s| !s.range.is_empty()) {
+        let Some(mut c) = edit::new_audio_placement(p, track, s.asset, s.range.start, &s.name) else { continue };
+        c.len = s.range.len;
+        let clip = Arc::make_mut(&mut c.clip);
+        clip.content = ClipContent::Audio { asset: s.asset, offset: s.frame };
+        if !s.joints.is_empty() {
+            // It keeps its place in the bars, whatever the tempo is there now.
+            let ends = [(s.range.start, s.frame), (s.range.end(), s.end)];
+            let markers = ends.iter().take(1).chain(&s.joints).chain(&ends[1..]);
+            let markers = markers.map(|(t, frame)| WarpMarker { frame: *frame, at: *t - s.range.start });
+            clip.warp =
+                WarpMap::new(markers.collect()).map(|map| Warp { map, mode: WarpMode::RePitch, start: Ticks::ZERO });
+        }
+        out.push(edit::place(p, track, c));
+    }
+    // Those that a later pass covered are gone.
+    out.retain(|id| edit::find(p, *id).is_some());
+    out
 }
 
 /// What a take does to an envelope, in song time: `None` puts it back at rest.
