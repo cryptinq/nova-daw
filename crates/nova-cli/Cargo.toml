@@ -11,6 +11,7 @@ publish.workspace = true
 nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
 nova-project = { path = "../nova-project" }
+nova-io = { path = "../nova-io" }
 hound = "3.5"
 
 [lints]

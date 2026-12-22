@@ -2,6 +2,8 @@
 //!
 //! nova-cli new PROJECT [--bpm N] [--metronome]
 //! nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N]
+//! nova-cli audio-stress [--cycles N]   reopen the output with other drivers, rates and buffer
+//!                                      sizes while the transport runs (silent)
 #![forbid(unsafe_code)]
 
 use std::path::Path;
@@ -13,13 +15,15 @@ use nova_core::time::{MAX_BPM, MIN_BPM, Ticks};
 const USAGE: &str = "\
 usage:
   nova-cli new PROJECT [--bpm N] [--metronome]
-  nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N]";
+  nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N]
+  nova-cli audio-stress [--cycles N]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("new") if args.len() >= 2 => new(&args[1], &args[2..]),
         Some("render") if args.len() >= 3 => render(&args[1], &args[2], &args[3..]),
+        Some("audio-stress") => audio_stress(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -72,5 +76,75 @@ fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
     }
     w.finalize().map_err(|e| e.to_string())?;
     println!("{out}: {frames} frames at {rate} Hz ({bars} bars)");
+    Ok(())
+}
+
+fn audio_stress(args: &[String]) -> Result<(), String> {
+    use nova_engine::plan::RenderPlan;
+    use nova_engine::realtime::{Command, engine};
+    use nova_io::audio::{self, AudioSettings};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Duration;
+
+    let cycles = opt::<usize>(args, "--cycles")?.unwrap_or(20);
+    let project = Project::default();
+    // Every (driver, rate, buffer) combination this machine offers.
+    let mut configs = Vec::new();
+    for host in audio::hosts() {
+        let base = AudioSettings { host: Some(host.clone()), ..Default::default() };
+        let Ok(caps) = audio::device_caps(&base) else { continue };
+        for &rate in caps.rates.iter().filter(|r| [44_100, 48_000].contains(*r)) {
+            let buffers: Vec<Option<u32>> = match caps.buffer {
+                Some((lo, hi)) => [128u32, 256, 1024].iter().map(|b| Some((*b).clamp(lo, hi))).collect(),
+                None => vec![None],
+            };
+            for b in buffers {
+                configs.push(AudioSettings { host: Some(host.clone()), output: None, rate: Some(rate), buffer: b });
+            }
+        }
+    }
+    if configs.is_empty() {
+        return Err("no audio output to test".into());
+    }
+    println!("{} configurations", configs.len());
+    let mut position = Ticks::ZERO;
+    let mut held = None;
+    for i in 0..cycles {
+        let s = &configs[i % configs.len()];
+        drop(held.take());
+        let mut handle_slot = None;
+        let out = audio::open(s, |rate| {
+            let (mut eng, mut h) = engine(Arc::new(RenderPlan::compile(&project, rate)), audio::MAX_FRAMES);
+            eng.restore(&nova_engine::render::Status { playing: true, position, ..Default::default() });
+            h.collect();
+            handle_slot = Some(h);
+            eng
+        })
+        .map_err(|e| format!("cycle {i} {s:?}: {e}"))?;
+        let mut h = handle_slot.ok_or("engine not created")?;
+        std::thread::sleep(Duration::from_millis(100));
+        let before = h.status().song_sample;
+        std::thread::sleep(Duration::from_millis(300));
+        let st = h.status();
+        let advanced = st.song_sample - before;
+        println!(
+            "cycle {i:>2}: {:<5} {:>6} Hz buffer {:>5} (callback {:>4}) | position {} -> {} | advanced {advanced} frames{}",
+            out.host,
+            out.rate,
+            out.buffer.map_or("auto".into(), |b| b.to_string()),
+            out.frames.load(Relaxed),
+            project.meter.to_bar_beat(position),
+            project.meter.to_bar_beat(st.position),
+            if out.failed.load(Relaxed) { " | DEVICE ERROR" } else { "" }
+        );
+        if !st.playing || advanced <= 0 {
+            return Err(format!("cycle {i}: the transport did not advance"));
+        }
+        position = st.position;
+        let _ = h.send(Command::Resume);
+        held = Some((out, h));
+    }
+    println!("{cycles} reopenings without a crash, transport kept its position");
     Ok(())
 }
