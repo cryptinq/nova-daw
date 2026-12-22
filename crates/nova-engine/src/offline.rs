@@ -179,10 +179,47 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_follows_the_song() {
+        use crate::live::Pulse::{self, *};
+        let mut p = Project::default();
+        (p.tempo.bpm, p.loop_on) = (125.0, true);
+        p.loop_brace = nova_core::project::TickRange { start: Ticks::ZERO, len: Ticks::quarters(4) };
+        let mut r = Renderer::new(PlanUpdate::fresh(RenderPlan::compile(&p, 48_000)));
+        let mut heard: Vec<(usize, Pulse)> = Vec::new();
+        let mut run = |r: &mut Renderer, blocks: usize| {
+            heard.clear();
+            for b in 0..blocks {
+                r.process(&mut [0.0; 2 * 333], 2);
+                heard.extend(r.pulses().iter().map(|(f, p)| (b * 333 + f, *p)));
+            }
+            heard.clone()
+        };
+        assert_eq!(run(&mut r, 3), []);
+        // From the last quarter but a bit: on the next sixteenth, then again with the loop.
+        r.play(Ticks::quarters(3) + Ticks(1_000));
+        let got = run(&mut r, 90);
+        // 960 samples from one clock to the next.
+        let first = 960 - 1_000 * 23_040 / nova_core::time::PPQ as usize;
+        let near = |a: usize, b: usize| a.abs_diff(b) <= 1;
+        assert_eq!(got[0], (0, Place(13)));
+        assert!(near(got[1].0, first) && got[1].1 == Clock, "{:?}", got[1]);
+        let go = got.iter().position(|x| x.1 == Go).unwrap();
+        assert!(near(got[go].0, first + 5 * 960) && got[go + 1] == (got[go].0, Clock));
+        let wrap = got.iter().position(|x| x.1 == Place(0)).unwrap();
+        assert_eq!(got[wrap + 1..wrap + 4].iter().map(|x| x.1).collect::<Vec<_>>(), [Go, Bar, Clock]);
+        assert!(near(got[wrap].0, first + 23 * 960) && got[wrap + 3].0 == got[wrap].0);
+        let clocks: Vec<usize> = got.iter().filter(|x| x.1 == Clock).map(|x| x.0).collect();
+        assert!(clocks.windows(2).all(|w| near(w[1] - w[0], 960)), "{clocks:?}");
+        r.stop();
+        assert_eq!(run(&mut r, 3), [(0, Stop)]);
+    }
+
+    #[test]
     fn ramp_click_lands_at_sample_532337() {
         let mut p = click_project();
         p.tempo = TempoMap {
             led: Vec::new(),
+            external: None,
             bpm: 120.0,
             suspended: false,
             points: vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: Ticks::quarters(16), bpm: 60.0 }],

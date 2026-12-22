@@ -53,13 +53,30 @@ pub struct SentEvent {
     pub message: Message,
 }
 
-/// The same with the time it is due.
+/// What the song tells those that follow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pulse {
+    /// 24 in a quarter note, while the song goes.
+    Clock,
+    /// It starts, or moved: the next [`Pulse::Go`] is on this sixteenth.
+    Place(u16),
+    Go,
+    /// The first bar since the song started or moved.
+    Bar,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Out {
+    Message { port: u16, channel: u8, message: Message },
+    Pulse(Pulse),
+}
+
+/// For the ports, with the time it is due.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutEvent {
     pub at: Instant,
-    pub port: u16,
-    pub channel: u8,
-    pub message: Message,
+    pub what: Out,
 }
 
 /// Adds an event after those of the same sample. Allocates nothing; `events` has room for

@@ -1,7 +1,7 @@
 //! Settings kept from one session to the next (`docs/spec/01-fenetre.md`, « Réglages »). Those
 //! that belong to a song are in the document.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nova_engine::auto_warp::Import;
@@ -86,6 +86,9 @@ pub struct Prefs {
     takeover: nova_core::remote::Takeover,
     remote_inputs: BTreeSet<String>,
     remote_outputs: BTreeSet<String>,
+    sync_inputs: BTreeSet<String>,
+    sync_outputs: BTreeMap<String, nova_io::midi::SyncOut>,
+    external_sync: bool,
 }
 
 impl Default for Prefs {
@@ -111,6 +114,9 @@ impl Default for Prefs {
             takeover: Default::default(),
             remote_inputs: BTreeSet::new(),
             remote_outputs: BTreeSet::new(),
+            sync_inputs: BTreeSet::new(),
+            sync_outputs: BTreeMap::new(),
+            external_sync: false,
         }
     }
 }
@@ -143,6 +149,9 @@ impl Prefs {
             takeover: nova.remote.takeover,
             remote_inputs: nova.remote.inputs.clone(),
             remote_outputs: nova.remote.outputs.clone(),
+            sync_inputs: nova.sync.inputs.clone(),
+            sync_outputs: nova.sync.outputs.clone(),
+            external_sync: nova.sync.on,
         }
     }
 
@@ -184,6 +193,9 @@ impl Prefs {
         nova.remote.takeover = self.takeover;
         nova.remote.inputs = self.remote_inputs;
         nova.remote.outputs = self.remote_outputs;
+        nova.sync.inputs = self.sync_inputs;
+        nova.sync.outputs = self.sync_outputs;
+        nova.sync.on = self.external_sync;
         nova.mixer.exclusive_solo = self.exclusive_solo;
         nova.mixer.exclusive_arm = self.exclusive_arm;
         nova.keymap = Keymap::with(&self.shortcuts);

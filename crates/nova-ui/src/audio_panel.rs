@@ -114,7 +114,11 @@ fn warp_row(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids:
 fn lead_row(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[PlacementId]) {
     let leads = clips.iter().all(|c| c.clip.warp.as_ref().is_some_and(|w| w.lead));
     let accent = Theme::current(ui.ctx()).accent;
-    ui.horizontal(|ui| {
+    let free = nova.project().tempo.external.is_none();
+    let row = ui.horizontal(|ui| {
+        if !free {
+            ui.disable();
+        }
         row_label(ui, s::LEAD_ROW);
         for (lead, text, tip) in [(false, s::FOLLOW_TEMPO, s::FOLLOW_TEMPO_TIP), (true, s::LEAD_TEMPO, s::LEAD_TIP)] {
             if small_toggle(ui, leads == lead, text, text, accent, tip).clicked() && leads != lead {
@@ -124,6 +128,9 @@ fn lead_row(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[PlacementI
             }
         }
     });
+    if !free {
+        row.response.on_hover_text(s::LEAD_IS_OFF);
+    }
 }
 
 fn update(p: &mut Project, ids: &[PlacementId], mut f: impl FnMut(&mut WarpParams)) {

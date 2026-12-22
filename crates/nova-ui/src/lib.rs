@@ -47,6 +47,7 @@ pub mod settings;
 pub mod slicing;
 pub mod strings;
 pub mod strip;
+pub mod sync;
 pub mod takes;
 pub mod theme;
 pub mod wave_gpu;

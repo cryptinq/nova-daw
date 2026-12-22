@@ -116,7 +116,7 @@ fn set(nova: &mut Nova, to: To, v: f64, now: f64) {
             nova.automation.latch = true;
             automation::control(nova, s::UNDO_PARAMETER, |p| {
                 if id == ParamId::Tempo {
-                    if p.tempo.led.is_empty() {
+                    if p.tempo.led.is_empty() && p.tempo.external.is_none() {
                         p.tempo.bpm = core::tempo_at(p, v);
                     }
                 } else if let Some(t) = nova_core::edit::track_mut(p, track) {

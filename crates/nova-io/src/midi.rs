@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use nova_core::midi::{ALL_NOTES_OFF, Message};
 use nova_core::remote::{By, How};
-use nova_engine::live::{LiveEvent, OutEvent, Source};
+use nova_core::sync::Sync;
+use nova_engine::live::{LiveEvent, Out, OutEvent, Pulse, Source};
 
 const CLIENT: &str = "Nova";
 /// How often the list of ports is read again.
@@ -32,10 +33,42 @@ pub struct Wanted {
     pub remote_out: BTreeSet<String>,
     /// What is mapped to a control: tracks do not hear it.
     pub claimed: Vec<(By, How)>,
+    /// Inputs that give a clock to follow, and outputs that follow the song.
+    pub sync_in: BTreeSet<String>,
+    pub sync_out: BTreeMap<String, SyncOut>,
+}
+
+/// How a port follows the song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct SyncOut {
+    /// For what knows no song position: it starts on a bar.
+    pub pattern: bool,
+    /// Tenths of a millisecond.
+    pub delay: i32,
+}
+
+impl SyncOut {
+    /// What the port is told. `place`: the last place given.
+    fn say(self, p: Pulse, place: u16) -> Option<Sync> {
+        Some(match p {
+            Pulse::Clock => Sync::Clock,
+            Pulse::Stop => Sync::Stop,
+            Pulse::Bar if self.pattern => Sync::Start,
+            Pulse::Place(at) if !self.pattern => Sync::Position(at),
+            Pulse::Go if !self.pattern && place == 0 => Sync::Start,
+            Pulse::Go if !self.pattern => Sync::Continue,
+            _ => return None,
+        })
+    }
+
+    fn due(self, at: Instant) -> Instant {
+        let d = Duration::from_micros(u64::from(self.delay.unsigned_abs()) * 100);
+        if self.delay < 0 { at.checked_sub(d).unwrap_or(at) } else { at + d }
+    }
 }
 
 /// Called when a message is there for the interface.
-pub type Wake = Arc<dyn Fn() + Send + Sync>;
+pub type Wake = Arc<dyn Fn() + Send + std::marker::Sync>;
 
 /// Messages for the interface.
 #[derive(Default)]
@@ -44,12 +77,32 @@ struct Remote {
     ports: BTreeSet<u16>,
     claimed: Vec<(By, How)>,
     heard: VecDeque<(u8, Message)>,
+    /// Ports whose clock may be followed, the one that is, and what it said.
+    sync: BTreeSet<u16>,
+    leader: Option<(u16, Instant)>,
+    clock: VecDeque<(Instant, Sync)>,
 }
 
 /// More than this many messages in a frame are too many to follow: the oldest are left out.
 const MAX_HEARD: usize = 4_096;
+/// After this long without a word, a clock is given up.
+const SILENCE: Duration = Duration::from_secs(1);
 
 impl Remote {
+    /// One clock at a time: another port is heard once the first has been silent for a while.
+    fn hear_sync(&mut self, port: u16, at: Instant, s: Sync) -> bool {
+        let taken = self.leader.is_some_and(|(p, t)| p != port && at.saturating_duration_since(t) < SILENCE);
+        if taken || !self.sync.contains(&port) {
+            return false;
+        }
+        self.leader = Some((port, at));
+        if self.clock.len() == MAX_HEARD {
+            self.clock.pop_front();
+        }
+        self.clock.push_back((at, s));
+        true
+    }
+
     fn takes(&self, port: u16) -> bool {
         self.ports.contains(&port)
     }
@@ -88,6 +141,12 @@ struct State {
 }
 
 impl State {
+    /// Ports that follow the song.
+    fn followers(&self) -> Vec<(u16, SyncOut)> {
+        let number = |name: &str| self.names.iter().position(|n| n == name).map(|i| i as u16);
+        self.wanted.sync_out.iter().filter_map(|(n, how)| Some((number(n)?, *how))).collect()
+    }
+
     fn number(&mut self, name: &str) -> u16 {
         if let Some(i) = self.names.iter().position(|n| n == name) {
             return i as u16;
@@ -181,12 +240,14 @@ impl MidiPorts {
         let mut st = lock(&self.shared.state);
         if st.wanted != *wanted {
             st.wanted = wanted.clone();
-            for name in wanted.outputs.iter().chain(&wanted.remote_out).chain(&wanted.remote_in) {
+            let sync = wanted.sync_out.keys().chain(&wanted.sync_in);
+            for name in wanted.outputs.iter().chain(&wanted.remote_out).chain(&wanted.remote_in).chain(sync) {
                 st.number(name);
             }
             let mut remote = lock(&self.shared.remote);
             remote.ports = wanted.remote_in.iter().map(|n| st.number(n)).collect();
             remote.claimed = wanted.claimed.clone();
+            remote.sync = wanted.sync_in.iter().map(|n| st.number(n)).collect();
             drop(remote);
             drop(st);
             self.threads.iter().for_each(|t| t.thread().unpark());
@@ -202,6 +263,11 @@ impl MidiPorts {
     /// What was received for controls since the last call.
     pub fn remote(&self) -> Vec<(u8, Message)> {
         lock(&self.shared.remote).heard.drain(..).collect()
+    }
+
+    /// What the clock that is followed said since the last call.
+    pub fn sync(&self) -> Vec<(Instant, Sync)> {
+        lock(&self.shared.remote).clock.drain(..).collect()
     }
 
     /// Tells the controllers where a control is.
@@ -274,7 +340,7 @@ fn scan_inputs(shared: &Shared, open: &mut HashMap<String, (u16, MidiInputConnec
         st.inputs = found.iter().map(|f| f.0.clone()).collect();
         st.wanted.clone()
     };
-    let used = |name: &str| wanted.input_on(name) || wanted.remote_in.contains(name);
+    let used = |name: &str| wanted.input_on(name) || wanted.remote_in.contains(name) || wanted.sync_in.contains(name);
     let keep = |name: &str| used(name) && found.iter().any(|f| f.0 == name);
     let gone: Vec<String> = open.keys().filter(|n| !keep(n)).cloned().collect();
     for name in gone {
@@ -295,7 +361,15 @@ fn scan_inputs(shared: &Shared, open: &mut HashMap<String, (u16, MidiInputConnec
         let (live, remote, state) = (shared.live.clone(), shared.remote.clone(), shared.state.clone());
         let own = name.clone();
         let received = move |_: u64, bytes: &[u8], _: &mut ()| {
-            let at = Some(Instant::now());
+            let now = Instant::now();
+            if let Some(s) = Sync::parse(bytes) {
+                let mut r = lock(&remote);
+                let news = r.hear_sync(number, now, s) && s != Sync::Clock;
+                let wake = r.wake.clone().filter(|_| news);
+                drop(r);
+                return wake.into_iter().for_each(|w| w());
+            }
+            let at = Some(now);
             if let Some((channel, message)) = Message::parse(bytes) {
                 let (heard, wake) = {
                     let mut r = lock(&remote);
@@ -325,7 +399,8 @@ fn scan_outputs(shared: &Shared) {
         let mut st = lock(&shared.state);
         st.outputs = found.iter().map(|f| f.0.clone()).collect();
         for (name, port) in found {
-            if st.wanted.outputs.contains(&name) || st.wanted.remote_out.contains(&name) {
+            let w = &st.wanted;
+            if w.outputs.contains(&name) || w.remote_out.contains(&name) || w.sync_out.contains_key(&name) {
                 wanted.push((st.number(&name), port));
             }
         }
@@ -344,8 +419,10 @@ fn scan_outputs(shared: &Shared) {
 
 /// Sends each message when it is due.
 fn send(shared: &Shared) {
-    // By time, the earliest last.
-    let mut waiting: Vec<OutEvent> = Vec::new();
+    // By time, the earliest last: port, bytes and how many.
+    let mut waiting: Vec<(Instant, u16, [u8; 3], usize)> = Vec::new();
+    // Last place of the song that was given.
+    let mut place = 0;
     let silence = || {
         for c in lock(&shared.open).values_mut() {
             for channel in 0..16 {
@@ -362,17 +439,31 @@ fn send(shared: &Shared) {
                 silence();
             }
             while let Some(e) = sent.0.as_mut().and_then(|c| c.pop().ok()) {
-                // After those due at the same time.
-                let at = waiting.partition_point(|w| w.at > e.at);
-                waiting.insert(at, e);
+                let mut wait = |at: Instant, port: u16, (bytes, n): ([u8; 3], usize)| {
+                    // After those due at the same time.
+                    let k = waiting.partition_point(|w| w.0 > at);
+                    waiting.insert(k, (at, port, bytes, n));
+                };
+                match e.what {
+                    Out::Message { port, channel, message } => wait(e.at, port, message.bytes(channel)),
+                    Out::Pulse(p) => {
+                        if let Pulse::Place(at) = p {
+                            place = at;
+                        }
+                        for (port, how) in lock(&shared.state).followers() {
+                            if let Some(s) = how.say(p, place) {
+                                wait(how.due(e.at), port, s.bytes());
+                            }
+                        }
+                    }
+                }
             }
         }
         let now = Instant::now();
         let idle = {
             let mut open = lock(&shared.open);
-            while let Some(e) = waiting.pop_if(|e| e.at <= now) {
-                if let Some(c) = open.get_mut(&e.port) {
-                    let (bytes, n) = e.message.bytes(e.channel);
+            while let Some((_, port, bytes, n)) = waiting.pop_if(|e| e.0 <= now) {
+                if let Some(c) = open.get_mut(&port) {
                     let _ = c.send(&bytes[..n]);
                 }
             }
@@ -435,12 +526,15 @@ mod tests {
         let number = ports.names().iter().position(|n| *n == name).unwrap() as u16;
         assert!(wait(&|| lock(&ports.shared.open).contains_key(&number)));
         std::thread::sleep(100 * TICK);
+        // The ports are silenced when an engine is attached: that may come back too.
+        while heard.pop().is_ok() {}
         // Given late first: sent in order of time.
         let start = Instant::now();
         let on = Message::On { key: 60, velocity: 99 };
         let off = Message::Off { key: 60, velocity: 3 };
         for (ms, message) in [(80, off), (40, on)] {
-            give.push(OutEvent { at: start + ms * TICK, port: number, channel: 2, message }).unwrap();
+            let what = Out::Message { port: number, channel: 2, message };
+            give.push(OutEvent { at: start + ms * TICK, what }).unwrap();
         }
         std::thread::sleep(200 * TICK);
         let got: Vec<LiveEvent> = std::iter::from_fn(|| heard.pop().ok()).collect();
@@ -467,5 +561,21 @@ mod tests {
         assert_eq!(ports.remote(), [(2, mapped), (2, other)]);
         let got: Vec<Message> = std::iter::from_fn(|| heard.pop().ok()).map(|e| e.message).collect();
         assert_eq!(got, [other]);
+
+        // The clock, 5 ms late.
+        let sync_out = [(name.clone(), SyncOut { pattern: false, delay: 50 })].into();
+        ports.set_wanted(&Wanted { sync_in: [name.clone()].into(), sync_out, ..Default::default() });
+        std::thread::sleep(20 * TICK);
+        let start = Instant::now();
+        let song = [Pulse::Place(300), Pulse::Go, Pulse::Bar, Pulse::Clock, Pulse::Clock, Pulse::Stop];
+        for (k, p) in song.into_iter().enumerate() {
+            give.push(OutEvent { at: start + (10 + 20 * k as u32) * TICK, what: Out::Pulse(p) }).unwrap();
+        }
+        std::thread::sleep(200 * TICK);
+        let got = ports.sync();
+        let said: Vec<Sync> = got.iter().map(|x| x.1).collect();
+        assert_eq!(said, [Sync::Position(300), Sync::Continue, Sync::Clock, Sync::Clock, Sync::Stop]);
+        let ms = (got[2].0 - start).as_secs_f64() * 1e3;
+        assert!((75.0..90.0).contains(&ms), "{ms}");
     }
 }

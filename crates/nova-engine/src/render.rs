@@ -6,15 +6,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use nova_core::arrangement::TrackId;
-use nova_core::time::Ticks;
+use nova_core::time::{PPQ, Ticks};
 
 use crate::capture::{Entry, Logged, MAX_LOGGED, PACKET, Packed, Packet};
 use crate::graph::{CHUNK, Chunk, GraphState, MAX_SEGMENTS, Segment};
-use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, SPARE, SentEvent};
+use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, Pulse, SPARE, SentEvent};
 use crate::plan::{ClickOn, PlanUpdate, RenderPlan};
 use crate::pool::Pool;
 
 const MAX_VOICES: usize = 8;
+/// In one call. Beyond, they are lost.
+const MAX_PULSES: usize = 256;
+/// Between two clocks, and in a sixteenth.
+const CLOCK: i64 = PPQ / nova_core::sync::CLOCKS;
+const SIXTEENTH: i64 = PPQ / 4;
 
 #[derive(Debug, Clone, Copy)]
 struct Voice {
@@ -42,6 +47,8 @@ pub struct Status {
     pub recording: bool,
     /// Samples of what is pre-listened to that were heard.
     pub cue: Option<i64>,
+    /// When `position` is heard.
+    pub at: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +81,15 @@ pub struct Renderer {
     live: Vec<(usize, LiveEvent)>,
     /// For the ports, since the last call.
     sent: Vec<SentEvent>,
+    /// For those that follow the song, since the last call, by frame.
+    pulses: Vec<(usize, Pulse)>,
+    /// The song started or moved: they have to be told where it is.
+    moved: bool,
+    /// Sixteenth where they start again, and first bar.
+    go: Option<i64>,
+    bar: Option<Ticks>,
+    /// They were told that the song goes.
+    going: bool,
     /// What the ports still hold, by track and port.
     held: HeldKeys<(TrackId, u16)>,
     clock: i64,
@@ -139,6 +155,11 @@ impl Renderer {
             slice: None,
             live: Vec::with_capacity(MAX_EVENTS),
             sent: Vec::with_capacity(MAX_EVENTS + SPARE),
+            pulses: Vec::with_capacity(MAX_PULSES),
+            moved: false,
+            go: None,
+            bar: None,
+            going: false,
             held: HeldKeys::default(),
             clock: 0,
             count_in: None,
@@ -167,6 +188,56 @@ impl Renderer {
     /// What the last call sends to the ports, in the order of each track.
     pub fn sent(&self) -> &[SentEvent] {
         &self.sent
+    }
+
+    /// What those that follow the song are told of the last call.
+    pub fn pulses(&self) -> &[(usize, Pulse)] {
+        &self.pulses
+    }
+
+    fn pulse(&mut self, frame: usize, p: Pulse) {
+        if self.pulses.len() < self.pulses.capacity() {
+            self.pulses.push((frame, p));
+        }
+    }
+
+    /// Tells about `n` samples of the song from `pos`, heard from `frame`.
+    fn tell(&mut self, frame: usize, pos: i64, n: usize) {
+        let plan = self.plan.clone();
+        let (tempo, rate) = (&plan.tempo, plan.rate);
+        let end = pos + n as i64;
+        let mut at = tempo.ticks_at_seconds(pos as f64 / self.rate());
+        // Rounding may put a grid line just before.
+        if tempo.sample_at(at + Ticks(1), rate) >= pos && tempo.sample_at(at, rate) >= pos {
+            at = Ticks(at.0 - 1);
+        }
+        if std::mem::take(&mut self.moved) {
+            let six = at.0.div_euclid(SIXTEENTH) + 1;
+            self.pulse(frame, Pulse::Place(six.clamp(0, 16_383) as u16));
+            self.go = Some(six);
+            let bar = plan.meter.to_bar_beat(at).bar + 1;
+            self.bar = Some(plan.meter.from_bar_beat(bar, 1, 1));
+            self.going = true;
+        }
+        let mut k = at.0.div_euclid(CLOCK) + 1;
+        loop {
+            let t = Ticks(k * CLOCK);
+            let s = tempo.sample_at(t, rate);
+            if s >= end {
+                return;
+            }
+            if s >= pos {
+                let frame = frame + (s - pos) as usize;
+                if self.go.take_if(|six| *six * SIXTEENTH <= t.0).is_some() {
+                    self.pulse(frame, Pulse::Go);
+                }
+                if self.bar.take_if(|b| *b <= t).is_some() {
+                    self.pulse(frame, Pulse::Bar);
+                }
+                self.pulse(frame, Pulse::Clock);
+            }
+            k += 1;
+        }
     }
 
     /// Where armed tracks send what they take in.
@@ -309,6 +380,7 @@ impl Renderer {
 
     fn log_move(&mut self) {
         let song = self.running().then_some(self.song_sample);
+        self.moved = song.is_some();
         self.log(self.clock, Logged::Move { song, tempo: self.plan.tempo_id });
     }
 
@@ -382,6 +454,7 @@ impl Renderer {
             count_in: self.count_in.map(|c| Ticks((c.len.0 as f64 * c.left as f64 / c.of as f64).ceil() as i64)),
             recording: self.recording,
             cue: None,
+            at: None,
         };
         self.peak = [0.0; 2];
         s
@@ -403,6 +476,7 @@ impl Renderer {
         }
         let mut done = 0;
         self.sent.clear();
+        self.pulses.clear();
         while done < total {
             done += self.process_chunk(
                 (&input[done * inputs..], inputs),
@@ -431,6 +505,9 @@ impl Renderer {
         let mut count = 0;
         let mut done = 0;
         let running = self.running();
+        if !running && std::mem::take(&mut self.going) {
+            self.pulse(first, Pulse::Stop);
+        }
         let (since, before) = (self.since_move, self.before_move);
         let frames = match self.count_in {
             Some(c) => frames.min(c.left as usize),
@@ -479,6 +556,7 @@ impl Renderer {
             start.get_or_insert(pos);
             segments[count] = Segment { offset: done, n, song: pos };
             count += 1;
+            self.tell(first + done, pos, n);
             self.song_sample += n as i64;
             self.clock += n as i64;
             self.since_move += n as i64;

@@ -224,6 +224,10 @@ impl AudioPort for LiveAudio {
         self.midi.remote()
     }
 
+    fn sync(&mut self) -> Vec<(std::time::Instant, nova_core::sync::Sync)> {
+        self.midi.sync()
+    }
+
     fn feedback(&mut self, channel: u8, m: nova_core::midi::Message) {
         self.midi.feedback(channel, m);
     }

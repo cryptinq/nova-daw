@@ -71,6 +71,13 @@ impl History {
         self.revision += 1;
     }
 
+    /// The song goes at the tempo of a clock, or at its own again. That is not a change of the
+    /// document: nothing to undo or to save.
+    pub fn follow_tempo(&mut self, bpm: Option<f64>) {
+        self.project.tempo.external = bpm;
+        self.undo.iter_mut().chain(&mut self.redo).for_each(|s| s.before.tempo.external = bpm);
+    }
+
     pub fn begin_gesture(&mut self, label: &'static str) {
         self.gesture = Some((label, false));
     }

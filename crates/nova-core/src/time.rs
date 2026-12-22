@@ -197,6 +197,9 @@ pub struct TempoMap {
     /// replace the points, which are kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub led: Vec<TempoPoint>,
+    /// Tempo of the clock that is followed: it replaces all the others. Not part of the song.
+    #[serde(skip)]
+    pub external: Option<f64>,
 }
 
 impl Default for TempoMap {
@@ -243,11 +246,19 @@ fn segment_seconds((s, e, b0, b1): Segment, a: Ticks, b: Ticks) -> f64 {
 
 impl TempoMap {
     pub fn constant(bpm: f64) -> TempoMap {
-        TempoMap { bpm, points: Vec::new(), suspended: false, led: Vec::new() }
+        TempoMap { bpm, points: Vec::new(), suspended: false, led: Vec::new(), external: None }
+    }
+
+    /// Tempo where there are no points.
+    fn base(&self) -> f64 {
+        self.external.unwrap_or(self.bpm)
     }
 
     /// The automation, when it drives the tempo.
     pub fn active_points(&self) -> Option<&[TempoPoint]> {
+        if self.external.is_some() {
+            return None;
+        }
         if !self.led.is_empty() {
             return Some(&self.led);
         }
@@ -263,7 +274,7 @@ impl TempoMap {
     pub fn bpm_at(&self, t: Ticks) -> f64 {
         let p = self.active_points().unwrap_or_default();
         match p.iter().position(|q| q.at > t) {
-            None => p.last().map_or(self.bpm, |q| q.bpm),
+            None => p.last().map_or(self.base(), |q| q.bpm),
             Some(0) => p[0].bpm,
             Some(i) => {
                 let (a, b) = (p[i - 1], p[i]);
@@ -278,7 +289,7 @@ impl TempoMap {
     fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
         let p = self.active_points().unwrap_or_default();
         let start = Ticks(i64::MIN / 4);
-        let first = p.first().map_or(self.bpm, |q| q.bpm);
+        let first = p.first().map_or(self.base(), |q| q.bpm);
         let lead = (start, p.first().map(|q| q.at), first, first);
         let ramps = p.windows(2).map(|w| (w[0].at, Some(w[1].at), w[0].bpm, w[1].bpm));
         let last = p.last().map(|q| (q.at, None, q.bpm, q.bpm));
@@ -302,7 +313,7 @@ impl TempoMap {
     pub fn quarters_at_seconds(&self, secs: f64) -> f64 {
         if secs < 0.0 {
             // Before tick 0 the first segment's tempo holds.
-            return secs * self.segments().next().map_or(self.bpm, |s| s.2) / 60.0;
+            return secs * self.segments().next().map_or(self.base(), |s| s.2) / 60.0;
         }
         let mut left = secs;
         for segment @ (s, e, b0, b1) in self.segments() {
@@ -357,6 +368,7 @@ mod tests {
         let end = meter.from_bar_beat(5, 1, 1);
         let map = TempoMap {
             led: Vec::new(),
+            external: None,
             bpm: 120.0,
             suspended: false,
             points: vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: end, bpm: 60.0 }],
@@ -372,6 +384,7 @@ mod tests {
     fn seconds_and_ticks_round_trip_on_a_ramp() {
         let map = TempoMap {
             led: Vec::new(),
+            external: None,
             bpm: 120.0,
             suspended: false,
             points: vec![

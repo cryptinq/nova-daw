@@ -59,6 +59,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         bar.show(ui, |ui| {
             file_menu(nova, ui);
             separator(ui);
+            crate::sync::control(nova, ui);
             tempo(nova, ui);
             separator(ui);
             signature(nova, ui);
@@ -122,12 +123,15 @@ fn file_menu(nova: &mut Nova, ui: &mut Ui) {
 }
 
 fn tempo(nova: &mut Nova, ui: &mut Ui) {
-    let bpm = crate::automation::tempo(nova);
+    // Rounded first: 131.998 is 132.00, not 131 and 100 hundredths.
+    let bpm = (crate::automation::tempo(nova) * 100.0).round() / 100.0;
     let whole = bpm.trunc();
     let hundredths = ((bpm - whole) * 100.0).round();
-    let own = nova.project().tempo.led.is_empty();
+    let t = &nova.project().tempo;
+    let why = if t.external.is_some() { s::TEMPO_IS_EXTERNAL } else { s::TEMPO_IS_LED };
+    let own = t.external.is_none() && t.led.is_empty();
     let out = NumField::new(s::TEMPO, whole, MIN_BPM, MAX_BPM).default_value(120.0).chars(3).enabled(own).show(ui);
-    let out = out_on_hover(out, if own { s::TEMPO } else { s::TEMPO_IS_LED });
+    let out = out_on_hover(out, if own { s::TEMPO } else { why });
     crate::automation::attach(nova, ui, &out.response, nova_core::project::MAIN, ParamId::Tempo);
     edit(nova, &out, s::UNDO_TEMPO, |p, v| p.tempo.bpm = (v + hundredths / 100.0).clamp(MIN_BPM, MAX_BPM));
     let out = NumField::new(s::TEMPO_HUNDREDTHS, hundredths, 0.0, 99.0)
@@ -150,8 +154,9 @@ fn out_on_hover(mut out: NumOutput, text: &str) -> NumOutput {
 
 /// Tap tempo: the tempo follows the average interval of the last taps, from the second tap.
 pub fn tap(nova: &mut Nova, now: f64) {
-    if !nova.project().tempo.led.is_empty() {
-        nova.view.message = s::TEMPO_IS_LED.to_owned();
+    let t = &nova.project().tempo;
+    if t.external.is_some() || !t.led.is_empty() {
+        nova.view.message = if t.external.is_some() { s::TEMPO_IS_EXTERNAL } else { s::TEMPO_IS_LED }.to_owned();
         return;
     }
     let taps = &mut nova.view.taps;

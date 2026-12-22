@@ -378,6 +378,11 @@ fn midi_tab(nova: &mut Nova, ui: &mut egui::Ui) {
             if named(r, s::REMOTE, name, on).changed() {
                 set_in(&mut nova.remote.inputs, name, on);
             }
+            let mut on = nova.sync.inputs.contains(name);
+            let r = ui.checkbox(&mut on, s::SYNC).on_hover_text(s::SYNC_IN_TIP);
+            if named(r, s::SYNC, name, on).changed() {
+                set_in(&mut nova.sync.inputs, name, on);
+            }
         });
     }
     let none = |ui: &mut egui::Ui, list: &[String]| {
@@ -396,6 +401,34 @@ fn midi_tab(nova: &mut Nova, ui: &mut egui::Ui) {
             if named(r, s::REMOTE, name, on).changed() {
                 set_in(&mut nova.remote.outputs, name, on);
             }
+            let mut on = nova.sync.outputs.contains_key(name);
+            let r = ui.checkbox(&mut on, s::SYNC).on_hover_text(s::SYNC_OUT_TIP);
+            if named(r, s::SYNC, name, on).changed() {
+                if on {
+                    nova.sync.outputs.insert(name.clone(), Default::default());
+                } else {
+                    nova.sync.outputs.remove(name);
+                }
+            }
+            let Some(how) = nova.sync.outputs.get_mut(name) else { return };
+            for (pattern, text) in [(false, s::CLOCK_SONG), (true, s::CLOCK_PATTERN)] {
+                let what = format!("{}, {text}", s::CLOCK_TYPE);
+                let on = how.pattern == pattern;
+                let r = crate::widgets::small_toggle(ui, on, text, &s::of(&what, name), th.accent, s::CLOCK_TYPE_TIP);
+                if r.clicked() {
+                    how.pattern = pattern;
+                }
+            }
+            let ms = f64::from(how.delay) / 10.0;
+            let field = crate::widgets::NumField::new(&s::of(s::CLOCK_DELAY, name), ms, -100.0, 100.0)
+                .default_value(0.0)
+                .chars(8)
+                .text(format!("{ms:.1} ms"))
+                .show(ui);
+            if let Some(v) = field.value {
+                how.delay = (v * 10.0).round() as i32;
+            }
+            field.response.on_hover_text(s::CLOCK_DELAY_TIP);
         });
     }
     none(ui, &outputs);

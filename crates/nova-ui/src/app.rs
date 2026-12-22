@@ -61,6 +61,8 @@ pub trait AudioPort {
     fn want_midi(&mut self, wanted: &Wanted);
     /// What was received for controls since the last call.
     fn remote(&mut self) -> Vec<(u8, nova_core::midi::Message)>;
+    /// What the clock that is followed said since the last call.
+    fn sync(&mut self) -> Vec<(std::time::Instant, nova_core::sync::Sync)>;
     /// Tells the controllers where a control is.
     fn feedback(&mut self, channel: u8, m: nova_core::midi::Message);
     /// Next entry of the log of what was played.
@@ -206,6 +208,7 @@ pub struct Nova {
     pub automation: crate::automation::AutomationUi,
     pub live: crate::live::Live,
     pub remote: crate::remote::RemoteUi,
+    pub sync: crate::sync::SyncUi,
     pub recorder: crate::record::Recorder,
     pub mixer: crate::strip::MixerView,
     pub device_view: crate::device_view::DeviceViewState,
@@ -222,6 +225,8 @@ pub struct Nova {
     pub compiler: Compiler,
     sent_options: RenderOptions,
     sent_revision: Option<u64>,
+    /// Tempo of the clock that is followed.
+    sent_tempo: Option<f64>,
     sent_rate: u32,
     sent_media: u64,
     sent_rack: u64,
@@ -253,6 +258,7 @@ impl Nova {
             automation: Default::default(),
             live: Default::default(),
             remote: Default::default(),
+            sync: Default::default(),
             recorder: Default::default(),
             mixer: Default::default(),
             device_view: Default::default(),
@@ -268,6 +274,7 @@ impl Nova {
             compiler: Compiler::default(),
             sent_options: RenderOptions::default(),
             sent_revision: None,
+            sent_tempo: None,
             sent_rate: 0,
             sent_media: 0,
             sent_rack: 0,
@@ -327,6 +334,7 @@ impl Nova {
         let ports = self.audio.midi_names();
         if self.sent_revision == Some(self.history.revision())
             && self.sent_rate == rate
+            && self.sent_tempo == self.history.project().tempo.external
             && self.sent_media == self.media.version()
             && self.sent_rack == self.plugins.rack.version()
             && self.sent_options == opts
@@ -353,6 +361,7 @@ impl Nova {
             self.recorder.sent(update.plan.tempo_id, &update.plan.tempo);
             self.sent_revision = Some(self.history.revision());
             self.sent_rate = rate;
+            self.sent_tempo = self.history.project().tempo.external;
             self.sent_media = self.media.version();
             self.sent_rack = self.plugins.rack.version();
             self.sent_options = opts;
@@ -547,6 +556,7 @@ impl Nova {
         }
         self.audio.collect();
         self.status = self.audio.status();
+        crate::sync::update(self);
         crate::record::update(self);
         crate::automation::update(self);
         crate::automation::draw_key(self, &ctx);

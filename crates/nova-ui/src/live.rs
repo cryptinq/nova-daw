@@ -55,7 +55,8 @@ pub struct Live {
     /// Input ports turned on or off by the user.
     pub inputs: BTreeMap<String, bool>,
     saved: Option<(PathBuf, BTreeMap<String, bool>)>,
-    wanted_revision: Option<(u64, (usize, usize))>,
+    /// What was asked of the ports, for this revision.
+    wanted: Option<(u64, Wanted)>,
 }
 
 impl Default for Live {
@@ -69,7 +70,7 @@ impl Default for Live {
             until: None,
             inputs: BTreeMap::new(),
             saved: None,
-            wanted_revision: None,
+            wanted: None,
         }
     }
 }
@@ -210,9 +211,13 @@ pub fn update(nova: &mut Nova, ctx: &egui::Context) {
         }
     }
     let revision = nova.history.revision();
-    let ports = (nova.remote.inputs.len(), nova.remote.outputs.len());
-    if changed || l.saved.is_none() || l.wanted_revision != Some((revision, ports)) {
-        l.wanted_revision = Some((revision, ports));
+    let (r, y) = (&nova.remote, &nova.sync);
+    let same = l.wanted.as_ref().is_some_and(|(rev, w)| {
+        *rev == revision
+            && (&w.remote_in, &w.remote_out) == (&r.inputs, &r.outputs)
+            && (&w.sync_in, &w.sync_out) == (&y.inputs, &y.outputs)
+    });
+    if changed || l.saved.is_none() || !same {
         let inputs = l.inputs.clone();
         let tracks = nova.project().tracks.iter().filter(|t| t.kind == TrackKind::Midi && t.instrument().is_none());
         let outputs = tracks.filter_map(|t| match &t.midi.output {
@@ -225,7 +230,10 @@ pub fn update(nova: &mut Nova, ctx: &egui::Context) {
             remote_in: nova.remote.inputs.clone(),
             remote_out: nova.remote.outputs.clone(),
             claimed: crate::remote::claimed(nova.project()),
+            sync_in: nova.sync.inputs.clone(),
+            sync_out: nova.sync.outputs.clone(),
         };
         nova.audio.want_midi(&wanted);
+        nova.live.wanted = Some((revision, wanted));
     }
 }

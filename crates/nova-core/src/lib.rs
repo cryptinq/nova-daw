@@ -25,5 +25,6 @@ pub mod record;
 pub mod remote;
 pub mod scale;
 pub mod slice;
+pub mod sync;
 pub mod time;
 pub mod warp;

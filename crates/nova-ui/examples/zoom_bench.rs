@@ -88,6 +88,9 @@ impl AudioPort for NoAudio {
     fn remote(&mut self) -> Vec<(u8, nova_core::midi::Message)> {
         Vec::new()
     }
+    fn sync(&mut self) -> Vec<(std::time::Instant, nova_core::sync::Sync)> {
+        Vec::new()
+    }
     fn feedback(&mut self, _channel: u8, _m: nova_core::midi::Message) {}
 }
 

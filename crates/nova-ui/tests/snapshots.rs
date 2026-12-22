@@ -23,6 +23,8 @@ struct StepPort {
     writer: nova_io::tape::Writer,
     dir: std::path::PathBuf,
     played: Vec<f32>,
+    /// Its own time: 1024 samples per frame.
+    blocks: u32,
 }
 
 type Messages = std::cell::RefCell<Vec<(u8, nova_core::midi::Message)>>;
@@ -30,7 +32,15 @@ type Messages = std::cell::RefCell<Vec<(u8, nova_core::midi::Message)>>;
 thread_local! {
     /// What a controller sends, and what it is told.
     static HEARD: Messages = const { std::cell::RefCell::new(Vec::new()) };
+    /// A clock, in seconds since the port was made.
+    static CLOCK: std::cell::RefCell<Vec<(f64, nova_core::sync::Sync)>> = const { std::cell::RefCell::new(Vec::new()) };
     static TOLD: Messages = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// When the time of the test ports starts.
+fn epoch() -> std::time::Instant {
+    static AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(std::time::Instant::now)
 }
 
 impl Drop for StepPort {
@@ -58,6 +68,7 @@ impl StepPort {
             writer: nova_io::tape::Writer::new(48_000),
             dir: std::env::temp_dir().join(format!("nova-ui-test-{}-{n}", std::process::id())),
             played: vec![0.0; 2_048],
+            blocks: 0,
         }
     }
 }
@@ -86,7 +97,9 @@ impl AudioPort for StepPort {
             self.log.push_back(e);
             true
         });
-        Status { cue: self.cue.position(), ..self.renderer.take_status() }
+        self.blocks += 1;
+        let at = Some(epoch() + std::time::Duration::from_secs_f64(f64::from(self.blocks) * 1_024.0 / 48_000.0));
+        Status { cue: self.cue.position(), at, ..self.renderer.take_status() }
     }
     fn collect(&mut self) {}
     fn device(&self) -> Option<DeviceStatus> {
@@ -161,6 +174,9 @@ impl AudioPort for StepPort {
     fn want_midi(&mut self, _w: &nova_io::midi::Wanted) {}
     fn remote(&mut self) -> Vec<(u8, nova_core::midi::Message)> {
         HEARD.take()
+    }
+    fn sync(&mut self) -> Vec<(std::time::Instant, nova_core::sync::Sync)> {
+        CLOCK.take().into_iter().map(|(t, s)| (epoch() + std::time::Duration::from_secs_f64(t), s)).collect()
     }
     fn feedback(&mut self, channel: u8, m: nova_core::midi::Message) {
         TOLD.with_borrow_mut(|t| t.push((channel, m)));
@@ -2154,6 +2170,11 @@ fn midi_routing_and_settings() {
     h.get_by_label("Remote of Pads").click();
     h.run_steps(2);
     assert!(h.state().remote.inputs.contains("Pads"));
+    h.get_by_label("Sync of Drum machine").click();
+    h.run_steps(2);
+    h.get_by_label("MIDI Clock Type, Pattern of Drum machine").click();
+    h.run_steps(2);
+    assert!(h.state().sync.outputs["Drum machine"].pattern);
     assert_named(&h);
     h.snapshot("settings_midi");
     h.state_mut().view.settings_tab = nova_ui::settings::Tab::Record;
@@ -3885,4 +3906,51 @@ fn a_controller_is_latched_while_automation_is_recorded() {
     let p = h.state().project();
     let points = &p.tracks[0].automation[&ParamId::Pan].points;
     assert!(points.iter().filter(|p| p.value == 1.0).count() >= 2, "{points:?}");
+}
+
+#[test]
+fn the_song_follows_a_midi_clock() {
+    use nova_core::sync::Sync;
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = arrangement_harness(1.0);
+    let n = h.state_mut();
+    n.history.edit("x", |p| (p.loop_on, p.tempo.bpm) = (false, 120.0));
+    n.saved_revision = n.history.revision();
+    n.sync.inputs.insert("Pads".into());
+    n.sync.outputs.insert("Drum machine".into(), Default::default());
+    h.run_steps(3);
+    click_on(&mut h, "External Sync");
+    assert!(h.state().sync.on);
+    let time = |h: &Harness<'_, Nova>| (h.state().status.at.unwrap() - epoch()).as_secs_f64();
+    let begin = time(&h);
+    let step = 60.0 / 132.0 / 24.0;
+    CLOCK.with_borrow_mut(|q| q.push((begin, Sync::Start)));
+    let mut k = 0;
+    for _ in 0..300 {
+        let next = time(&h) + 1_024.0 / 48_000.0;
+        while begin + f64::from(k) * step < next {
+            CLOCK.with_borrow_mut(|q| q.push((begin + f64::from(k) * step, Sync::Clock)));
+            k += 1;
+        }
+        h.run_steps(1);
+    }
+    let st = h.state();
+    assert!(st.status.playing);
+    assert_eq!(st.project().tempo.bpm, 120.0, "that of the song is kept");
+    let bpm = nova_ui::automation::tempo(st);
+    assert!((bpm - 132.0).abs() < 0.2, "{bpm}");
+    let late = (time(&h) - begin) - st.status.position.as_quarters() * 60.0 / 132.0;
+    assert!(late.abs() < 0.002, "{late} s behind the clock");
+    assert!(!st.is_dirty(), "nothing to save");
+    results.add(h.try_snapshot("external_sync"));
+    let end = time(&h);
+    CLOCK.with_borrow_mut(|q| q.push((end, Sync::Stop)));
+    h.run_steps(2);
+    assert!(!h.state().status.playing);
+    click_on(&mut h, "External Sync");
+    h.run_steps(2);
+    assert_eq!(nova_ui::automation::tempo(h.state()), 120.0);
+    assert_named(&h);
+    drop(h);
+    results.unwrap();
 }

@@ -9,7 +9,7 @@ use nova_core::time::Ticks;
 
 use crate::capture::{Entry, Packet};
 use crate::cue::{Cue, Listen};
-use crate::live::{LiveEvent, OutEvent};
+use crate::live::{LiveEvent, Out, OutEvent};
 use crate::plan::PlanUpdate;
 use crate::render::{InputPeaks, Renderer, Status};
 
@@ -181,11 +181,16 @@ impl AudioEngine {
         let late = self.renderer.plan().graph.latency;
         for e in self.renderer.sent() {
             let at = now + self.output_latency + Duration::from_secs_f64((e.frame + late) as f64 / rate);
-            let e = OutEvent { at, port: e.port, channel: e.channel, message: e.message };
+            let what = Out::Message { port: e.port, channel: e.channel, message: e.message };
             // Full: nobody listens to the ports.
-            let _ = self.midi_out.push(e);
+            let _ = self.midi_out.push(OutEvent { at, what });
         }
-        let st = Status { cue: self.cue.position(), ..self.renderer.take_status() };
+        for &(frame, p) in self.renderer.pulses() {
+            let at = now + self.output_latency + Duration::from_secs_f64((frame + late) as f64 / rate);
+            let _ = self.midi_out.push(OutEvent { at, what: Out::Pulse(p) });
+        }
+        let at = Some(now + self.output_latency + Duration::from_secs_f64(frames as f64 / rate));
+        let st = Status { cue: self.cue.position(), at, ..self.renderer.take_status() };
         self.status.write(st);
     }
 
