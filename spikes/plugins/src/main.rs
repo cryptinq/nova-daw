@@ -6,6 +6,8 @@
 //! spike-plugins one PATH CLASS_ID     the per-class test (run by `bench`)
 //! spike-plugins classes PATH          list the classes of a bundle as `class_id\tname\tcategory`
 
+mod vst2;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -25,7 +27,8 @@ fn main() {
         Some("scan") => scan(&dir()),
         Some("bench") => {
             let lsp = args.iter().position(|a| a == "--lsp").and_then(|i| args.get(i + 1)).and_then(|n| n.parse().ok()).unwrap_or(7);
-            bench(&dir(), lsp)
+            let host_ok = bench(&dir(), lsp);
+            exit_below(host_ok, min_arg(&args));
         }
         Some("one") => std::process::exit(match one(Path::new(&args[1]), &args[2]) {
             Ok(summary) => {
@@ -65,6 +68,45 @@ fn main() {
             println!("flat path: {bad} non-finite samples in 10 blocks; first outputs {:?}", &buf.outputs[0][..4]);
         }
         Some("editor") => editor(Path::new(&args[1]), &args[2], args.get(3).and_then(|n| n.parse().ok()).unwrap_or(20)),
+        Some("vst2one") => std::process::exit(match vst2::one(Path::new(&args[1])) {
+            Ok(summary) => {
+                println!("OK\t{summary}");
+                0
+            }
+            Err((stage, e)) => {
+                println!("FAIL\t{stage}\t{e}");
+                1
+            }
+        }),
+        Some("vst2bench") => {
+            let dir = PathBuf::from(args.get(1).filter(|a| !a.starts_with("--")).map_or("/usr/lib/vst", String::as_str));
+            let libs = vst2::libraries(&dir);
+            let mut passed = 0;
+            let mut failures = Vec::new();
+            let mut defects = Vec::new();
+            for lib in &libs {
+                let p = lib.to_string_lossy().to_string();
+                let (ok, out) = child(&["vst2one", &p]);
+                let res = out.lines().last().unwrap_or("FAIL\tcrash\tprocess died without a report").to_string();
+                if ok {
+                    passed += 1;
+                } else if res.starts_with("FAIL\tnan") {
+                    defects.push(format!("{}: {}", file_name(lib), res.replacen("FAIL\t", "", 1)));
+                } else {
+                    failures.push(format!("{}: {}", file_name(lib), res.replacen("FAIL\t", "", 1)));
+                }
+                println!("{:<36} {}", file_name(lib), res.replace('\t', "  "));
+            }
+            let host_ok = passed + defects.len();
+            println!("\n{passed} / {n} VST2 libraries pass everything; {host_ok} / {n} pass the host checks", n = libs.len());
+            for f in &failures {
+                println!("  host failure  {f}");
+            }
+            for f in &defects {
+                println!("  plug-in defect  {f}");
+            }
+            exit_below(host_ok, min_arg(&args));
+        }
         Some("classes") => match discovery::list_plugin_classes(Path::new(&args[1])) {
             Ok(fc) => {
                 for c in fc.classes.iter().filter(|c| c.category == "Audio Module Class") {
@@ -133,10 +175,24 @@ fn child(args: &[&str]) -> (bool, String) {
     }
 }
 
-fn bench(dir: &Path, lsp_limit: usize) {
+fn min_arg(args: &[String]) -> usize {
+    args.iter().position(|a| a == "--min").and_then(|i| args.get(i + 1)).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+fn exit_below(host_ok: usize, min: usize) {
+    if host_ok < min {
+        println!("FAILED: {host_ok} pass the host checks, at least {min} required");
+        std::process::exit(1);
+    }
+}
+
+/// Returns how many classes pass the host checks (load, process, restore); a plug-in whose own
+/// output is non-finite passes them but is reported as a plug-in defect.
+fn bench(dir: &Path, lsp_limit: usize) -> usize {
     let mut lsp_taken = 0;
     let (mut tried, mut passed) = (0, 0);
     let mut failures = Vec::new();
+    let mut defects = Vec::new();
     for path in bundles(dir) {
         let p = path.to_string_lossy().to_string();
         let (ok, out) = child(&["classes", &p]);
@@ -160,16 +216,23 @@ fn bench(dir: &Path, lsp_limit: usize) {
             let res = res.lines().last().unwrap_or("FAIL\tcrash\tprocess died without a report").to_string();
             if ok {
                 passed += 1;
+            } else if res.starts_with("FAIL\tnan") {
+                defects.push(format!("{name}: {}", res.replacen("FAIL\t", "", 1)));
             } else {
                 failures.push(format!("{name}: {}", res.replacen("FAIL\t", "", 1)));
             }
             println!("{:<40} {}", name, res.replace('\t', "  "));
         }
     }
-    println!("\n{passed} / {tried} classes pass");
-    for f in failures {
-        println!("  {f}");
+    let host_ok = passed + defects.len();
+    println!("\n{passed} / {tried} classes pass everything; {host_ok} / {tried} pass the host checks");
+    for f in &failures {
+        println!("  host failure  {f}");
     }
+    for f in &defects {
+        println!("  plug-in defect  {f}");
+    }
+    host_ok
 }
 
 fn file_name(p: &Path) -> String {

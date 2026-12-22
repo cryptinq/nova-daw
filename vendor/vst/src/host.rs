@@ -240,6 +240,26 @@ pub trait Host {
     /// call, including `get_parameter`, `get_parameter_label`, `get_parameter_name`
     /// and `get_parameter_text`.
     fn update_display(&self) {}
+
+    /// Nova fix 4: the editor asks for a new size. Return `true` if the window was resized.
+    fn size_window(&self, width: i32, height: i32) -> bool {
+        false
+    }
+
+    /// Nova fix 4: inputs, outputs or latency changed. Return `true` if the host re-reads them.
+    fn io_changed(&self) -> bool {
+        false
+    }
+
+    /// Nova fix 4: current sample rate in Hz, 0 if unknown.
+    fn get_sample_rate(&self) -> f32 {
+        0.0
+    }
+
+    /// Nova fix 4: answer to `canDo` queries such as `sizeWindow` or `sendVstTimeInfo`.
+    fn can_do(&self, what: &str) -> bool {
+        false
+    }
 }
 
 /// All possible errors that can occur when loading a VST plugin.
@@ -283,7 +303,7 @@ impl Error for PluginLoadError {}
 pub struct PluginLoader<T: Host> {
     main: PluginMain,
     lib: Arc<Library>,
-    host: Arc<Mutex<T>>,
+    host: Arc<T>,
 }
 
 /// An instance of an externally loaded VST plugin.
@@ -367,9 +387,17 @@ impl Editor for EditorInstance {
     fn is_open(&mut self) -> bool {
         self.is_open
     }
+
+    /// Nova fix 3: `effEditIdle`, to be sent about 30 times per second while the editor is open.
+    fn idle(&mut self) {
+        if self.is_open {
+            self.params
+                .dispatch(plugin::OpCode::EditorIdle, 0, 0, ptr::null_mut(), 0.0);
+        }
+    }
 }
 
-impl<T: Host> PluginLoader<T> {
+impl<T: Host + Send + Sync + 'static> PluginLoader<T> {
     /// Load a plugin at the given path with the given host.
     ///
     /// Because of the possibility of multi-threading problems that can occur when using plugins,
@@ -411,7 +439,7 @@ impl<T: Host> PluginLoader<T> {
     ///   * Plugin: `/Library/Audio/Plug-Ins/VST/iZotope Ozone 5.vst`
     ///   * Possible full path:
     ///     `/Library/Audio/Plug-Ins/VST/iZotope Ozone 5.vst/Contents/MacOS/PluginHooksVST`
-    pub fn load(path: &Path, host: Arc<Mutex<T>>) -> Result<PluginLoader<T>, PluginLoadError> {
+    pub fn load(path: &Path, host: Arc<T>) -> Result<PluginLoader<T>, PluginLoadError> {
         // Try loading the library at the given path
         unsafe {
             let lib = match Library::new(path) {
@@ -422,7 +450,12 @@ impl<T: Host> PluginLoader<T> {
             Ok(PluginLoader {
                 main:
                     // Search the library for the VSTAPI entry point
-                    match lib.get(b"VSTPluginMain") {
+                    // Nova fix 1: older plug-ins export `main_macho` (macOS) or `main`.
+                    match lib
+                        .get::<PluginMain>(b"VSTPluginMain")
+                        .or_else(|_| lib.get::<PluginMain>(b"main_macho"))
+                        .or_else(|_| lib.get::<PluginMain>(b"main"))
+                    {
                         Ok(s) => *s,
                         _ => return Err(PluginLoadError::NotAPlugin),
                     }
@@ -444,18 +477,27 @@ impl<T: Host> PluginLoader<T> {
     /// If the instance is successfully created, a [`PluginInstance`](struct.PluginInstance.html)
     /// is returned. This struct implements the [`Plugin` trait](../plugin/trait.Plugin.html).
     pub fn instance(&mut self) -> Result<PluginInstance, PluginLoadError> {
+        // Nova fix 5: `LOAD_POINTER` is global, so instantiations must not overlap.
+        let guard = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Call the plugin main function. This also passes the plugin main function as the closure
         // could not return an error if the symbol wasn't found
         let effect = unsafe { self.call_main() };
 
         if effect.is_null() {
+            unsafe {
+                drop(Box::from_raw(LOAD_POINTER as *mut Arc<T>));
+                LOAD_POINTER = ptr::null_mut();
+            }
             return Err(PluginLoadError::InstanceFailed);
         }
 
         unsafe {
             // Move the host to the heap and add it to the `AEffect` struct for future reference
             (*effect).reserved1 = Box::into_raw(Box::new(Arc::clone(&self.host))) as isize;
+            drop(Box::from_raw(LOAD_POINTER as *mut Arc<T>));
+            LOAD_POINTER = ptr::null_mut();
         }
+        drop(guard);
 
         let instance = PluginInstance::new(effect, Arc::clone(&self.lib));
 
@@ -899,6 +941,9 @@ impl<T: Float> HostBuffer<T> {
 /// [reserved field]: ../api/struct.AEffect.html#structfield.reserved1
 static mut LOAD_POINTER: *mut c_void = 0 as *mut c_void;
 
+/// Nova fix 5: held while a plug-in's main function runs, so `LOAD_POINTER` is never shared.
+static LOAD_LOCK: Mutex<()> = Mutex::new(());
+
 /// Function passed to plugin to handle dispatching host opcodes.
 extern "C" fn callback_wrapper<T: Host>(
     effect: *mut AEffect,
@@ -912,19 +957,20 @@ extern "C" fn callback_wrapper<T: Host>(
         // If the effect pointer is not null and the host pointer is not null, the plugin has
         // already been initialized
         if !effect.is_null() && (*effect).reserved1 != 0 {
-            let reserved = (*effect).reserved1 as *const Arc<Mutex<T>>;
-            let host = &*reserved;
-
-            let host = &mut *host.lock().unwrap();
+            // Nova fix 2: no lock, the audio thread calls back here (GetTime, ProcessEvents).
+            let reserved = (*effect).reserved1 as *const Arc<T>;
+            let host: &T = &**reserved;
 
             interfaces::host_dispatch(host, effect, opcode, index, value, ptr, opt)
         // In this case, the plugin is still undergoing initialization and so `LOAD_POINTER` is
         // dereferenced
         } else {
             // Used only during the plugin initialization
-            let host = LOAD_POINTER as *const Arc<Mutex<T>>;
-            let host = &*host;
-            let host = &mut *host.lock().unwrap();
+            let host = LOAD_POINTER as *const Arc<T>;
+            if host.is_null() {
+                return 0;
+            }
+            let host: &T = &**host;
 
             interfaces::host_dispatch(host, effect, opcode, index, value, ptr, opt)
         }

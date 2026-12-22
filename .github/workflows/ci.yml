@@ -41,3 +41,44 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  plugin-bench:
+    name: plugin bench (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reference plug-ins
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dragonfly-reverb-vst3 dpf-plugins-vst3 zam-plugins dpf-plugins-vst zynaddsubfx-vst \
+            libx11-dev libxcb1-dev
+          sudo apt-get install -y --no-install-recommends lsp-plugins-vst3 \
+            || sudo apt-get install -y --no-install-recommends -t noble-backports lsp-plugins-vst3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spikes/plugins
+      - run: cargo build --release --locked --manifest-path spikes/plugins/Cargo.toml
+      - run: spikes/plugins/target/release/spike-plugins scan
+      - run: spikes/plugins/target/release/spike-plugins bench --min 41
+      - run: spikes/plugins/target/release/spike-plugins vst2bench --min 39
+
+  canvas-snapshots:
+    name: canvas snapshots (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libxkbcommon-dev libwayland-dev libxcb1-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spikes/canvas
+      - run: cargo build --release --locked --manifest-path spikes/canvas/Cargo.toml
+      - run: spikes/canvas/target/release/spike-canvas snap snapshots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canvas-snapshots
+          path: snapshots/*.png

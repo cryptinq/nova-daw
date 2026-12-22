@@ -94,3 +94,5 @@ version = "0.8"
 [features]
 default = []
 disable_deprecation_warning = []
+
+[workspace]

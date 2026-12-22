@@ -299,7 +299,7 @@ pub extern "C" fn dispatch(
 }
 
 pub fn host_dispatch(
-    host: &mut dyn Host,
+    host: &dyn Host,
     effect: *mut AEffect,
     opcode: i32,
     index: i32,
@@ -319,9 +319,17 @@ pub fn host_dispatch(
         Ok(OpCode::Idle) => host.idle(),
 
         // ...
+        // Nova fix 4: answer the queries the original crate ignored.
         Ok(OpCode::CanDo) => {
-            info!("Plugin is asking if host can: {}.", read_string(ptr));
+            return if host.can_do(&read_string(ptr)) { 1 } else { -1 };
         }
+        Ok(OpCode::SizeWindow) => return host.size_window(index, value as i32) as isize,
+        Ok(OpCode::IOChanged) => return host.io_changed() as isize,
+        Ok(OpCode::UpdateDisplay) => {
+            host.update_display();
+            return 1;
+        }
+        Ok(OpCode::GetSampleRate) => return host.get_sample_rate() as isize,
 
         Ok(OpCode::GetVendorVersion) => return host.get_info().0,
         Ok(OpCode::GetVendorString) => return copy_string(ptr, &host.get_info().1, MAX_VENDOR_STR_LEN),
