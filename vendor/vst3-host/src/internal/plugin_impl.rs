@@ -3019,59 +3019,32 @@ impl PluginInternal for PluginImpl {
 
     fn get_all_parameters(&self) -> Result<Vec<Parameter>> {
         self.drain_deferred_controller_sync();
-        let mut params = Vec::new();
-
-        if let Some(ref controller) = self.controller {
-            unsafe {
-                let count = controller.getParameterCount();
-
-                for i in 0..count {
-                    let mut info: ParameterInfo = std::mem::zeroed();
-                    if controller.getParameterInfo(i, &mut info) == kResultOk {
-                        let param = Parameter {
-                            id: info.id,
-                            name: crate::internal::utils::vst_string_to_string(&info.title),
-                            value: controller.getParamNormalized(info.id),
-                            min: 0.0,
-                            max: 1.0,
-                            default: info.defaultNormalizedValue,
-                            unit: crate::internal::utils::vst_string_to_string(&info.units),
-                            step_count: info.stepCount,
-                            can_automate: (info.flags
-                                & ParameterInfo_::ParameterFlags_::kCanAutomate)
-                                != 0,
-                            is_read_only: (info.flags
-                                & ParameterInfo_::ParameterFlags_::kIsReadOnly)
-                                != 0,
-                            is_bypass: (info.flags & ParameterInfo_::ParameterFlags_::kIsBypass)
-                                != 0,
-                            flags: info.flags as u32,
-                            unit_id: info.unitId,
-                        };
-                        params.push(param);
-                    }
-                }
-            }
-        }
-
-        Ok(params)
+        Ok(self.controller.as_ref().map(list_parameters).unwrap_or_default())
     }
 
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
         self.drain_deferred_controller_sync();
-        if let Some(ref controller) = self.controller {
-            unsafe {
-                let mut buf: String128 = std::mem::zeroed();
-                if controller.getParamStringByValue(id, normalized, &mut buf) == kResultOk {
-                    return Ok(crate::internal::utils::vst_string_to_string(&buf));
-                }
-            }
-            Err(Error::InvalidParameter(format!(
-                "Plugin could not format parameter {id}"
-            )))
-        } else {
-            Err(Error::InterfaceError("No controller available".to_string()))
+        match self.controller.as_ref() {
+            Some(controller) => format_value(controller, id, normalized),
+            None => Err(Error::InterfaceError("No controller available".to_string())),
         }
+    }
+
+    fn set_song_context(&mut self, bar: f64, cycle: Option<(f64, f64)>) -> Result<()> {
+        use ProcessContext_::StatesAndFlags_ as S;
+        if let Some(data) = self.process_data.as_mut() {
+            let ctx = &mut data.process_context;
+            ctx.barPositionMusic = bar;
+            ctx.state |= S::kBarPositionValid as u32;
+            let flags = S::kCycleActive as u32 | S::kCycleValid as u32;
+            ctx.state &= !flags;
+            if let Some((start, end)) = cycle {
+                ctx.cycleStartMusic = start;
+                ctx.cycleEndMusic = end;
+                ctx.state |= flags;
+            }
+        }
+        Ok(())
     }
 
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
@@ -4983,6 +4956,50 @@ impl PluginImpl {
 /// 0/1/2 that it then applies correctly, so refusing to apply on a false would break
 /// automation on real plugins. Log it and carry on; `log` skips the formatting entirely when
 /// the level is disabled.
+/// Every parameter the controller lists, with its current value.
+fn list_parameters(controller: &ComPtr<IEditController>) -> Vec<Parameter> {
+    let flag = |flags: i32, bit| flags & bit != 0;
+    use ParameterInfo_::ParameterFlags_ as F;
+    unsafe {
+        let count = controller.getParameterCount();
+        let mut params = Vec::with_capacity(count.max(0) as usize);
+        for i in 0..count {
+            let mut info: ParameterInfo = std::mem::zeroed();
+            if controller.getParameterInfo(i, &mut info) != kResultOk {
+                continue;
+            }
+            params.push(Parameter {
+                id: info.id,
+                name: crate::internal::utils::vst_string_to_string(&info.title),
+                value: controller.getParamNormalized(info.id),
+                min: 0.0,
+                max: 1.0,
+                default: info.defaultNormalizedValue,
+                unit: crate::internal::utils::vst_string_to_string(&info.units),
+                step_count: info.stepCount,
+                can_automate: flag(info.flags, F::kCanAutomate),
+                is_read_only: flag(info.flags, F::kIsReadOnly),
+                is_bypass: flag(info.flags, F::kIsBypass),
+                flags: info.flags as u32,
+                unit_id: info.unitId,
+            });
+        }
+        params
+    }
+}
+
+fn format_value(controller: &ComPtr<IEditController>, id: u32, normalized: f64) -> Result<String> {
+    unsafe {
+        let mut buf: String128 = std::mem::zeroed();
+        if controller.getParamStringByValue(id, normalized, &mut buf) == kResultOk {
+            return Ok(crate::internal::utils::vst_string_to_string(&buf));
+        }
+    }
+    Err(Error::InvalidParameter(format!(
+        "Plugin could not format parameter {id}"
+    )))
+}
+
 fn set_controller_parameter(controller: &ComPtr<IEditController>, id: u32, value: f64) {
     let result = unsafe { controller.setParamNormalized(id, value) };
     if result != kResultOk && result != kResultTrue {
@@ -5397,6 +5414,36 @@ impl ControlShared {
             applied += 1;
         }
         applied
+    }
+
+    /// Calls `f` with the controller, on the thread that loaded the plugin only.
+    fn with_controller<T>(&self, f: impl FnOnce(&ComPtr<IEditController>) -> T) -> Result<T> {
+        self.service();
+        if thread::current().id() != self.control_thread {
+            return Err(Error::Other("not the plugin control thread".to_string()));
+        }
+        let controller = self.controller.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
+        controller.as_ref().map(f).ok_or_else(|| Error::Other("the plugin is gone".to_string()))
+    }
+
+    pub(crate) fn parameters(&self) -> Result<Vec<Parameter>> {
+        self.with_controller(list_parameters)
+    }
+
+    pub(crate) fn parameter(&self, id: u32) -> Result<f64> {
+        self.with_controller(|c| unsafe { c.getParamNormalized(id) })
+    }
+
+    pub(crate) fn format(&self, id: u32, normalized: f64) -> Result<String> {
+        self.with_controller(|c| format_value(c, id, normalized))?
+    }
+
+    pub(crate) fn set_controller(&self, id: u32, value: f64) -> Result<()> {
+        self.with_controller(|c| set_controller_parameter(c, id, value))
+    }
+
+    pub(crate) fn encoded_state(&self) -> Result<Vec<u8>> {
+        encode_state_snapshot(&self.state()?.1)
     }
 
     /// Whether `setDirty(true)` was called since the last take; clears it.

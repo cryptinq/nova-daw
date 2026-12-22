@@ -412,6 +412,33 @@ impl ControlLink {
         self.shared.service()
     }
 
+    /// Every parameter with its current value, as [`Plugin::get_parameters`], without the
+    /// `Plugin`. Like the four methods below: on the thread that loaded the plugin, and never
+    /// under a lock the audio thread takes. (Added by Nova.)
+    pub fn parameters(&self) -> Result<Vec<Parameter>> {
+        self.shared.parameters()
+    }
+
+    /// Current normalized value of a parameter.
+    pub fn parameter(&self, id: u32) -> Result<f64> {
+        self.shared.parameter(id)
+    }
+
+    /// A normalized value as the plugin writes it.
+    pub fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
+        self.shared.format(id, normalized)
+    }
+
+    /// Tells the controller, and so the editor, a value the processor gets another way.
+    pub fn set_controller_parameter(&self, id: u32, value: f64) -> Result<()> {
+        self.shared.set_controller(id, value)
+    }
+
+    /// The state [`Plugin::save_state`] returns: VST 3 lets `getState` run beside `process`.
+    pub fn save_state(&self) -> Result<Vec<u8>> {
+        self.shared.encoded_state()
+    }
+
     /// Whether the plugin called `IComponentHandler2::setDirty(true)` since the last call, and
     /// clears it, on any thread. It is raised even when the notification queue
     /// [`Plugin::take_host_notifications`] drains is full and refuses the call.
@@ -956,6 +983,10 @@ pub(crate) trait PluginInternal: Send {
     }
     fn transport_position(&self) -> Result<TransportPosition> {
         Ok(TransportPosition::default())
+    }
+
+    fn set_song_context(&mut self, _bar: f64, _cycle: Option<(f64, f64)>) -> Result<()> {
+        Ok(())
     }
 
     fn set_parameter(&mut self, id: u32, value: f64) -> Result<()>;
@@ -1781,6 +1812,15 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .set_time_signature(numerator, denominator)
+    }
+
+    /// Start of the current bar and the loop, in quarter notes, for the next block. Call it after
+    /// [`Self::set_playing`], which rebuilds the validity flags. (Added by Nova.)
+    pub fn set_song_context(&mut self, bar: f64, cycle: Option<(f64, f64)>) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .set_song_context(bar, cycle)
     }
 
     /// Toggle the transport playing state advertised to the plugin in the host
