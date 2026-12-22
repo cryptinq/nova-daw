@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
 use nova_core::arrangement::{DeviceId, DeviceKind, Probe, TrackId, TrackKind};
-use nova_core::mixer::{self, EdgeKind, Monitor, Output, Tap, db_gain};
+use nova_core::midi::Message;
+use nova_core::mixer::{self, EdgeKind, MidiSource, MidiTarget, Monitor, Output, Tap, db_gain};
 use nova_core::project::Project;
 
+use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, MidiEvent, SPARE, Source, insert, is_panic};
 use crate::notes::{NoteDelay, NotePlan, NotePlayer};
 use crate::plan::{ClipEvent, RenderOptions, RenderPlan, render_events};
 
@@ -60,6 +62,8 @@ pub struct DevicePlan {
     pub at: usize,
     /// Share of the source in the side-chain; the rest is the device's own input.
     pub mix: f32,
+    /// Notes keep their channels.
+    pub mpe: bool,
 }
 
 impl DevicePlan {
@@ -103,6 +107,25 @@ pub struct TrackEvents {
     pub notes: NotePlan,
 }
 
+/// What a MIDI track listens to.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Listen {
+    #[default]
+    Nothing,
+    All,
+    One(Source),
+}
+
+impl Listen {
+    fn hears(self, s: Source) -> bool {
+        match self {
+            Listen::Nothing => false,
+            Listen::All => matches!(s, Source::Port(_) | Source::Computer),
+            Listen::One(o) => o == s,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NodePlan {
     pub id: TrackId,
@@ -112,6 +135,13 @@ pub struct NodePlan {
     pub clip_delay: usize,
     pub events: Arc<[ClipEvent]>,
     pub notes: NotePlan,
+    /// Live notes it takes, and from which channel.
+    pub listen: Listen,
+    pub channel: Option<u8>,
+    /// Port and channel its notes go to.
+    pub sends_to: Option<(u16, u8)>,
+    /// The instrument sounds: heard, or fed by a track that is.
+    pub instrument_on: bool,
     /// The track's own sound is not silenced by a solo elsewhere.
     pub heard: bool,
     /// Clips play: heard, and not replaced by the input.
@@ -120,6 +150,17 @@ pub struct NodePlan {
     pub arm: bool,
     /// Volume, pan and activator.
     pub matrix: [f32; 4],
+}
+
+impl NodePlan {
+    fn instrument(&self) -> Option<usize> {
+        self.devices.iter().position(|d| d.kind.is_instrument())
+    }
+
+    /// Whether the track's own sound is heard: its clips, or its instrument.
+    fn own_sound(&self) -> bool {
+        if self.instrument().is_some() { self.instrument_on } else { self.clips_on }
+    }
 }
 
 /// A track that leaves through the device.
@@ -183,12 +224,13 @@ impl GraphPlan {
         self.index.binary_search_by_key(&id, |(t, _)| *t).ok().map(|i| self.index[i].1)
     }
 
-    /// `events`: the clips of each audio track.
+    /// `events`: the clips of each track. `ports`: the names behind the port numbers.
     pub fn compile(
         p: &Project,
         rate: u32,
         opts: RenderOptions,
         hosted: &HostedDevices,
+        ports: &[String],
         mut events: impl FnMut(&nova_core::arrangement::Track) -> TrackEvents,
     ) -> GraphPlan {
         let tracks: Vec<_> = p.all_tracks().collect();
@@ -202,7 +244,9 @@ impl GraphPlan {
         for (i, e) in doc_edges.iter().enumerate() {
             let (Some(a), Some(b)) = (node(e.from), node(e.to)) else { continue };
             let mut e = *e;
-            if solo.as_ref().is_some_and(|s| !s.edges[i]) {
+            // The activator cuts what leaves the track, notes included.
+            let cut = e.kind.is_midi() && !tracks[a].active;
+            if cut || solo.as_ref().is_some_and(|s| !s.edges[i]) {
                 e.db = mixer::MIN_DB;
             }
             edges.push((a, b, e));
@@ -229,6 +273,10 @@ impl GraphPlan {
             let t = tracks[v];
             let incoming: Vec<_> = edges.iter().filter(|(_, b, _)| *b == v).map(|(a, _, e)| (*a, e)).collect();
             let arrives = |a: usize, e: &mixer::Edge, after: &[i64]| -> i64 {
+                if e.kind.is_midi() {
+                    // Notes are known before any sound; only the track delay moves them.
+                    return -shift(a, Tap::PostMixer, e.kind);
+                }
                 let l = match e.tap {
                     Tap::PreFx => before[a],
                     Tap::Aux { device, .. } => aux_at.get(&device).map_or(after[a], |(_, at)| *at),
@@ -236,7 +284,7 @@ impl GraphPlan {
                 };
                 l - shift(a, e.tap, e.kind)
             };
-            let is_side = |e: &mixer::Edge| matches!(e.kind, EdgeKind::SideChain(_));
+            let is_side = |e: &mixer::Edge| matches!(e.kind, EdgeKind::SideChain(_)) || e.kind.is_midi();
             let start =
                 incoming.iter().filter(|(_, e)| !is_side(e)).map(|(a, e)| arrives(*a, e, &after)).fold(0, i64::max);
             let mut at = start;
@@ -244,7 +292,8 @@ impl GraphPlan {
             let mut devices = Vec::new();
             let mut extra = Vec::new();
             for (i, d) in t.chain.iter().enumerate() {
-                let side = incoming.iter().filter(|(_, e)| e.kind == EdgeKind::SideChain(i) && d.on);
+                let enters = |k: EdgeKind| matches!(k, EdgeKind::SideChain(j) | EdgeKind::Feed(j, _) if j == i);
+                let side = incoming.iter().filter(|(_, e)| enters(e.kind) && d.on);
                 let ready = side.map(|(a, e)| arrives(*a, e, &after)).fold(at, i64::max);
                 device_at.push((d.on).then_some((ready, devices.len())));
                 if d.on {
@@ -255,6 +304,7 @@ impl GraphPlan {
                         hosted: hosted.get(&d.id).cloned().map(HostedRef),
                         at: ready.max(0) as usize,
                         mix: d.sidechain.map_or(1.0, |s| s.mix),
+                        mpe: d.plugin().is_some_and(|p| p.mpe),
                     };
                     at = ready + if on { device.latency() as i64 } else { 0 };
                     if device.extra_outputs() > 0 {
@@ -266,6 +316,9 @@ impl GraphPlan {
             let plans = incoming.iter().filter_map(|(a, e)| {
                 let (target, kind) = match e.kind {
                     EdgeKind::SideChain(i) => device_at[i].map(|(at, k)| (at, EdgeKind::SideChain(k)))?,
+                    EdgeKind::Feed(i, c) => device_at[i].map(|(at, k)| (at, EdgeKind::Feed(k, c)))?,
+                    // Joins the notes of the track.
+                    EdgeKind::Notes => (arrives(*a, e, &after), e.kind),
                     k => (start, k),
                 };
                 let aux = match e.tap {
@@ -287,13 +340,33 @@ impl GraphPlan {
                     gain: db_gain(e.db),
                 })
             });
-            let edges = plans.collect();
+            let edges: Vec<EdgePlan> = plans.collect();
             aux_at.extend(extra);
             let volume = if t.active { db_gain(t.mixer.volume_db) } else { 0.0 };
             let heard = solo.as_ref().is_none_or(|s| s.sources.contains(&t.id));
             let TrackEvents { clips, notes } = if t.kind.has_clips() { events(t) } else { TrackEvents::default() };
+            let port = |name: &String| ports.iter().position(|p| p == name).map(|i| i as u16);
+            let listen = match &t.midi.input {
+                _ if t.kind != TrackKind::Midi => Listen::Nothing,
+                MidiSource::None => Listen::Nothing,
+                MidiSource::All => Listen::All,
+                MidiSource::Computer => Listen::One(Source::Computer),
+                MidiSource::Port(name) => port(name).map_or(Listen::Nothing, |i| Listen::One(Source::Port(i))),
+                MidiSource::Track(id) => Listen::One(Source::Track(*id)),
+            };
+            let sends_to = match &t.midi.output {
+                MidiTarget::Port { name, channel } if t.instrument().is_none() && t.active && heard => {
+                    port(name).map(|i| (i, *channel))
+                }
+                _ => None,
+            };
+            let fed = edges.iter().any(|e| e.kind.is_midi() && e.gain > 0.0);
             nodes[v] = Some(NodePlan {
                 id: t.id,
+                listen,
+                channel: t.midi.channel,
+                sends_to,
+                instrument_on: heard || fed,
                 edges,
                 devices,
                 clip_delay: start as usize,
@@ -436,26 +509,14 @@ pub struct Transport {
     pub signature: (u8, u8),
 }
 
-/// A note that starts or ends.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NoteEvent {
-    /// Sample in the block.
-    pub offset: usize,
-    pub channel: u8,
-    pub key: u8,
-    /// 1 to 127; a note that ends has its release velocity.
-    pub velocity: u8,
-    pub on: bool,
-}
-
 /// What a device gets besides its audio.
 #[derive(Debug)]
 pub struct Block<'a> {
     /// The side-chain, `None` when the device has no source.
     pub side: Option<[&'a [f32]; 2]>,
     pub transport: Transport,
-    /// Notes for this block, in order.
-    pub notes: &'a [NoteEvent],
+    /// Notes and controllers for this block, in order.
+    pub events: &'a [MidiEvent],
     /// The device was off until now: notes it may still hold must end.
     pub fresh: bool,
     /// Extra outputs, to fill.
@@ -493,14 +554,16 @@ impl Processor for ProbeState {
         if let ProbeState::Keys(held) = self {
             l.fill(0.0);
             let mut done = 0;
-            for e in block.notes {
+            for e in block.events {
                 r[done..e.offset].fill(*held as f32 * 0.01);
                 done = e.offset;
-                if e.on {
-                    l[e.offset] += e.velocity as f32 / 127.0;
-                    *held += 1;
-                } else {
-                    *held -= 1;
+                match e.message {
+                    Message::On { velocity, .. } => {
+                        l[e.offset] += velocity as f32 / 127.0;
+                        *held += 1;
+                    }
+                    Message::Off { .. } => *held -= 1,
+                    _ => {}
                 }
             }
             r[done..].fill(*held as f32 * 0.01);
@@ -571,7 +634,11 @@ struct NodeState {
     input_gain: Ramp,
     matrix: [Ramp; 4],
     mean_square: [f32; 2],
+    /// The notes of the track: those of its clips, then those that come in.
     player: NotePlayer,
+    keys: HeldKeys<Source>,
+    /// What other tracks hold on the instrument.
+    fed: HeldKeys<TrackId>,
     late_notes: NoteDelay,
 }
 
@@ -582,6 +649,8 @@ pub struct NodeMeter {
     rms: [AtomicU32; 2],
     /// Processing time over the duration of the block, in thousandths.
     load: AtomicU32,
+    /// Highest velocity among the notes that started.
+    notes: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -589,6 +658,8 @@ pub struct Levels {
     pub peak: [f32; 2],
     pub rms: [f32; 2],
     pub load: f32,
+    /// 0 when no note started.
+    pub velocity: u8,
 }
 
 impl NodeMeter {
@@ -598,6 +669,7 @@ impl NodeMeter {
             peak: [0, 1].map(|c| f32::from_bits(self.peak[c].swap(0, Relaxed))),
             rms: [0, 1].map(|c| f32::from_bits(self.rms[c].load(Relaxed))),
             load: self.load.load(Relaxed) as f32 / 1_000.0,
+            velocity: self.notes.swap(0, Relaxed) as u8,
         }
     }
 
@@ -633,6 +705,8 @@ pub struct GraphState {
     outs: RwLock<OutState>,
     meters: Vec<(TrackId, NodeMeter)>,
     chains: Vec<ChainMeters>,
+    /// What is played during the coming chunk, by sample.
+    live: RwLock<Vec<(usize, LiveEvent)>>,
 }
 
 /// Part of a chunk that plays in one piece: `n` samples at `offset`, from `song` in the song.
@@ -655,6 +729,12 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// Song position of a sample; `None` when stopped.
+    pub fn song_at(&self, offset: usize) -> Option<i64> {
+        let s = self.segments().iter().find(|s| (s.offset..s.offset + s.n).contains(&offset))?;
+        self.playing.then_some(s.song + (offset - s.offset) as i64)
+    }
+
     pub fn segments(&self) -> &[Segment] {
         &self.list[..self.count]
     }
@@ -667,6 +747,7 @@ impl GraphState {
     /// Allocates: not for the audio thread.
     pub fn new(plan: &GraphPlan) -> GraphState {
         let edge = |delay: usize, gain: f32| EdgeState { delay: DelayLine::new(delay), gain: Ramp::new(gain) };
+        let input = |e: &EdgePlan| edge(if e.kind.is_midi() { 0 } else { e.delay }, e.gain);
         let node = |n: &NodePlan| {
             let device = |d: &DevicePlan| DeviceState {
                 delay: DelayLine::new(d.delay),
@@ -682,18 +763,21 @@ impl GraphState {
                 input: stereo(),
                 side: stereo(),
                 busy: vec![false; CHUNK],
-                edges: n.edges.iter().map(|e| edge(e.delay, e.gain)).collect(),
+                edges: n.edges.iter().map(input).collect(),
                 devices: n.devices.iter().map(device).collect(),
                 clip_delay: DelayLine::new(n.clip_delay),
-                clip_gain: Ramp::new(if n.clips_on { 1.0 } else { 0.0 }),
+                clip_gain: Ramp::new(if n.own_sound() { 1.0 } else { 0.0 }),
                 input_gain: Ramp::new(if n.monitor == Monitor::In || n.arm { 1.0 } else { 0.0 }),
                 matrix: n.matrix.map(Ramp::new),
                 mean_square: [0.0; 2],
                 player: NotePlayer::default(),
+                keys: HeldKeys::default(),
+                fed: HeldKeys::default(),
                 late_notes: NoteDelay::default(),
             })
         };
         GraphState {
+            live: RwLock::new(Vec::with_capacity(MAX_EVENTS + SPARE)),
             nodes: plan.nodes.iter().map(node).collect(),
             outs: RwLock::new(OutState {
                 edges: plan.outs.iter().map(|o| edge(o.delay, o.gain)).collect(),
@@ -751,6 +835,8 @@ impl GraphState {
             (s.clip_gain, s.input_gain, s.matrix) = (o.clip_gain, o.input_gain, o.matrix);
             s.mean_square = o.mean_square;
             std::mem::swap(&mut s.player, &mut o.player);
+            std::mem::swap(&mut s.keys, &mut o.keys);
+            std::mem::swap(&mut s.fed, &mut o.fed);
             std::mem::swap(&mut s.late_notes, &mut o.late_notes);
         }
         if let (Ok(mut s), Ok(mut o)) = (self.outs.try_write(), old.outs.try_write()) {
@@ -783,7 +869,7 @@ impl GraphState {
         // Everything that comes in, except side-chains.
         let mut monitored = false;
         for (e, es) in np.edges.iter().zip(&mut s.edges) {
-            if matches!(e.kind, EdgeKind::SideChain(_)) {
+            if matches!(e.kind, EdgeKind::SideChain(_)) || e.kind.is_midi() {
                 continue;
             }
             let into = if e.kind == EdgeKind::Input {
@@ -800,10 +886,16 @@ impl GraphState {
         // The track's own clips, late by as much as its inputs.
         s.busy[..n].fill(false);
         s.player.play(&np.notes, chunk, np.clips_on, plan.chase);
-        let instrument = np.devices.iter().position(|d| d.kind.is_instrument());
-        // The gain of the track's own sound: its clips, or its instrument.
-        let own = if instrument.is_some() { np.heard } else { np.clips_on };
-        s.clip_gain.aim(if own { 1.0 } else { 0.0 }, plan.ramp);
+        self.live_notes(np, chunk, s);
+        let started = s.player.events.iter().filter_map(|e| match e.message {
+            Message::On { velocity, .. } => Some(velocity),
+            _ => None,
+        });
+        if let Some(v) = started.max() {
+            self.meters[i].1.notes.fetch_max(v as u32, Relaxed);
+        }
+        let instrument = np.instrument();
+        s.clip_gain.aim(if np.own_sound() { 1.0 } else { 0.0 }, plan.ramp);
         let has_clips = instrument.is_none() && (!np.events.is_empty() || np.clip_delay > 0);
         if has_clips {
             let [l, r] = &mut s.fx;
@@ -865,12 +957,17 @@ impl GraphState {
             }
             let plays = instrument == Some(k);
             if plays {
-                s.late_notes.run(&s.player.events, dp.at, n);
+                for e in &s.player.events {
+                    let channel = if dp.mpe { e.channel } else { 0 };
+                    s.late_notes.push(MidiEvent { channel, ..*e }, dp.at);
+                }
+                self.feed(np, k, &mut s.fed, &mut s.late_notes);
+                s.late_notes.run(n);
             }
             let block = Block {
                 side: fed.then_some([&s.side[0][..n], &s.side[1][..n]]),
                 transport: render.transport(chunk, dp.at),
-                notes: if plays { &s.late_notes.out } else { &[] },
+                events: if plays { &s.late_notes.out } else { &[] },
                 fresh: std::mem::take(&mut d.fresh),
                 aux: &mut d.aux,
             };
@@ -902,6 +999,89 @@ impl GraphState {
         for (c, p) in peak.into_iter().enumerate() {
             meter.raise(c, p);
             meter.rms[c].store(s.mean_square[c].max(0.0).sqrt().to_bits(), Relaxed);
+        }
+    }
+
+    /// Adds to the notes of the track those it hears from outside.
+    fn live_notes(&self, np: &NodePlan, chunk: &Chunk, s: &mut NodeState) {
+        let NodeState { keys, player, .. } = s;
+        let events = &mut player.events;
+        let monitored = |offset: usize| match np.monitor {
+            Monitor::In => true,
+            Monitor::Auto => np.arm && !chunk.song_at(offset).is_some_and(|t| np.notes.busy(t)),
+            Monitor::Off => false,
+        };
+        let mut take = |from: Source, offset: usize, channel: u8, message: Message, open: bool| {
+            if is_panic(message) {
+                let gone = |f, c| f == from && c == channel;
+                keys.release(gone, |_, channel, message| insert(events, MidiEvent { offset, channel, message }));
+                return;
+            }
+            // Beyond the limit, only ends.
+            if keys.pass(from, channel, message, open && events.len() < MAX_EVENTS) {
+                insert(events, MidiEvent { offset, channel, message });
+            }
+        };
+        let listens = |from: Source, channel: u8, offset: usize| {
+            np.listen.hears(from) && np.channel.is_none_or(|c| c == channel) && monitored(offset)
+        };
+        if let Ok(live) = self.live.try_read() {
+            for (offset, e) in live.iter() {
+                let open = match e.from {
+                    Source::Preview(id) => id == np.id,
+                    from => listens(from, e.channel, *offset),
+                };
+                take(e.from, *offset, e.channel, e.message, open);
+            }
+        }
+        for e in np.edges.iter().filter(|e| e.kind == EdgeKind::Notes) {
+            let Ok(src) = self.nodes[e.src].try_read() else { continue };
+            let from = Source::Track(e.src_id);
+            for x in &src.player.events {
+                // A track that sends its output here is heard whatever the input menu says.
+                let open = e.gain > 0.0 && np.channel.is_none_or(|c| c == x.channel) && monitored(x.offset);
+                take(from, x.offset, x.channel, x.message, open);
+            }
+        }
+        let given = |id: TrackId| np.edges.iter().any(|e| e.kind == EdgeKind::Notes && e.src_id == id && e.gain > 0.0);
+        let gone = |from: Source, _: u8| matches!(from, Source::Track(id) if !given(id));
+        s.keys.release(gone, |_, channel, message| {
+            insert(&mut s.player.events, MidiEvent { offset: 0, channel, message })
+        });
+    }
+
+    /// Notes other tracks send straight to the instrument at `k`.
+    fn feed(&self, np: &NodePlan, k: usize, held: &mut HeldKeys<TrackId>, to: &mut NoteDelay) {
+        let feeds = |e: &&EdgePlan| matches!(e.kind, EdgeKind::Feed(d, _) if d == k);
+        for e in np.edges.iter().filter(feeds) {
+            let EdgeKind::Feed(_, channel) = e.kind else { continue };
+            let Ok(src) = self.nodes[e.src].try_read() else { continue };
+            for x in &src.player.events {
+                if held.pass(e.src_id, channel, x.message, e.gain > 0.0) {
+                    to.push(MidiEvent { channel, ..*x }, e.delay);
+                }
+            }
+        }
+        let same = |e: &EdgePlan, id: TrackId, c: u8| e.kind == EdgeKind::Feed(k, c) && e.src_id == id && e.gain > 0.0;
+        let gone = |id: TrackId, c: u8| !np.edges.iter().any(|e| same(e, id, c));
+        held.release(gone, |_, channel, message| to.push(MidiEvent { offset: 0, channel, message }, 0));
+    }
+
+    /// Sets what is played during the coming chunk. Allocates nothing.
+    pub fn set_live(&self, events: impl Iterator<Item = (usize, LiveEvent)>) {
+        if let Ok(mut live) = self.live.try_write() {
+            live.clear();
+            let room = live.capacity();
+            live.extend(events.take(room));
+        }
+    }
+
+    /// Notes of the last chunk that go to a port: track, port, channel, event.
+    pub fn sent(&self, plan: &GraphPlan, mut f: impl FnMut(TrackId, u16, u8, &MidiEvent)) {
+        for (np, s) in plan.nodes.iter().zip(&self.nodes) {
+            let Some((port, channel)) = np.sends_to else { continue };
+            let Ok(s) = s.try_read() else { continue };
+            s.player.events.iter().for_each(|e| f(np.id, port, channel, e));
         }
     }
 

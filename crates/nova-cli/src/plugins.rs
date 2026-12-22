@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use nova_core::arrangement::{Asset, DeviceId, DeviceKind, TrackKind};
 use nova_core::edit;
+use nova_core::midi::Message;
 use nova_core::plugin::Plugin;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
 use nova_engine::audio_data::AudioData;
-use nova_engine::graph::{Block, CHUNK, NoteEvent, Processor, Transport};
+use nova_engine::graph::{Block, CHUNK, Processor, Transport};
+use nova_engine::live::MidiEvent;
 use nova_engine::plan::{Library, RenderOptions};
 use nova_plugins::catalog::{self, Catalog, Entry, Scan};
 use nova_plugins::instance::Instance;
@@ -208,7 +210,13 @@ impl Feed {
             let position = sample as f64 / RATE as f64 * 2.0;
             // A chord every 32 blocks, let go halfway.
             let step = self.block % 32;
-            let chord = |on| [48u8, 60, 67].map(|key| NoteEvent { offset: 7, channel: 0, key, velocity: 100, on });
+            let chord = |on| {
+                [48u8, 60, 67].map(|key| {
+                    let velocity = 100;
+                    let message = if on { Message::On { key, velocity } } else { Message::Off { key, velocity } };
+                    MidiEvent { offset: 7, channel: 0, message }
+                })
+            };
             let notes = match step {
                 0 if self.instrument => chord(true).to_vec(),
                 16 if self.instrument => chord(false).to_vec(),
@@ -224,7 +232,7 @@ impl Feed {
                 bpm: 120.0,
                 signature: (4, 4),
             };
-            let block = Block { side: None, transport, notes: &notes, fresh: false, aux: &mut self.aux };
+            let block = Block { side: None, transport, events: &notes, fresh: false, aux: &mut self.aux };
             nova_dsp::denormals::flush_to_zero(|| self.processor.process([&mut l, &mut r], block));
             out[0].extend(l);
             out[1].extend(r);

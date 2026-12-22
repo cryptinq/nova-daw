@@ -58,6 +58,8 @@ pub fn render_clips(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::{LiveEvent, SentEvent, Source};
+    use nova_core::midi::Message;
     use nova_core::project::TickRange;
     use nova_core::time::{TempoMap, TempoPoint};
     use std::sync::Arc;
@@ -876,6 +878,147 @@ mod tests {
         assert_eq!(gone(&|p| edit::update_clips(p, &[c], |c, _| c.color = 3)), (vec![], 1));
     }
 
+    /// A renderer on `p`, and the compiler that follows it.
+    fn live(p: &Project, library: &Library) -> (Renderer, crate::plan::Compiler) {
+        let mut c = crate::plan::Compiler::default();
+        let first = c.compile(p, 48_000, library, RenderOptions::default());
+        c.sent(&first);
+        (Renderer::new(first), c)
+    }
+
+    fn update(r: &mut Renderer, c: &mut crate::plan::Compiler, p: &Project, library: &Library) {
+        let u = c.compile(p, 48_000, library, RenderOptions::default());
+        c.sent(&u);
+        r.set_plan(u);
+    }
+
+    fn played(from: Source, channel: u8, message: Message) -> LiveEvent {
+        LiveEvent { from, at: None, channel, message }
+    }
+
+    const ON: Message = Message::On { key: 50, velocity: 127 };
+    const OFF: Message = Message::Off { key: 50, velocity: 0 };
+
+    #[test]
+    fn live_notes_follow_monitoring_and_always_end() {
+        use nova_core::mixer::MidiSource;
+        let q = Ticks::quarters;
+        let (mut p, t) = keys(TickRange { start: q(1), len: q(4) }, vec![]);
+        let library = Library { rate: 48_000, ports: vec!["Pads".into(), "Keys".into()].into(), ..Default::default() };
+        let (mut r, mut c) = live(&p, &library);
+        let mut out = vec![0.0f32; 2 * 1_000];
+        let port = Source::Port(1);
+        let mut hear = |r: &mut Renderer, events: &[(usize, Source, u8, Message)]| {
+            events.iter().for_each(|(at, s, c, m)| r.play_live(*at, played(*s, *c, *m)));
+            r.process(&mut out, 2);
+            starts(&out)
+        };
+        // Auto, not armed: silence. The preview sounds anyway, on its sample.
+        assert_eq!(hear(&mut r, &[(700, port, 0, ON)]), (vec![], 0));
+        assert_eq!(hear(&mut r, &[(0, port, 0, OFF), (700, Source::Preview(t), 0, ON)]), (vec![700], 1));
+        assert_eq!(hear(&mut r, &[(3, Source::Preview(t), 0, OFF)]), (vec![], 0));
+        assert_eq!(hear(&mut r, &[(3, Source::Preview(TrackId(99)), 0, ON)]), (vec![], 0));
+        // Armed: heard. Disarmed while the key is down: it still ends.
+        track_mut(&mut p, t).unwrap().mixer.arm = true;
+        update(&mut r, &mut c, &p, &library);
+        assert_eq!(hear(&mut r, &[(10, port, 0, ON), (520, Source::Computer, 0, ON)]), (vec![10, 520], 2));
+        track_mut(&mut p, t).unwrap().mixer.arm = false;
+        update(&mut r, &mut c, &p, &library);
+        assert_eq!(hear(&mut r, &[(0, port, 0, OFF)]), (vec![], 1));
+        assert_eq!(hear(&mut r, &[(0, Source::Computer, 0, OFF)]), (vec![], 0));
+        // Auto is silent while a clip plays, even an empty one; In is not.
+        track_mut(&mut p, t).unwrap().mixer.arm = true;
+        update(&mut r, &mut c, &p, &library);
+        r.play(q(1) - Ticks(10_000_000));
+        let first = p.tempo.sample_at(q(1), 48_000) - p.tempo.sample_at(q(1) - Ticks(10_000_000), 48_000);
+        assert!(first > 1_000);
+        assert_eq!(hear(&mut r, &[(5, port, 0, ON)]).0, vec![5]);
+        r.play(q(2));
+        assert_eq!(hear(&mut r, &[(0, port, 0, OFF), (5, port, 0, ON)]), (vec![], 0));
+        track_mut(&mut p, t).unwrap().routing.monitor = Monitor::In;
+        // One port, one channel.
+        let m = &mut track_mut(&mut p, t).unwrap().midi;
+        (m.input, m.channel) = (MidiSource::Port("Keys".into()), Some(3));
+        update(&mut r, &mut c, &p, &library);
+        let all = [(1, Source::Port(0), 3, ON), (2, port, 0, ON), (3, port, 3, ON), (4, Source::Computer, 3, ON)];
+        assert_eq!(hear(&mut r, &all), (vec![3], 1));
+        // The port goes away.
+        let panic = Message::Control { controller: nova_core::midi::ALL_NOTES_OFF, value: 0 };
+        assert_eq!(hear(&mut r, &[(0, port, 3, panic)]), (vec![], 0));
+    }
+
+    #[test]
+    fn a_track_plays_the_instrument_of_another() {
+        use nova_core::arrangement::TrackKind;
+        use nova_core::edit;
+        use nova_core::mixer::MidiTarget;
+        let q = Ticks::quarters;
+        // An instrument behind a delay, so that it is late, and a track that plays it.
+        let (mut p, t) = keys(TickRange { start: q(0), len: q(4) }, vec![note(60, q(1), q(1), 127)]);
+        let device = p.track(t).unwrap().chain[0].id;
+        let other = edit::add_track(&mut p, TrackKind::Midi, None);
+        let c = edit::add_midi_clip(&mut p, other, TickRange { start: q(0), len: q(4) }).unwrap();
+        edit::edit_midi(&mut p, c, |m| m.put(vec![note(70, q(2), q(1), 127)]));
+        let run = |p: &Project| starts(&render(p, 48_000, 333, Ticks::ZERO, 90_000)).0;
+        assert_eq!(run(&p), [24_000]);
+        track_mut(&mut p, other).unwrap().midi.output = MidiTarget::Device { track: t, device, channel: 2 };
+        assert_eq!(run(&p), [24_000, 48_000]);
+        // Through the input, only when that track monitors.
+        track_mut(&mut p, other).unwrap().midi.output = MidiTarget::Track(t);
+        assert_eq!(run(&p), [24_000]);
+        track_mut(&mut p, t).unwrap().routing.monitor = Monitor::In;
+        assert_eq!(run(&p), [48_000]);
+        track_mut(&mut p, other).unwrap().active = false;
+        assert!(run(&p).is_empty());
+        track_mut(&mut p, other).unwrap().active = true;
+        // Solo of the track that plays: its notes, through an instrument that is heard.
+        track_mut(&mut p, t).unwrap().routing.monitor = Monitor::Auto;
+        track_mut(&mut p, other).unwrap().midi.output = MidiTarget::Device { track: t, device, channel: 0 };
+        track_mut(&mut p, other).unwrap().mixer.solo = true;
+        assert_eq!(run(&p), [48_000]);
+        track_mut(&mut p, other).unwrap().mixer.solo = false;
+        // Its delay moves its notes, both ways.
+        for ms in [10.0, -10.0] {
+            track_mut(&mut p, other).unwrap().mixer.delay = TrackDelay::Ms(ms);
+            assert_eq!(run(&p), [24_000, (48_000 + ms as i64 * 48) as usize]);
+        }
+        edit::delete_devices(&mut p, &[device]);
+        assert_eq!(p.track(other).unwrap().midi.output, MidiTarget::None);
+        // Two tracks cannot play each other.
+        let two = |p: &mut Project| {
+            track_mut(p, other).unwrap().midi.output = MidiTarget::Track(t);
+            track_mut(p, t).unwrap().midi.output = MidiTarget::Track(other);
+        };
+        assert!(!nova_core::mixer::allowed(&p, two));
+    }
+
+    #[test]
+    fn notes_leave_through_a_port() {
+        use nova_core::mixer::MidiTarget;
+        let q = Ticks::quarters;
+        let (mut p, t) = keys(TickRange { start: q(0), len: q(4) }, vec![note(60, Ticks(0), q(8), 90)]);
+        let port = |channel| MidiTarget::Port { name: "Synth".into(), channel };
+        let d = p.track(t).unwrap().chain[0].id;
+        nova_core::edit::delete_devices(&mut p, &[d]);
+        track_mut(&mut p, t).unwrap().midi.output = port(4);
+        let library = Library { rate: 48_000, ports: vec!["Synth".into()].into(), ..Default::default() };
+        let (mut r, mut c) = live(&p, &library);
+        let mut out = vec![0.0f32; 2 * 2_000];
+        r.play(q(0));
+        r.process(&mut out, 2);
+        let on = SentEvent { frame: 0, port: 0, channel: 4, message: Message::On { key: 60, velocity: 90 } };
+        assert_eq!(r.sent(), [on]);
+        // Another channel while the note sounds: it ends on the first one.
+        track_mut(&mut p, t).unwrap().midi.output = port(5);
+        update(&mut r, &mut c, &p, &library);
+        r.process(&mut out, 2);
+        let off = Message::Off { key: 60, velocity: 64 };
+        assert_eq!(r.sent(), [SentEvent { message: off, ..on }]);
+        r.stop();
+        r.process(&mut out, 2);
+        assert!(r.sent().is_empty());
+    }
+
     /// Whatever is done while playing, every note that starts ends.
     #[test]
     fn no_note_hangs() {
@@ -891,6 +1034,11 @@ mod tests {
         let notes =
             (0..200).map(|i| note(40 + (i % 40) as u8, Ticks(Ticks::beat(16).0 * i), q(1 + i % 5), 100)).collect();
         let (mut p, t) = keys(TickRange { start: q(0), len: q(50) }, notes);
+        let other = edit::add_track(&mut p, nova_core::arrangement::TrackKind::Midi, None);
+        let c = edit::add_midi_clip(&mut p, other, TickRange { start: q(0), len: q(50) }).unwrap();
+        edit::edit_midi(&mut p, c, |m| m.put((0..50).map(|i| note(90, q(i), q(1), 100))));
+        let device = p.track(t).unwrap().chain[0].id;
+        let mut down = [false; 3];
         let original = p.clone();
         let library = Library { rate: 48_000, ..Default::default() };
         let mut compiler = Compiler::default();
@@ -902,7 +1050,7 @@ mod tests {
         let mut heard = 0;
         for step in 0..3_000 {
             let clip = p.track(t).unwrap().clips.first().map(|c| c.id);
-            match (rnd(12), clip) {
+            match (rnd(17), clip) {
                 (0, _) => r.play(q(rnd(48) as i64)),
                 (1, _) => r.locate(q(rnd(48) as i64)),
                 (2, _) => r.jump(q(rnd(48) as i64), q(rnd(48) as i64)),
@@ -931,6 +1079,28 @@ mod tests {
                     p.loop_on = !p.loop_on;
                     p.loop_brace = TickRange { start: q(rnd(20) as i64), len: Ticks(rnd(5_000_000) as i64 + 100) };
                 }
+                (12, _) => {
+                    let k = rnd(3) as usize;
+                    down[k] = !down[k];
+                    let m = Message::Off { key: 50 + k as u8, velocity: 1 };
+                    let m = if down[k] { Message::On { key: 50 + k as u8, velocity: 1 } } else { m };
+                    r.play_live(rnd(700) as usize, played(Source::Computer, k as u8, m));
+                }
+                (13, _) => edit::track_mut(&mut p, t).unwrap().mixer.arm = rnd(2) == 0,
+                (14, _) => {
+                    edit::track_mut(&mut p, t).unwrap().routing.monitor =
+                        [Monitor::In, Monitor::Auto, Monitor::Off][rnd(3) as usize];
+                }
+                (15, _) => {
+                    use nova_core::mixer::MidiTarget;
+                    let to = [
+                        MidiTarget::None,
+                        MidiTarget::Track(t),
+                        MidiTarget::Device { track: t, device, channel: rnd(3) as u8 },
+                    ];
+                    edit::track_mut(&mut p, other).unwrap().midi.output = to[rnd(3) as usize].clone();
+                }
+                (16, _) => edit::track_mut(&mut p, other).unwrap().active = rnd(3) > 0,
                 (11, _) => {
                     // A delay in front changes the latency, hence the state of the graph.
                     if edit::track_mut(&mut p, t).unwrap().chain.len() < 3 {
@@ -947,6 +1117,10 @@ mod tests {
             heard += held(&out);
             if step % 10 == 9 {
                 r.stop();
+                for (k, down) in down.iter_mut().enumerate().filter(|(_, d)| **d) {
+                    *down = false;
+                    r.play_live(0, played(Source::Computer, k as u8, Message::Off { key: 50 + k as u8, velocity: 1 }));
+                }
                 (0..4).for_each(|_| r.process(&mut out, 2));
                 assert_eq!(held(&out), 0, "step {step}");
             }

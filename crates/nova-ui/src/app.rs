@@ -3,13 +3,17 @@
 //! The view edits the document through the history; each new revision is compiled into a
 //! render plan and handed to the engine. Transport commands go straight to the engine queue.
 
+use std::sync::Arc;
+
 use egui::{Align, Layout, Ui};
 use nova_core::history::History;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
+use nova_engine::live::LiveEvent;
 use nova_engine::plan::{Compiler, PlanUpdate, RenderOptions, RenderPlan};
 use nova_engine::realtime::Command;
 use nova_engine::render::Status;
+use nova_io::midi::Wanted;
 
 use crate::keymap::{Action, Context, Keymap};
 use crate::theme::{self, Theme};
@@ -33,6 +37,13 @@ pub trait AudioPort {
     /// previous device is restored when possible.
     fn apply(&mut self, choice: AudioChoice, plan: &dyn Fn(u32) -> PlanUpdate) -> Result<(), String>;
     fn choice(&self) -> AudioChoice;
+    /// Plays a note now.
+    fn play(&mut self, e: LiveEvent) -> bool;
+    /// MIDI inputs and outputs there are.
+    fn midi_ports(&self) -> (Vec<String>, Vec<String>);
+    /// Names of the ports, by the numbers the engine knows them by.
+    fn midi_names(&self) -> Arc<[String]>;
+    fn want_midi(&mut self, wanted: &Wanted);
 }
 
 /// The user's audio choices. `None` is the system default.
@@ -119,6 +130,7 @@ pub struct Nova {
     pub arrange: crate::arrange::ArrangeState,
     pub clip_view: crate::clip_view::ClipViewState,
     pub notes: crate::note_editor::NoteEditor,
+    pub live: crate::live::Live,
     pub mixer: crate::strip::MixerView,
     pub device_view: crate::device_view::DeviceViewState,
     pub plugins: crate::plugins::PluginHost,
@@ -131,6 +143,7 @@ pub struct Nova {
     sent_rate: u32,
     sent_media: u64,
     sent_rack: u64,
+    sent_ports: Arc<[String]>,
     styled: bool,
     /// History revision at the last save.
     pub saved_revision: u64,
@@ -151,6 +164,7 @@ impl Nova {
             arrange: crate::arrange::ArrangeState::default(),
             clip_view: crate::clip_view::ClipViewState::default(),
             notes: Default::default(),
+            live: Default::default(),
             mixer: Default::default(),
             device_view: Default::default(),
             plugins: Default::default(),
@@ -163,6 +177,7 @@ impl Nova {
             sent_rate: 0,
             sent_media: 0,
             sent_rack: 0,
+            sent_ports: Default::default(),
             styled: false,
             saved_revision: 0,
         }
@@ -208,11 +223,13 @@ impl Nova {
         self.media.sync(self.history.project(), rate);
         self.media.poll();
         let opts = self.render_options();
+        let ports = self.audio.midi_names();
         if self.sent_revision == Some(self.history.revision())
             && self.sent_rate == rate
             && self.sent_media == self.media.version()
             && self.sent_rack == self.plugins.rack.version()
             && self.sent_options == opts
+            && self.sent_ports == ports
         {
             return;
         }
@@ -221,6 +238,7 @@ impl Nova {
         }
         let mut library = self.media.library().clone();
         library.hosted = self.plugins.rack.hosted().clone();
+        library.ports = ports.clone();
         let update = self.compiler.compile(self.history.project(), rate, &library, opts);
         if self.audio.send(Command::Plan(update.clone())) || self.audio.device().is_none() {
             self.compiler.sent(&update);
@@ -229,6 +247,7 @@ impl Nova {
             self.sent_media = self.media.version();
             self.sent_rack = self.plugins.rack.version();
             self.sent_options = opts;
+            self.sent_ports = ports;
         }
     }
 
@@ -295,6 +314,7 @@ impl Nova {
                 (self.device_view.open, self.clip_view.open) = (device, !device);
                 self.view.focus = if device { Context::Device } else { Context::Clip };
             }
+            Action::ComputerKeyboard => crate::live::toggle_keyboard(self),
             Action::PluginWindows => self.plugins.toggle_all_windows(),
             Action::ToggleMixer => self.mixer.open = !self.mixer.open,
             Action::MixerIo => self.mixer.io = !self.mixer.io,
@@ -328,6 +348,7 @@ impl Nova {
             return;
         }
         let now = ctx.input(|i| i.time);
+        crate::live::keyboard(self, &ctx);
         for a in self.keymap.triggered(&ctx, self.view.focus) {
             if a == Action::FullScreen {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -395,6 +416,7 @@ impl Nova {
         if self.view.settings_open {
             settings::window(self, &ctx);
         }
+        crate::live::update(self, &ctx);
         self.sync_plan();
         if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));

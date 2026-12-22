@@ -8,9 +8,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex};
 
+use nova_core::midi::Message;
 use nova_core::plugin::{Blob, PluginFormat, PluginId};
 use nova_engine::graph::{Block, CHUNK, Hosted, Processor, Transport};
-use nova_engine::notes::MAX_EVENTS;
+use nova_engine::live::{MAX_EVENTS, SPARE};
 use vst::api::{SmpteFrameRate, TimeInfo, TimeInfoFlags};
 use vst::buffer::SendEventBuffer;
 use vst::editor::Editor;
@@ -203,24 +204,21 @@ impl Processor for Handle {
         }
         host.set_time(&block.transport);
         let again = block.fresh || host.link.missed.swap(false, AcqRel);
-        if again || !block.notes.is_empty() {
-            let event = |status: u8, channel: u8, key: u8, velocity: u8, offset: usize| MidiEvent {
-                data: [status | (channel & 0x0F), key & 0x7F, velocity & 0x7F],
+        if again || !block.events.is_empty() {
+            let event = |message: Message, channel: u8, offset: usize| MidiEvent {
+                data: message.bytes(channel).0,
                 delta_frames: offset as i32,
                 live: false,
                 note_length: None,
                 note_offset: None,
                 detune: 0,
-                note_off_velocity: if status == 0x80 { velocity } else { 0 },
+                note_off_velocity: if let Message::Off { velocity, .. } = message { velocity } else { 0 },
             };
             let mut held = if again { std::mem::take(&mut a.held) } else { Held::default() };
             let ends = held.release();
-            let ends = ends.map(|(c, k)| event(0x80, c, k, 0, 0));
-            block.notes.iter().for_each(|e| a.held.note(e));
-            let notes = block
-                .notes
-                .iter()
-                .map(|e| event(if e.on { 0x90 } else { 0x80 }, e.channel, e.key, e.velocity, e.offset));
+            let ends = ends.map(|(c, k)| event(Message::Off { key: k, velocity: 0 }, c, 0));
+            block.events.iter().for_each(|e| a.held.note(e));
+            let notes = block.events.iter().map(|e| event(e.message, e.channel, e.offset));
             a.notes.store_events(ends.chain(notes));
             a.plugin.process_events(a.notes.events());
         }
@@ -341,7 +339,7 @@ pub(crate) fn load(entry: &Entry, rate: u32) -> Result<Box<dyn Instance>, String
         inputs: vec![vec![0.0; CHUNK]; inputs],
         outputs: vec![vec![0.0; CHUNK]; outputs],
         pointers: HostBuffer::new(inputs, outputs),
-        notes: SendEventBuffer::new(MAX_EVENTS + 2_048),
+        notes: SendEventBuffer::new(MAX_EVENTS + SPARE + 2_048),
         held: Held::default(),
     };
     Ok(Box::new(Vst2 {

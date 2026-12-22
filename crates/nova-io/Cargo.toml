@@ -18,6 +18,8 @@ rubato = "5"
 directories = "6"
 audioadapter-buffers = "5.1"
 hound = "3.5"
+midir = "0.11"
+rtrb = "0.4.1"
 
 
 [target.'cfg(target_os = "linux")'.dependencies]

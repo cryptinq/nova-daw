@@ -502,6 +502,8 @@ pub struct MeterView {
     pub rms: [f32; 2],
     pub highest: f32,
     pub load: f32,
+    /// Hardest note started since the last frame.
+    pub velocity: u8,
 }
 
 /// Peak and RMS, one bar per channel. Red above 0 dB only where the signal really clips.

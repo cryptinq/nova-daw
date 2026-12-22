@@ -221,6 +221,8 @@ pub fn open(settings: &AudioSettings, make_engine: impl FnOnce(u32) -> AudioEngi
             config,
             move |out, info| {
                 let start = Instant::now();
+                let ts = info.timestamp();
+                engine.output_latency = ts.playback.saturating_duration_since(ts.callback);
                 assert_no_alloc::assert_no_alloc(|| {
                     if overload.render() {
                         nova_dsp::denormals::flush_to_zero(|| engine.process(out, ch));
@@ -230,8 +232,7 @@ pub fn open(settings: &AudioSettings, make_engine: impl FnOnce(u32) -> AudioEngi
                 });
                 let n = (out.len() / ch) as u32;
                 f2.store(n, Relaxed);
-                let ts = info.timestamp();
-                l2.store(ts.playback.saturating_duration_since(ts.callback).as_micros() as u32, Relaxed);
+                l2.store(engine.output_latency.as_micros() as u32, Relaxed);
                 let period_us = n as u64 * 1_000_000 / rate as u64;
                 overload.record(start.elapsed().as_micros() as i64, period_us as i64);
                 if let Some(load) = (start.elapsed().as_micros() as u64 * 1000).checked_div(period_us) {

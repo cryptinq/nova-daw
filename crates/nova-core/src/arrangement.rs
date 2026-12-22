@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::mixer::{Mixer, Routing, Tap};
+use crate::mixer::{MidiRouting, Mixer, Monitor, Routing, Tap};
 use crate::notes::Midi;
 use crate::plugin::Plugin;
 use crate::time::Ticks;
@@ -148,6 +148,9 @@ pub struct Track {
     pub mixer: Mixer,
     #[serde(default)]
     pub routing: Routing,
+    /// MIDI tracks: where notes come from, and where they go without an instrument.
+    #[serde(default)]
+    pub midi: MidiRouting,
     #[serde(default)]
     pub chain: Vec<Arc<Device>>,
     /// Return tracks: sends to it are taken before the mixer of the sending track.
@@ -156,6 +159,11 @@ pub struct Track {
 }
 
 impl Track {
+    /// Place of the device that turns the track's notes into sound.
+    pub fn instrument(&self) -> Option<usize> {
+        self.chain.iter().position(|d| d.kind.is_instrument())
+    }
+
     pub fn new(id: TrackId, kind: TrackKind, name: String, color: u8) -> Track {
         Track {
             id,
@@ -167,7 +175,11 @@ impl Track {
             clips: Vec::new(),
             parent: None,
             mixer: Mixer::default(),
-            routing: Routing::default(),
+            routing: Routing {
+                monitor: if kind == TrackKind::Midi { Monitor::Auto } else { Monitor::Off },
+                ..Default::default()
+            },
+            midi: MidiRouting::default(),
             chain: Vec::new(),
             pre_send: false,
         }

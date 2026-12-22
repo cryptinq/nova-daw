@@ -53,6 +53,7 @@ fn main() -> eframe::Result {
             }
             let mut nova = Nova::new(project, Box::new(audio));
             nova.plugins = nova_ui::plugins::PluginHost::from_disk();
+            nova.live = nova_ui::live::Live::from_disk();
             Ok(Box::new(App { nova }))
         }),
     )

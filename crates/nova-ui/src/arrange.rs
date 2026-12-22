@@ -1392,7 +1392,7 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
     }
     let switches = match t.kind {
         TrackKind::Main => 0.0,
-        TrackKind::Audio => 3.0,
+        TrackKind::Audio | TrackKind::Midi => 3.0,
         _ => 2.0,
     } * (theme::CONTROL_HEIGHT + theme::GRID + theme::GRID / 2.0);
     let width = (child.available_width() - switches).max(0.0);
@@ -1408,7 +1408,7 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
         crate::strip::pan(nova, &mut ui, t);
         if t.kind == TrackKind::Return {
             crate::strip::pre_post(nova, &mut ui, t);
-        } else if t.kind == TrackKind::Audio {
+        } else if t.kind.has_clips() {
             ui.add_space(theme::GRID);
             crate::strip::monitor(nova, &mut ui, t);
         }
@@ -1416,7 +1416,7 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
     if shown(2) {
         let mut ui = begin(ui, 2);
         let w = ui.available_width();
-        if t.kind == TrackKind::Audio {
+        if t.kind.has_clips() {
             let half = (w - ui.spacing().item_spacing.x) / 2.0;
             crate::strip::input_menu(nova, &mut ui, t, half);
             crate::strip::output_menu(nova, &mut ui, t, half);

@@ -102,7 +102,7 @@ fn strip_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, t: &Track) {
     if nova.mixer.io {
         // Empty lines keep the sections of all strips aligned.
         let line = |ui: &mut Ui| ui.allocate_exact_size(vec2(w, theme::CONTROL_HEIGHT - theme::GRID), Sense::hover());
-        if t.kind == TrackKind::Audio {
+        if t.kind.has_clips() {
             strip::input_menu(nova, &mut ui, t, w);
             // `horizontal` alone would make the line as tall as a full control.
             ui.scope(|ui| {

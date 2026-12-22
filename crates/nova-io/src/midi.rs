@@ -1,0 +1,358 @@
+//! MIDI ports: found and opened in the background, plugged and unplugged at any time.
+//!
+//! Notes go straight from the thread of the port to the audio thread, with the time they
+//! arrived. Notes to send wait in their own thread until they are due.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+use nova_core::midi::{ALL_NOTES_OFF, Message};
+use nova_engine::live::{LiveEvent, OutEvent, Source};
+
+const CLIENT: &str = "Nova";
+/// How often the list of ports is read again.
+const SCAN: Duration = Duration::from_millis(1_000);
+/// Precision of what is sent.
+const TICK: Duration = Duration::from_millis(1);
+
+/// What the user asked for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Wanted {
+    /// Inputs turned on or off; the others follow [`on_by_default`].
+    pub inputs: BTreeMap<String, bool>,
+    /// Outputs in use.
+    pub outputs: BTreeSet<String>,
+}
+
+/// The loopback port of Linux would hand back what is sent to it.
+pub fn on_by_default(input: &str) -> bool {
+    !input.starts_with("Midi Through")
+}
+
+impl Wanted {
+    pub fn input_on(&self, name: &str) -> bool {
+        self.inputs.get(name).copied().unwrap_or_else(|| on_by_default(name))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct State {
+    wanted: Wanted,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    /// Every name seen, by number. Numbers never change.
+    names: Arc<[String]>,
+}
+
+impl State {
+    fn number(&mut self, name: &str) -> u16 {
+        if let Some(i) = self.names.iter().position(|n| n == name) {
+            return i as u16;
+        }
+        self.names = self.names.iter().cloned().chain([name.to_owned()]).collect();
+        (self.names.len() - 1) as u16
+    }
+}
+
+type Live = Mutex<Option<rtrb::Producer<LiveEvent>>>;
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    live: Arc<Live>,
+    /// What the engine sends. `true`: from another engine than before.
+    sent: Mutex<(Option<rtrb::Consumer<OutEvent>>, bool)>,
+    open: Mutex<HashMap<u16, MidiOutputConnection>>,
+    quit: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The MIDI ports of the computer.
+pub struct MidiPorts {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for MidiPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MidiPorts").field("state", &*lock(&self.shared.state)).finish_non_exhaustive()
+    }
+}
+
+impl Default for MidiPorts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MidiPorts {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Release);
+        for t in self.threads.drain(..) {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
+}
+
+impl MidiPorts {
+    pub fn new() -> MidiPorts {
+        let shared = Arc::new(Shared::default());
+        let start = |name: &str, run: fn(&Shared)| {
+            let shared = shared.clone();
+            std::thread::Builder::new().name(name.into()).spawn(move || run(&shared)).ok()
+        };
+        let threads = [start("midi-ports", watch), start("midi-out", send)].into_iter().flatten().collect();
+        MidiPorts { shared, threads }
+    }
+
+    /// Connects the ports to an engine, in place of the one before.
+    pub fn attach(&self, live: rtrb::Producer<LiveEvent>, sent: rtrb::Consumer<OutEvent>) {
+        *lock(&self.shared.live) = Some(live);
+        *lock(&self.shared.sent) = (Some(sent), true);
+    }
+
+    /// Plays a note that does not come from a port.
+    pub fn play(&self, e: LiveEvent) -> bool {
+        give(&self.shared.live, e)
+    }
+
+    pub fn inputs(&self) -> Vec<String> {
+        lock(&self.shared.state).inputs.clone()
+    }
+
+    pub fn outputs(&self) -> Vec<String> {
+        lock(&self.shared.state).outputs.clone()
+    }
+
+    /// Names by number, as the render plan needs them.
+    pub fn names(&self) -> Arc<[String]> {
+        lock(&self.shared.state).names.clone()
+    }
+
+    pub fn set_wanted(&self, wanted: &Wanted) {
+        let mut st = lock(&self.shared.state);
+        if st.wanted != *wanted {
+            st.wanted = wanted.clone();
+            for name in &wanted.outputs {
+                st.number(name);
+            }
+            drop(st);
+            self.threads.iter().for_each(|t| t.thread().unpark());
+        }
+    }
+}
+
+fn give(live: &Live, e: LiveEvent) -> bool {
+    lock(live).as_mut().is_some_and(|p| p.push(e).is_ok())
+}
+
+/// ALSA ends names with an address that changes each time: "Keys:Keys MIDI 1 24:0".
+fn stable_name(raw: &str) -> &str {
+    let Some((name, end)) = raw.rsplit_once(' ') else { return raw };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match end.split_once(':') {
+        Some((a, b)) if number(a) && number(b) => name,
+        _ => raw,
+    }
+}
+
+/// Names of a list of ports, told apart when two are the same; Nova's own are left out.
+fn names<P>(ports: Vec<P>, name: impl Fn(&P) -> Option<String>) -> Vec<(String, P)> {
+    let mut out: Vec<(String, P)> = Vec::new();
+    for p in ports {
+        let Some(raw) = name(&p) else { continue };
+        let base = stable_name(&raw);
+        if base.starts_with(&format!("{CLIENT}:")) || base == CLIENT {
+            continue;
+        }
+        let same = |n: &str| out.iter().any(|(o, _)| o == n);
+        let mut name = base.to_owned();
+        let mut k = 2;
+        while same(&name) {
+            name = format!("{base} ({k})");
+            k += 1;
+        }
+        out.push((name, p));
+    }
+    out
+}
+
+/// Follows the ports that come and go, and opens those that are wanted.
+fn watch(shared: &Shared) {
+    let mut inputs: HashMap<String, (u16, MidiInputConnection<()>)> = HashMap::new();
+    while !shared.quit.load(Acquire) {
+        scan_inputs(shared, &mut inputs);
+        scan_outputs(shared);
+        std::thread::park_timeout(SCAN);
+    }
+}
+
+fn scan_inputs(shared: &Shared, open: &mut HashMap<String, (u16, MidiInputConnection<()>)>) {
+    let Ok(client) = MidiInput::new(CLIENT) else { return };
+    let found = names(client.ports(), |p| client.port_name(p).ok());
+    let wanted = {
+        let mut st = lock(&shared.state);
+        st.inputs = found.iter().map(|f| f.0.clone()).collect();
+        st.wanted.clone()
+    };
+    let keep = |name: &str| wanted.input_on(name) && found.iter().any(|f| f.0 == name);
+    let gone: Vec<String> = open.keys().filter(|n| !keep(n)).cloned().collect();
+    for name in gone {
+        let Some((port, connection)) = open.remove(&name) else { continue };
+        connection.close();
+        // Whatever it held ends.
+        for channel in 0..16 {
+            let message = Message::Control { controller: ALL_NOTES_OFF, value: 0 };
+            give(&shared.live, LiveEvent { from: Source::Port(port), at: None, channel, message });
+        }
+    }
+    for (name, port) in found {
+        if open.contains_key(&name) || !wanted.input_on(&name) {
+            continue;
+        }
+        let Ok(client) = MidiInput::new(CLIENT) else { continue };
+        let number = lock(&shared.state).number(&name);
+        let live = shared.live.clone();
+        let received = move |_: u64, bytes: &[u8], _: &mut ()| {
+            let at = Some(Instant::now());
+            if let Some((channel, message)) = Message::parse(bytes) {
+                give(&live, LiveEvent { from: Source::Port(number), at, channel, message });
+            }
+        };
+        if let Ok(c) = client.connect(&port, "in", received, ()) {
+            open.insert(name, (number, c));
+        }
+    }
+}
+
+fn scan_outputs(shared: &Shared) {
+    let Ok(client) = MidiOutput::new(CLIENT) else { return };
+    let found = names(client.ports(), |p| client.port_name(p).ok());
+    let mut wanted = Vec::new();
+    {
+        let mut st = lock(&shared.state);
+        st.outputs = found.iter().map(|f| f.0.clone()).collect();
+        for (name, port) in found {
+            if st.wanted.outputs.contains(&name) {
+                wanted.push((st.number(&name), port));
+            }
+        }
+    }
+    let mut open = lock(&shared.open);
+    open.retain(|n, _| wanted.iter().any(|w| w.0 == *n));
+    for (number, port) in wanted {
+        if let std::collections::hash_map::Entry::Vacant(v) = open.entry(number)
+            && let Ok(client) = MidiOutput::new(CLIENT)
+            && let Ok(c) = client.connect(&port, "out")
+        {
+            v.insert(c);
+        }
+    }
+}
+
+/// Sends each message when it is due.
+fn send(shared: &Shared) {
+    // By time, the earliest last.
+    let mut waiting: Vec<OutEvent> = Vec::new();
+    let silence = || {
+        for c in lock(&shared.open).values_mut() {
+            for channel in 0..16 {
+                let (bytes, n) = Message::Control { controller: ALL_NOTES_OFF, value: 0 }.bytes(channel);
+                let _ = c.send(&bytes[..n]);
+            }
+        }
+    };
+    while !shared.quit.load(Acquire) {
+        {
+            let mut sent = lock(&shared.sent);
+            if std::mem::take(&mut sent.1) {
+                waiting.clear();
+                silence();
+            }
+            while let Some(e) = sent.0.as_mut().and_then(|c| c.pop().ok()) {
+                // After those due at the same time.
+                let at = waiting.partition_point(|w| w.at > e.at);
+                waiting.insert(at, e);
+            }
+        }
+        let now = Instant::now();
+        let idle = {
+            let mut open = lock(&shared.open);
+            while let Some(e) = waiting.pop_if(|e| e.at <= now) {
+                if let Some(c) = open.get_mut(&e.port) {
+                    let (bytes, n) = e.message.bytes(e.channel);
+                    let _ = c.send(&bytes[..n]);
+                }
+            }
+            open.is_empty()
+        };
+        std::thread::park_timeout(if idle { 50 * TICK } else { TICK });
+    }
+    silence();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_not_part_of_names() {
+        assert_eq!(stable_name("Keys:Keys MIDI 1 24:0"), "Keys:Keys MIDI 1");
+        assert_eq!(stable_name("Ratio 4:x"), "Ratio 4:x");
+        assert_eq!(stable_name("Launchkey"), "Launchkey");
+        let list = vec!["A 20:0", "A 24:0", "Nova:in 128:0", "B"];
+        let found: Vec<String> = names(list, |p| Some((*p).to_owned())).into_iter().map(|n| n.0).collect();
+        assert_eq!(found, ["A", "A (2)", "B"]);
+    }
+
+    /// Through the loopback of ALSA, where there is one.
+    #[test]
+    fn what_is_sent_comes_back_on_time() {
+        let ports = MidiPorts::new();
+        let wait = |what: &dyn Fn() -> bool| {
+            (0..300).any(|_| {
+                let done = what();
+                if !done {
+                    std::thread::sleep(10 * TICK);
+                }
+                done
+            })
+        };
+        let through = |list: Vec<String>| list.into_iter().find(|n| !on_by_default(n));
+        wait(&|| through(ports.outputs()).is_some());
+        let Some(name) = through(ports.outputs()) else {
+            eprintln!("no loopback port here: not tested");
+            return;
+        };
+        let (live, mut heard) = rtrb::RingBuffer::new(64);
+        let (mut give, sent) = rtrb::RingBuffer::new(64);
+        ports.attach(live, sent);
+        let wanted = Wanted { inputs: [(name.clone(), true)].into(), outputs: [name.clone()].into() };
+        ports.set_wanted(&wanted);
+        let number = ports.names().iter().position(|n| *n == name).unwrap() as u16;
+        assert!(wait(&|| lock(&ports.shared.open).contains_key(&number)));
+        std::thread::sleep(100 * TICK);
+        // Given late first: sent in order of time.
+        let start = Instant::now();
+        let on = Message::On { key: 60, velocity: 99 };
+        let off = Message::Off { key: 60, velocity: 3 };
+        for (ms, message) in [(80, off), (40, on)] {
+            give.push(OutEvent { at: start + ms * TICK, port: number, channel: 2, message }).unwrap();
+        }
+        std::thread::sleep(200 * TICK);
+        let got: Vec<LiveEvent> = std::iter::from_fn(|| heard.pop().ok()).collect();
+        assert_eq!(got.iter().map(|e| (e.channel, e.message)).collect::<Vec<_>>(), [(2, on), (2, off)]);
+        for (e, ms) in got.iter().zip([40.0, 80.0]) {
+            let at = (e.at.unwrap() - start).as_secs_f64() * 1e3;
+            assert!((ms - 0.1..ms + 15.0).contains(&at), "{at} ms instead of {ms}");
+        }
+    }
+}

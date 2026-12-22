@@ -76,6 +76,17 @@ impl AudioPort for StepPort {
     fn choice(&self) -> AudioChoice {
         AudioChoice::default()
     }
+    fn play(&mut self, e: nova_engine::live::LiveEvent) -> bool {
+        self.renderer.play_live(0, e);
+        true
+    }
+    fn midi_ports(&self) -> (Vec<String>, Vec<String>) {
+        (vec!["Stage keys".into(), "Pads".into()], vec!["Drum machine".into()])
+    }
+    fn midi_names(&self) -> std::sync::Arc<[String]> {
+        ["Stage keys".into(), "Pads".into(), "Drum machine".into()].into()
+    }
+    fn want_midi(&mut self, _w: &nova_io::midi::Wanted) {}
 }
 
 fn harness(scale: f32, setup: impl FnOnce(&mut Nova)) -> Harness<'static, Nova> {
@@ -1140,4 +1151,112 @@ fn several_clips_are_edited_together_unless_focused() {
     h.run_steps(1);
     assert!(h.state().notes.picks.iter().all(|p| p.0 == ids[0]) && h.state().notes.picks.len() == 6);
     assert_named(&h);
+}
+
+/// A MIDI track with the probe instrument, armed; what is held is what sounds.
+fn playable() -> Harness<'static, Nova> {
+    use nova_core::arrangement::{DeviceKind, Probe};
+    let mut h = note_harness();
+    let t = h.state().project().tracks[1].id;
+    h.state_mut().history.edit("setup", |p| {
+        nova_core::edit::insert_device(p, t, 0, DeviceKind::Probe(Probe::Keys));
+        nova_core::edit::track_mut(p, t).unwrap().mixer.arm = true;
+    });
+    h.run_steps(3);
+    h
+}
+
+/// Notes the probe holds: its right channel, in hundredths.
+fn sounding(h: &mut Harness<'static, Nova>) -> i32 {
+    h.run_steps(2);
+    let t = h.state().project().tracks[1].id;
+    (h.state().mixer.meter(t).rms[1].max(0.0) * 100.0).ceil() as i32
+}
+
+fn key_event(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
+}
+
+#[test]
+fn the_computer_keyboard_plays_the_armed_track() {
+    let none = egui::Modifiers::NONE;
+    let mut h = playable();
+    h.event(key_event(egui::Key::A, true, none));
+    assert_eq!(sounding(&mut h), 0);
+    h.event(key_event(egui::Key::A, false, none));
+    h.key_press(egui::Key::M);
+    h.run_steps(1);
+    assert!(h.state().live.keyboard);
+    for k in [egui::Key::A, egui::Key::E, egui::Key::G] {
+        h.event(key_event(k, true, none));
+    }
+    assert!(sounding(&mut h) > 0);
+    // The metronome is on `O`, which plays here; with Shift it is a shortcut again.
+    h.event(key_event(egui::Key::O, true, none));
+    h.event(key_event(egui::Key::O, false, none));
+    h.run_steps(1);
+    assert!(!h.state().project().metronome.on);
+    h.event(key_event(egui::Key::O, true, egui::Modifiers::SHIFT));
+    h.run_steps(1);
+    assert!(h.state().project().metronome.on);
+    // Turned off with keys down: they end.
+    h.key_press(egui::Key::M);
+    // The level falls slowly.
+    h.run_steps(200);
+    assert!(!h.state().live.keyboard);
+    let t = h.state().project().tracks[1].id;
+    assert!(h.state().mixer.meter(t).rms[1] < 1e-3);
+}
+
+#[test]
+fn preview_plays_the_keys_of_the_editor_while_the_button_is_down() {
+    let mut h = playable();
+    let t = h.state().project().tracks[1].id;
+    h.state_mut().history.edit("setup", |p| nova_core::edit::track_mut(p, t).unwrap().mixer.arm = false);
+    h.get_by_label("Preview").click();
+    h.run_steps(2);
+    assert!(h.state().notes.preview);
+    let at = egui::pos2(h.state().notes.area.left() - 20.0, note_pos(&h, 40, 0.0).y);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    h.event(button(true));
+    assert!(sounding(&mut h) > 0);
+    h.event(button(false));
+    // The level falls slowly.
+    h.run_steps(200);
+    assert!(h.state().mixer.meter(t).rms[1] < 1e-3);
+}
+
+#[test]
+fn midi_routing_and_settings() {
+    use nova_core::mixer::{MidiSource, MidiTarget};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = midi_harness(1.0);
+    let t = h.state().project().tracks[1].id;
+    h.state_mut().history.edit("setup", |p| {
+        let m = &mut nova_core::edit::track_mut(p, t).unwrap().midi;
+        (m.input, m.channel) = (MidiSource::Port("Stage keys".into()), Some(2));
+        m.output = MidiTarget::Port { name: "Drum machine".into(), channel: 9 };
+    });
+    h.state_mut().mixer.open = true;
+    h.run_steps(3);
+    assert_named(&h);
+    h.snapshot("midi_routing");
+    results.extend_harness(&mut h);
+    h.state_mut().mixer.open = false;
+    h.state_mut().view.settings_open = true;
+    h.state_mut().view.settings_tab = nova_ui::settings::Tab::Midi;
+    h.run_steps(3);
+    h.get_by_label("Pads").click();
+    h.run_steps(2);
+    assert_eq!(h.state().live.inputs.get("Pads"), Some(&false));
+    assert_named(&h);
+    h.snapshot("settings_midi");
+    results.extend_harness(&mut h);
 }

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CursorIcon, Mesh, Pos2, Rect, Role, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
+use egui_phosphor::regular as icon;
 use nova_core::arrangement::{Placement, PlacementId};
 use nova_core::edit;
 use nova_core::note_ops::MIN_LEN;
@@ -19,7 +20,7 @@ use crate::grid::Grid;
 use crate::keymap::Action;
 use crate::strings as s;
 use crate::theme::{self, Theme};
-use crate::widgets::small_toggle;
+use crate::widgets::{small_toggle, toggle};
 
 const KEYS_WIDTH: f32 = 14.0 * theme::GRID;
 const RULER_HEIGHT: f32 = 5.0 * theme::GRID;
@@ -200,6 +201,8 @@ pub struct NoteEditor {
     pub draw: bool,
     /// Drawing stays on one key; Alt draws freely. The other way round when off.
     pub pitch_lock: bool,
+    /// Notes that are clicked, added or moved are heard.
+    pub preview: bool,
     pub fold: bool,
     pub fold_scale: bool,
     pub highlight: bool,
@@ -231,6 +234,7 @@ impl Default for NoteEditor {
             cursor: Ticks::ZERO,
             grid: Grid::default(),
             draw: false,
+            preview: false,
             pitch_lock: true,
             fold: false,
             fold_scale: false,
@@ -570,6 +574,11 @@ fn toolbar(nova: &mut Nova, ui: &mut Ui, r: Rect, clips: &[Shown]) {
         None => text.to_owned(),
     };
     let ed = &nova.notes;
+    let on = ed.preview;
+    if toggle(&mut ui, on, icon::HEADPHONES, s::PREVIEW, th.accent, s::PREVIEW_TIP).clicked() {
+        nova.notes.preview = !on;
+    }
+    let ed = &nova.notes;
     let items = [
         (Action::DrawMode, s::DRAW, s::DRAW_TIP, ed.draw, true),
         (Action::FoldNotes, s::FOLD, s::FOLD_TIP, ed.fold, true),
@@ -711,6 +720,10 @@ fn brace_input(nova: &mut Nova, ui: &mut Ui, r: Rect, clips: &[Shown], m: &Meter
 fn keys_input(nova: &mut Nova, ui: &mut Ui, r: Rect, clips: &[Shown]) {
     let resp = ui.interact(r, ui.scope_id().with("note-keys"), Sense::click_and_drag());
     let Some(pos) = resp.interact_pointer_pos() else { return };
+    let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+    if pressed && let Some(i) = active(nova, clips) {
+        listen(nova, clips[i].id, nova.notes.key_at(pos.y), NEW_VELOCITY, None);
+    }
     let ed = &mut nova.notes;
     if resp.drag_started() {
         ed.drag = Some(Drag::Keys { grab: pos, key_h0: ed.key_height, row: ed.row_at(pos.y) });
@@ -814,7 +827,7 @@ fn note_of(clips: &[Shown], i: usize, id: NoteId) -> Option<Note> {
 
 fn grid_input(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, clips: &[Shown], m: &Meter) {
     let mods = ui.input(|i| i.modifiers);
-    let cutting = nova.keymap.is_down(ui.ctx(), Action::CutNotes);
+    let cutting = !nova.live.keyboard && nova.keymap.is_down(ui.ctx(), Action::CutNotes);
     if let Some(pos) = resp.hover_pos()
         && nova.notes.drag.is_none()
     {
@@ -857,7 +870,7 @@ fn grid_input(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, clips: &[Show
                 let t = nova.notes.floor(m, nova.notes.t_of(pos.x));
                 let key = nova.notes.key_at(pos.y);
                 let len = nova.notes.step(m);
-                add_note(nova, clips, key, t, len);
+                add_note(nova, clips, key, t, len, ui.input(|i| i.time));
             }
             Hit::StartMarker(_) => {}
         }
@@ -865,7 +878,7 @@ fn grid_input(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, clips: &[Show
 }
 
 /// Adds a note to the active clip and selects it.
-fn add_note(nova: &mut Nova, clips: &[Shown], key: u8, at: Ticks, len: Ticks) {
+fn add_note(nova: &mut Nova, clips: &[Shown], key: u8, at: Ticks, len: Ticks, now: f64) {
     let Some(c) = active(nova, clips).map(|i| &clips[i]) else { return };
     let (clip, origin) = (c.id, c.origin);
     let mut ids = Vec::new();
@@ -875,6 +888,14 @@ fn add_note(nova: &mut Nova, clips: &[Shown], key: u8, at: Ticks, len: Ticks) {
     });
     nova.notes.picks = ids.into_iter().map(|n| (clip, n)).collect();
     nova.notes.range = None;
+    listen(nova, clip, key, NEW_VELOCITY, Some(now));
+}
+
+/// Preview of a note of a clip.
+fn listen(nova: &mut Nova, clip: PlacementId, key: u8, velocity: u8, brief: Option<f64>) {
+    if let Some((track, _)) = edit::find(nova.project(), clip) {
+        crate::live::preview(nova, track, key, velocity, brief);
+    }
 }
 
 fn press(nova: &mut Nova, clips: &[Shown], m: &Meter, pos: Pos2, mods: egui::Modifiers, cutting: bool) {
@@ -900,6 +921,9 @@ fn press(nova: &mut Nova, clips: &[Shown], m: &Meter, pos: Pos2, mods: egui::Mod
                 let locked = nova.notes.pitch_lock != mods.alt;
                 nova.history.begin_gesture(s::UNDO_DRAW_NOTES);
                 let cell = (nova.notes.floor(m, t), key);
+                if let Some(i) = active(nova, clips) {
+                    listen(nova, clips[i].id, key, NEW_VELOCITY, None);
+                }
                 nova.notes.drag = Some(Drag::Draw { base, key: locked.then_some(key), cells: vec![cell] });
                 draw_cells(nova, clips, m);
             }
@@ -925,6 +949,7 @@ fn press(nova: &mut Nova, clips: &[Shown], m: &Meter, pos: Pos2, mods: egui::Mod
             let Some(n) = note_of(clips, i, id) else { return };
             let picks = sorted(&nova.notes.picks);
             let start = clips[i].origin + n.start;
+            listen(nova, clips[i].id, n.key, n.velocity, None);
             nova.notes.drag = Some(match what {
                 _ if mods.alt => Drag::Velocity { base, picks, grab_y: pos.y },
                 Hit::Start(..) => Drag::Edge { base, picks, end: false, anchor: start },
@@ -969,6 +994,9 @@ fn drag(
             let dkey = nova.notes.key_at(pos.y) as i32 - key as i32;
             let copy = mods.command;
             apply(nova, s::UNDO_MOVE_NOTES, &base, &picks, |m, ids| m.shift(ids, dt, dkey, copy));
+            if let Some(i) = active(nova, clips) {
+                listen(nova, clips[i].id, (key as i32 + dkey).clamp(0, 127) as u8, NEW_VELOCITY, None);
+            }
             ui.ctx().set_cursor_icon(if copy { CursorIcon::Copy } else { CursorIcon::Grabbing });
         }
         Some(Drag::Velocity { base, picks, grab_y }) => {

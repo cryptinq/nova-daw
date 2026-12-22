@@ -161,6 +161,45 @@ pub struct Routing {
     pub output: Output,
 }
 
+/// Where a MIDI track takes the notes it plays live and records.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MidiSource {
+    None,
+    /// Every port, and the computer keyboard.
+    #[default]
+    All,
+    Computer,
+    Port(String),
+    Track(TrackId),
+}
+
+/// Where the notes of a MIDI track without an instrument go. Channels count from zero.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MidiTarget {
+    #[default]
+    None,
+    Port {
+        name: String,
+        channel: u8,
+    },
+    /// The input of another MIDI track.
+    Track(TrackId),
+    /// Straight to an instrument that listens to several channels.
+    Device {
+        track: TrackId,
+        device: DeviceId,
+        channel: u8,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MidiRouting {
+    pub input: MidiSource,
+    /// Only this channel, counted from zero.
+    pub channel: Option<u8>,
+    pub output: MidiTarget,
+}
+
 /// What a connection is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EdgeKind {
@@ -172,6 +211,17 @@ pub enum EdgeKind {
     Send,
     /// Side-chain of the device at this place in the chain.
     SideChain(usize),
+    /// Notes into the input of a MIDI track: heard when that track monitors.
+    Notes,
+    /// Notes to the instrument at this place in the chain, on this channel.
+    Feed(usize, u8),
+}
+
+impl EdgeKind {
+    /// Carries notes, not sound.
+    pub fn is_midi(self) -> bool {
+        matches!(self, EdgeKind::Notes | EdgeKind::Feed(..))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -215,6 +265,23 @@ pub fn edges(p: &Project) -> Vec<Edge> {
         if let Input::Track { track, tap } = t.routing.input {
             out.push(Edge { from: track, to: t.id, tap, kind: EdgeKind::Input, db: 0.0 });
         }
+        if t.kind == TrackKind::Midi {
+            let notes = |from, to, kind| Edge { from, to, tap: Tap::PostFx, kind, db: 0.0 };
+            if let MidiSource::Track(from) = t.midi.input {
+                out.push(notes(from, t.id, EdgeKind::Notes));
+            }
+            match t.midi.output {
+                _ if t.instrument().is_some() => {}
+                MidiTarget::Track(to) => out.push(notes(t.id, to, EdgeKind::Notes)),
+                MidiTarget::Device { track, device, channel } => {
+                    let place = p.track(track).and_then(|o| o.chain.iter().position(|d| d.id == device));
+                    if let Some(i) = place {
+                        out.push(notes(t.id, track, EdgeKind::Feed(i, channel)));
+                    }
+                }
+                MidiTarget::None | MidiTarget::Port { .. } => {}
+            }
+        }
         for (i, d) in t.chain.iter().enumerate() {
             if let Some(s) = d.sidechain {
                 let db = if s.muted { MIN_DB } else { s.gain_db };
@@ -223,8 +290,13 @@ pub fn edges(p: &Project) -> Vec<Edge> {
         }
     }
     out.retain(|e| {
-        let heard = |t: &Arc<Track>| e.kind != EdgeKind::Input || t.routing.monitor != Monitor::Off;
-        p.track(e.from).is_some() && p.track(e.to).is_some_and(heard)
+        let input = matches!(e.kind, EdgeKind::Input | EdgeKind::Notes);
+        let heard = |t: &Arc<Track>| {
+            let plays = !e.kind.is_midi() || t.kind == TrackKind::Midi;
+            plays && (!input || t.routing.monitor != Monitor::Off)
+        };
+        let gives = |t: &Arc<Track>| !e.kind.is_midi() || t.kind == TrackKind::Midi;
+        p.track(e.from).is_some_and(gives) && p.track(e.to).is_some_and(heard)
     });
     out
 }
@@ -281,11 +353,20 @@ pub fn allowed(p: &Project, f: impl FnOnce(&mut Project)) -> bool {
 pub fn clean_references(p: &mut Project) {
     let ids: Vec<TrackId> = p.all_tracks().map(|t| t.id).collect();
     let returns: Vec<TrackId> = p.returns.iter().map(|t| t.id).collect();
+    let devices: Vec<DeviceId> = p.all_tracks().flat_map(|t| &t.chain).map(|d| d.id).collect();
     let dead = |id: &TrackId| !ids.contains(id);
+    let lost_source = |m: &MidiSource| matches!(m, MidiSource::Track(o) if dead(o));
+    let lost_target = |m: &MidiTarget| match m {
+        MidiTarget::Track(o) => dead(o),
+        MidiTarget::Device { track, device, .. } => dead(track) || !devices.contains(device),
+        _ => false,
+    };
     for t in p.all_tracks_mut() {
         let stale = t.mixer.sends.keys().any(|r| !returns.contains(r))
             || matches!(t.routing.input, Input::Track { track, .. } if dead(&track))
             || matches!(t.routing.output, Output::Track(o) if dead(&o))
+            || lost_source(&t.midi.input)
+            || lost_target(&t.midi.output)
             || t.chain.iter().any(|d| d.sidechain.is_some_and(|s| dead(&s.track)));
         if !stale {
             continue;
@@ -297,6 +378,12 @@ pub fn clean_references(p: &mut Project) {
         }
         if matches!(t.routing.output, Output::Track(o) if dead(&o)) {
             t.routing.output = Output::Default;
+        }
+        if lost_source(&t.midi.input) {
+            t.midi.input = MidiSource::default();
+        }
+        if lost_target(&t.midi.output) {
+            t.midi.output = MidiTarget::None;
         }
         for d in t.chain.iter_mut().filter(|d| d.sidechain.is_some_and(|s| dead(&s.track))) {
             Arc::make_mut(d).sidechain = None;

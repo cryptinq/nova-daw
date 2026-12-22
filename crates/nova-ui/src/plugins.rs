@@ -46,8 +46,8 @@ impl Default for Prefs {
     }
 }
 
-/// Folder of the settings of this user.
-fn settings_file() -> Option<PathBuf> {
+/// A file of the settings of this user.
+pub(crate) fn settings_file(name: &str) -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = if cfg!(target_os = "windows") {
         var("APPDATA")?.join("Nova")
@@ -56,7 +56,13 @@ fn settings_file() -> Option<PathBuf> {
     } else {
         var("XDG_CONFIG_HOME").or_else(|| Some(var("HOME")?.join(".config")))?.join("nova")
     };
-    Some(dir.join("plugins.json"))
+    Some(dir.join(name))
+}
+
+pub(crate) fn write_settings(file: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    file.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    std::fs::write(file, bytes)
 }
 
 #[derive(Debug)]
@@ -105,7 +111,7 @@ impl PluginHost {
     /// Reads what is known, and scans once the window is there.
     pub fn from_disk() -> PluginHost {
         let mut h = PluginHost { cache: catalog::default_file(), start_in: Some(5), ..Default::default() };
-        if let Some(f) = settings_file() {
+        if let Some(f) = settings_file("plugins.json") {
             let read = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Prefs>(&b).ok());
             h.prefs = read.unwrap_or_default();
             h.saved = Some((f, h.prefs.clone()));
@@ -222,11 +228,7 @@ pub fn update(nova: &mut Nova, ctx: &egui::Context) {
     let h = &mut nova.plugins;
     if let Some((file, saved)) = h.saved.as_mut().filter(|(_, p)| *p != h.prefs) {
         *saved = h.prefs.clone();
-        let written = serde_json::to_vec_pretty(&h.prefs).map_err(std::io::Error::other).and_then(|b| {
-            file.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-            std::fs::write(&*file, b)
-        });
-        if let Err(e) = written {
+        if let Err(e) = write_settings(file, &h.prefs) {
             nova.view.message = format!("{}: {e}", file.display());
         }
     }

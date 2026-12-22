@@ -86,6 +86,9 @@ pub struct Plugin {
     /// Parameters of the X-Y pad.
     #[serde(default)]
     pub xy: [Option<u32>; 2],
+    /// Notes keep their channels: one per note, each with its own expression.
+    #[serde(default)]
+    pub mpe: bool,
 }
 
 /// Plug-ins with more parameters start with an empty panel.
@@ -93,6 +96,15 @@ pub const MAX_AUTO_PANEL: usize = 64;
 
 impl Plugin {
     pub fn new(id: PluginId, instrument: bool) -> Plugin {
-        Plugin { id, instrument, now: Settings::default(), other: None, on_b: false, panel: None, xy: [None; 2] }
+        Plugin {
+            id,
+            instrument,
+            now: Settings::default(),
+            other: None,
+            on_b: false,
+            panel: None,
+            xy: [None; 2],
+            mpe: false,
+        }
     }
 }

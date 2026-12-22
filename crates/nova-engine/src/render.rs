@@ -4,9 +4,11 @@
 
 use std::sync::Arc;
 
+use nova_core::arrangement::TrackId;
 use nova_core::time::Ticks;
 
 use crate::graph::{CHUNK, Chunk, GraphState, MAX_SEGMENTS, Segment};
+use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, SPARE, SentEvent};
 use crate::plan::{PlanUpdate, RenderPlan};
 use crate::pool::Pool;
 
@@ -49,6 +51,12 @@ pub struct Renderer {
     jump: Option<(i64, i64)>,
     /// Range repeated while the scrub area is held.
     slice: Option<(i64, i64)>,
+    /// Played live during the coming call, by frame.
+    live: Vec<(usize, LiveEvent)>,
+    /// For the ports, since the last call.
+    sent: Vec<SentEvent>,
+    /// What the ports still hold, by track and port.
+    held: HeldKeys<(TrackId, u16)>,
 }
 
 impl Renderer {
@@ -69,7 +77,28 @@ impl Renderer {
             peak: [0.0; 2],
             jump: None,
             slice: None,
+            live: Vec::with_capacity(MAX_EVENTS),
+            sent: Vec::with_capacity(MAX_EVENTS + SPARE),
+            held: HeldKeys::default(),
         }
+    }
+
+    /// Room for one more live event.
+    pub fn can_play(&self) -> bool {
+        self.live.len() < self.live.capacity()
+    }
+
+    /// Plays `e` at this frame of the coming call.
+    pub fn play_live(&mut self, frame: usize, e: LiveEvent) {
+        if self.can_play() {
+            let at = self.live.partition_point(|x| x.0 <= frame);
+            self.live.insert(at, (frame, e));
+        }
+    }
+
+    /// What the last call sends to the ports, in the order of each track.
+    pub fn sent(&self) -> &[SentEvent] {
+        &self.sent
     }
 
     /// Shares the work with helper threads.
@@ -169,13 +198,16 @@ impl Renderer {
         let channels = channels.max(1);
         let total = out.len() / channels;
         let mut done = 0;
+        self.sent.clear();
         while done < total {
-            done += self.process_chunk(&mut out[done * channels..], channels, (total - done).min(CHUNK));
+            done += self.process_chunk(&mut out[done * channels..], channels, (total - done).min(CHUNK), done);
         }
+        self.live.clear();
     }
 
     /// Renders up to `frames` frames at the start of `out`; returns how many.
-    fn process_chunk(&mut self, out: &mut [f32], channels: usize, frames: usize) -> usize {
+    /// `first` is the frame of the call it starts at.
+    fn process_chunk(&mut self, out: &mut [f32], channels: usize, frames: usize, first: usize) -> usize {
         self.mix[..frames].fill(0.0);
         let mut segments = [Segment::default(); MAX_SEGMENTS];
         let mut start = None;
@@ -219,10 +251,13 @@ impl Renderer {
         }
         // Stopped: the graph still runs, for the delays and the devices to empty.
         let frames = if self.playing { done } else { frames };
-        let graph = &self.plan.graph;
         let chunk =
             Chunk { list: segments, count, frames, playing: self.playing, song: start.unwrap_or(self.song_sample) };
+        let now = self.live.iter().filter(|(f, _)| (first..first + frames).contains(f));
+        self.state.set_live(now.map(|(f, e)| (f - first, *e)));
         self.pool.run(&self.plan, &self.state, chunk);
+        self.collect_sent(first);
+        let graph = &self.plan.graph;
         let out = &mut out[..frames * channels];
         out.fill(0.0);
         self.state.write_outputs(graph, &self.mix[..frames], out, channels);
@@ -239,6 +274,28 @@ impl Renderer {
             self.peak[1] = self.peak[0];
         }
         frames
+    }
+
+    fn collect_sent(&mut self, first: usize) {
+        let (plan, held, sent) = (&self.plan.graph, &mut self.held, &mut self.sent);
+        // A track that goes elsewhere now lets go of its keys where it was.
+        let goes = |(id, port): (TrackId, u16), c: u8| {
+            plan.node(id).is_some_and(|i| plan.nodes[i].sends_to == Some((port, c)))
+        };
+        let mut push = |e: SentEvent| {
+            if sent.len() < sent.capacity() {
+                sent.push(e);
+            }
+        };
+        held.release(
+            |from, c| !goes(from, c),
+            |(_, port), channel, message| push(SentEvent { frame: first, port, channel, message }),
+        );
+        self.state.sent(plan, |id, port, channel, e| {
+            if held.pass((id, port), channel, e.message, true) {
+                push(SentEvent { frame: first + e.offset, port, channel, message: e.message });
+            }
+        });
     }
 
     /// Starts the clicks whose onset lies in the song range `[song_sample, song_sample + n)`,

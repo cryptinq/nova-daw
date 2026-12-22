@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nova_core::midi::Message;
 use nova_core::plugin::Blob;
 use nova_engine::graph::{Block, CHUNK, Hosted, Processor};
 use vst3_host::Vst3Host;
@@ -110,13 +111,18 @@ impl Processor for Handle {
                 }
             }
         }
-        for e in block.notes {
+        for e in block.events {
             held.note(e);
             let Some(channel) = MidiChannel::from_index(e.channel) else { continue };
-            let event = if e.on {
-                MidiEvent::NoteOn { channel, note: e.key, velocity: e.velocity }
-            } else {
-                MidiEvent::NoteOff { channel, note: e.key, velocity: e.velocity }
+            let event = match e.message {
+                Message::On { key, velocity } => MidiEvent::NoteOn { channel, note: key, velocity },
+                Message::Off { key, velocity } => MidiEvent::NoteOff { channel, note: key, velocity },
+                Message::Control { controller, value } => MidiEvent::ControlChange { channel, controller, value },
+                Message::Bend(value) => MidiEvent::PitchBend { channel, value },
+                Message::Pressure(pressure) => MidiEvent::ChannelAftertouch { channel, pressure },
+                Message::KeyPressure { key, value } => {
+                    MidiEvent::PolyAftertouch { channel, note: key, pressure: value }
+                }
             };
             let _ = plugin.send_midi_event_at(event, e.offset as i32);
         }

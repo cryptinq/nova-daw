@@ -225,6 +225,35 @@ pub const NOTE_EDITOR: &str = "Note Editor";
 pub const LANE_VELOCITY: &str = "Velocity";
 pub const LANE_CHANCE: &str = "Chance";
 pub const LANE_RELEASE: &str = "Release";
+pub const PREVIEW: &str = "Preview";
+pub const PREVIEW_TIP: &str = "Preview: hear notes that are clicked, added or moved";
+pub const COMPUTER_KEYBOARD: &str = "Computer MIDI Keyboard";
+pub const TAB_MIDI: &str = "MIDI";
+pub const MIDI_INPUTS: &str = "Input Ports";
+pub const MIDI_OUTPUTS: &str = "Output Ports";
+pub const MIDI_NO_PORT: &str = "No port";
+pub const MIDI_INPUT_TIP: &str = "Notes from this port reach the tracks";
+pub const ALL_INS: &str = "All Ins";
+pub const ALL_CHANNELS: &str = "All Channels";
+pub const CHANNEL: &str = "Channel";
+pub const NO_OUTPUT: &str = "No Output";
+pub const TRACK_IN: &str = "Track In";
+pub const MPE_MODE: &str = "Enable MPE Mode";
+pub const UNDO_MPE: &str = "MPE Mode";
+
+/// Channels count from zero in the document, from one here.
+pub fn channel(c: u8) -> String {
+    format!("Ch. {}", c + 1)
+}
+
+pub fn port_missing(name: &str) -> String {
+    format!("{name} (not connected)")
+}
+
+pub fn keyboard_range(base: u8, velocity: u8) -> String {
+    format!("Computer keyboard: {} to {}, velocity {velocity}", key_name(base), key_name((base + 17).min(127)))
+}
+
 pub const PITCH_LOCK: &str = "Draw Mode with Pitch Lock";
 pub const DRAW: &str = "Draw";
 pub const DRAW_TIP: &str = "Draw Mode: drag to add notes, click a note to delete it";

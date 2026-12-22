@@ -48,6 +48,8 @@ pub enum Action {
     /// From the Clip View to the Device View and back.
     SwapDetail,
     PluginWindows,
+    /// The computer keyboard plays notes.
+    ComputerKeyboard,
     ToggleMixer,
     MixerIo,
     MixerSends,
@@ -207,6 +209,7 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::PlayStop, NONE, Key::Space),
         bind(Action::Continue, SHIFT, Key::Space),
         bind(Action::Metronome, NONE, Key::O),
+        bind(Action::ComputerKeyboard, NONE, Key::M),
         bind(Action::Undo, CMD, Key::Z),
         bind(Action::Settings, CMD, Key::Comma),
         // On a Mac keyboard, Fn+Left sends Home.

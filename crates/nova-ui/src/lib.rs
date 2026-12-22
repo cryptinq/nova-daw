@@ -10,6 +10,7 @@ pub mod device_view;
 pub mod files;
 pub mod grid;
 pub mod keymap;
+pub mod live;
 pub mod media;
 pub mod midi_clip;
 pub mod mixer_view;

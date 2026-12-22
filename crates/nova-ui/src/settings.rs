@@ -2,6 +2,7 @@
 
 use egui::Grid;
 use nova_core::plugin::PluginFormat;
+use nova_io::midi::Wanted;
 use nova_plugins::catalog::Failure;
 
 use crate::app::{AudioChoice, DeviceCaps, Nova};
@@ -23,6 +24,7 @@ pub struct Cache {
 pub enum Tab {
     #[default]
     Audio,
+    Midi,
     Plugins,
 }
 
@@ -56,7 +58,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
     egui::Window::new(s::SETTINGS).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
         let th = Theme::current(ui.ctx());
         ui.horizontal(|ui| {
-            for (tab, name) in [(Tab::Audio, s::TAB_AUDIO), (Tab::Plugins, s::TAB_PLUGINS)] {
+            for (tab, name) in [(Tab::Audio, s::TAB_AUDIO), (Tab::Midi, s::TAB_MIDI), (Tab::Plugins, s::TAB_PLUGINS)] {
                 let text = egui::RichText::new(name).font(theme::body(theme::SIZE_LARGE));
                 if ui.selectable_label(nova.view.settings_tab == tab, text).clicked() {
                     nova.view.settings_tab = tab;
@@ -66,6 +68,9 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         ui.add_space(theme::GRID * 2.0);
         if nova.view.settings_tab == Tab::Plugins {
             return plugins_tab(nova, ui);
+        }
+        if nova.view.settings_tab == Tab::Midi {
+            return midi_tab(nova, ui);
         }
         let cache = &nova.view.settings;
         let choice = nova.audio.choice();
@@ -172,8 +177,6 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
         ui.checkbox(&mut nova.view.compensation, s::DELAY_COMPENSATION);
         ui.checkbox(&mut nova.view.edge_fades, s::CLIP_EDGE_FADES);
-        ui.checkbox(&mut nova.view.chase_notes, s::CHASE_NOTES);
-        ui.checkbox(&mut nova.notes.pitch_lock, s::PITCH_LOCK);
     });
     if let Some(c) = apply {
         let project = nova.project().clone();
@@ -185,6 +188,38 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         }
     }
     nova.view.settings_open = open;
+}
+
+fn midi_tab(nova: &mut Nova, ui: &mut egui::Ui) {
+    let th = Theme::current(ui.ctx());
+    ui.set_min_width(80.0 * theme::GRID);
+    let title = |ui: &mut egui::Ui, text: &str| {
+        ui.label(egui::RichText::new(text).font(theme::body(theme::SIZE_LARGE)).color(th.text));
+    };
+    let (inputs, outputs) = nova.audio.midi_ports();
+    title(ui, s::MIDI_INPUTS);
+    for name in &inputs {
+        let now = Wanted { inputs: nova.live.inputs.clone(), ..Default::default() }.input_on(name);
+        let mut on = now;
+        if ui.checkbox(&mut on, name).on_hover_text(s::MIDI_INPUT_TIP).changed() {
+            nova.live.inputs.insert(name.clone(), on);
+        }
+    }
+    let none = |ui: &mut egui::Ui, list: &[String]| {
+        if list.is_empty() {
+            ui.label(egui::RichText::new(s::MIDI_NO_PORT).color(th.text2));
+        }
+    };
+    none(ui, &inputs);
+    ui.add_space(theme::GRID * 2.0);
+    title(ui, s::MIDI_OUTPUTS);
+    for name in &outputs {
+        ui.label(name);
+    }
+    none(ui, &outputs);
+    ui.add_space(theme::GRID * 4.0);
+    ui.checkbox(&mut nova.view.chase_notes, s::CHASE_NOTES);
+    ui.checkbox(&mut nova.notes.pitch_lock, s::PITCH_LOCK);
 }
 
 fn plugins_tab(nova: &mut Nova, ui: &mut egui::Ui) {

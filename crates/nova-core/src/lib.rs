@@ -4,6 +4,7 @@
 pub mod arrangement;
 pub mod edit;
 pub mod history;
+pub mod midi;
 pub mod mixer;
 pub mod note_find;
 pub mod note_ops;

@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use crossbeam_queue::ArrayQueue;
+use nova_core::midi::Message;
 use nova_core::plugin::Blob;
-use nova_engine::graph::{Hosted, NoteEvent};
+use nova_engine::graph::Hosted;
+use nova_engine::live::MidiEvent;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
@@ -88,10 +90,13 @@ pub(crate) fn silence(out: [&mut [f32]; 2], aux: &mut [[Vec<f32>; 2]]) {
 pub(crate) struct Held([u128; 16]);
 
 impl Held {
-    pub fn note(&mut self, e: &NoteEvent) {
-        let bit = 1u128 << (e.key & 127);
+    pub fn note(&mut self, e: &MidiEvent) {
         let keys = &mut self.0[(e.channel & 15) as usize];
-        if e.on { *keys |= bit } else { *keys &= !bit }
+        match e.message {
+            Message::On { key, .. } => *keys |= 1u128 << (key & 127),
+            Message::Off { key, .. } => *keys &= !(1u128 << (key & 127)),
+            _ => {}
+        }
     }
 
     /// Lets go of every key: channel and key.

@@ -309,6 +309,11 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     if let Some(scale) = crate::note_tools::scale_fields(ui, p.scale, s::SONG_SCALE) {
         nova.history.edit(s::UNDO_SCALE, |p| p.scale = scale);
     }
+    separator(ui);
+    let keys = tip(nova, s::COMPUTER_KEYBOARD, Action::ComputerKeyboard);
+    if toggle(ui, nova.live.keyboard, icon::PIANO_KEYS, s::COMPUTER_KEYBOARD, th.accent, &keys).clicked() {
+        nova.act(Action::ComputerKeyboard, 0.0);
+    }
 }
 
 fn right_side(nova: &mut Nova, ui: &mut Ui) {

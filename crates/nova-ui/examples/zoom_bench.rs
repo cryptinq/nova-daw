@@ -56,6 +56,16 @@ impl AudioPort for NoAudio {
     fn choice(&self) -> AudioChoice {
         AudioChoice::default()
     }
+    fn play(&mut self, _e: nova_engine::live::LiveEvent) -> bool {
+        false
+    }
+    fn midi_ports(&self) -> (Vec<String>, Vec<String>) {
+        Default::default()
+    }
+    fn midi_names(&self) -> std::sync::Arc<[String]> {
+        Default::default()
+    }
+    fn want_midi(&mut self, _w: &nova_io::midi::Wanted) {}
 }
 
 fn main() {

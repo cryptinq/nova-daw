@@ -187,6 +187,8 @@ pub struct Library {
     pub files: HashMap<AssetId, Arc<AudioData>>,
     /// Loaded plug-ins.
     pub hosted: HostedDevices,
+    /// MIDI ports, by number.
+    pub ports: Arc<[String]>,
 }
 
 /// Options that come from the settings rather than the document.
@@ -389,7 +391,7 @@ impl RenderPlan {
             normal: click_wave(rate, 1_320.0, 0.35),
             division: m.division,
         });
-        let graph = GraphPlan::compile(project, rate, opts, &library.hosted, |t| {
+        let graph = GraphPlan::compile(project, rate, opts, &library.hosted, &library.ports, |t| {
             cache.events(project, t, &tempo, rate, library, opts)
         });
         RenderPlan { rate, tempo, meter: project.meter.clone(), loop_samples, click, graph }

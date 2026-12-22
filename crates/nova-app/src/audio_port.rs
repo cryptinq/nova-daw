@@ -1,11 +1,14 @@
 //! The interface's view of the audio device, backed by `nova-io`.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use nova_engine::live::LiveEvent;
 use nova_engine::plan::PlanUpdate;
 use nova_engine::realtime::{Command, EngineHandle, engine};
 use nova_engine::render::Status;
 use nova_io::audio::{self, AudioOutput, AudioSettings};
+use nova_io::midi::{MidiPorts, Wanted};
 use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus};
 
 #[derive(Debug, Default)]
@@ -15,6 +18,7 @@ pub struct LiveAudio {
     choice: AudioChoice,
     last: Status,
     error: Option<String>,
+    midi: MidiPorts,
 }
 
 fn settings(c: &AudioChoice) -> AudioSettings {
@@ -39,6 +43,9 @@ impl LiveAudio {
             handle = Some(h);
             eng
         })?;
+        if let Some((live, sent)) = handle.as_mut().and_then(EngineHandle::take_midi) {
+            self.midi.attach(live, sent);
+        }
         self.out = Some(out);
         self.handle = handle;
         self.error = None;
@@ -126,5 +133,21 @@ impl AudioPort for LiveAudio {
 
     fn choice(&self) -> AudioChoice {
         self.choice.clone()
+    }
+
+    fn play(&mut self, e: LiveEvent) -> bool {
+        self.midi.play(e)
+    }
+
+    fn midi_ports(&self) -> (Vec<String>, Vec<String>) {
+        (self.midi.inputs(), self.midi.outputs())
+    }
+
+    fn midi_names(&self) -> Arc<[String]> {
+        self.midi.names()
+    }
+
+    fn want_midi(&mut self, wanted: &Wanted) {
+        self.midi.set_wanted(wanted);
     }
 }

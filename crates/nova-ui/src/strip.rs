@@ -12,8 +12,8 @@ use egui_phosphor::regular as icon;
 use nova_core::arrangement::{DeviceId, Track, TrackId, TrackKind};
 use nova_core::edit::track_mut;
 use nova_core::mixer::{
-    self, Input, MAX_DELAY_MS, MAX_DELAY_SAMPLES, MAX_SEND_DB, MAX_VOLUME_DB, MIN_DB, Monitor, Output, Pan, Tap,
-    TrackDelay,
+    self, Input, MAX_DELAY_MS, MAX_DELAY_SAMPLES, MAX_SEND_DB, MAX_VOLUME_DB, MIN_DB, MidiSource, MidiTarget, Monitor,
+    Output, Pan, Tap, TrackDelay,
 };
 use nova_core::project::Project;
 
@@ -85,6 +85,14 @@ pub fn update(nova: &mut Nova, dt: f32) {
             v.rms = l.rms;
             v.highest = v.highest.max(l.peak[0]).max(l.peak[1]);
             v.load = l.load;
+            v.velocity = l.velocity;
+        }
+    }
+    // A track that only gives notes shows how hard they are played.
+    let silent = |t: &&Arc<Track>| t.kind == TrackKind::Midi && t.instrument().is_none();
+    for t in nova.history.project().tracks.iter().filter(silent) {
+        if let Some(v) = nova.mixer.meters.get_mut(&t.id).filter(|v| v.velocity > 0) {
+            v.peak = [v.peak[0].max(v.velocity as f32 / 127.0); 2];
         }
     }
     let revision = nova.history.revision();
@@ -351,7 +359,7 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         ui.checkbox(&mut nova.mixer.exclusive_solo, s::EXCLUSIVE_SOLO);
         ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
     });
-    if t.kind == TrackKind::Audio {
+    if t.kind.has_clips() {
         let name = s::of(s::ARM, &t.name);
         if widgets::toggle(ui, t.mixer.arm, icon::RECORD, &name, th.rec, s::ARM).clicked() {
             let more = ui.input(|i| i.modifiers.command);
@@ -370,9 +378,17 @@ pub fn solo(nova: &mut Nova, ids: &[TrackId], on: bool, more: bool) {
 
 pub fn arm(nova: &mut Nova, ids: &[TrackId], on: bool, more: bool) {
     let alone = nova.mixer.exclusive_arm && !more;
-    nova.history.edit(s::ARM, |p| {
-        set_flag(p, ids, on, alone, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind == TrackKind::Audio)
-    });
+    nova.history
+        .edit(s::ARM, |p| set_flag(p, ids, on, alone, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind.has_clips()));
+    // An armed track is selected, to be edited after the take.
+    if on && !ids.is_empty() {
+        nova.arrange.selection = Selection::Tracks(ids.to_vec());
+    }
+}
+
+/// Arms one track, and no other.
+pub fn arm_only(p: &mut Project, id: TrackId) {
+    set_flag(p, &[id], true, true, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind.has_clips());
 }
 
 fn set_flag(
@@ -428,7 +444,140 @@ fn route_allowed(p: &Project, id: TrackId, f: impl Fn(&mut Track)) -> bool {
     })
 }
 
+/// Text of a port that may be absent.
+fn port_text(name: &str, present: &[String]) -> String {
+    if present.iter().any(|p| p == name) { name.to_owned() } else { s::port_missing(name) }
+}
+
+fn channels(ui: &mut Ui, now: Option<u8>, all: bool, mut pick: impl FnMut(Option<u8>)) {
+    for c in all.then_some(None).into_iter().chain((0..16).map(Some)) {
+        let text = c.map_or(s::ALL_CHANNELS.to_owned(), s::channel);
+        if ui.radio(now == c, text).clicked() {
+            pick(c);
+            ui.close();
+        }
+    }
+}
+
+/// Where a MIDI track takes its notes: a port, the computer keyboard or another track, and
+/// the channel.
+fn midi_input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
+    let p = nova.project().clone();
+    let (ports, _) = nova.audio.midi_ports();
+    let name_of = |src: &MidiSource| match src {
+        MidiSource::None => s::NO_INPUT.to_owned(),
+        MidiSource::All => s::ALL_INS.to_owned(),
+        MidiSource::Computer => s::COMPUTER_KEYBOARD.to_owned(),
+        MidiSource::Port(name) => port_text(name, &ports),
+        MidiSource::Track(id) => p.track(*id).map_or(String::new(), |t| t.name.clone()),
+    };
+    let mut text = name_of(&t.midi.input);
+    if let Some(c) = t.midi.channel {
+        text = format!("{text} · {}", s::channel(c));
+    }
+    widgets::menu_button(ui, &text, &s::of(s::INPUT, &t.name), width, |ui| {
+        let mut sources = vec![MidiSource::None, MidiSource::All, MidiSource::Computer];
+        sources.extend(ports.iter().cloned().map(MidiSource::Port));
+        if matches!(&t.midi.input, MidiSource::Port(n) if !ports.contains(n)) {
+            sources.push(t.midi.input.clone());
+        }
+        let first_track = sources.len();
+        let others = p.tracks.iter().filter(|o| o.id != t.id && o.kind == TrackKind::Midi);
+        sources.extend(others.map(|o| MidiSource::Track(o.id)));
+        for (i, src) in sources.into_iter().enumerate() {
+            if i == first_track {
+                ui.separator();
+            }
+            let ok = route_allowed(&p, t.id, |t| {
+                t.midi.input = src.clone();
+                t.routing.monitor = Monitor::In;
+            });
+            let r = ui.add_enabled(ok, egui::RadioButton::new(t.midi.input == src, name_of(&src)));
+            if r.on_disabled_hover_text(s::ROUTE_LOOPS).clicked() {
+                set_route(nova, t.id, s::UNDO_INPUT, |t| t.midi.input = src.clone());
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.menu_button(s::CHANNEL, |ui| {
+            channels(ui, t.midi.channel, true, |c| set_route(nova, t.id, s::UNDO_INPUT, |t| t.midi.channel = c));
+        });
+    });
+}
+
+/// Where the notes of a track without an instrument go.
+fn midi_output_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
+    let p = nova.project().clone();
+    let (_, ports) = nova.audio.midi_ports();
+    let track_name = |id: TrackId| p.track(id).map_or(String::new(), |t| t.name.clone());
+    let device_name = |track: TrackId, device: DeviceId| {
+        let d = p.track(track).and_then(|t| t.chain.iter().find(|d| d.id == device));
+        d.and_then(|d| d.plugin()).map_or(String::new(), |p| p.id.name.clone())
+    };
+    let text = match &t.midi.output {
+        MidiTarget::None => s::NO_OUTPUT.to_owned(),
+        MidiTarget::Port { name, channel } => format!("{} · {}", port_text(name, &ports), s::channel(*channel)),
+        MidiTarget::Track(id) => s::track_in(&track_name(*id)),
+        MidiTarget::Device { track, device, channel } => {
+            format!("{} · {}", device_name(*track, *device), s::channel(*channel))
+        }
+    };
+    let set = |nova: &mut Nova, to: MidiTarget| {
+        set_route(nova, t.id, s::UNDO_OUTPUT, |t| t.midi.output = to.clone());
+    };
+    widgets::menu_button(ui, &text, &s::of(s::OUTPUT, &t.name), width, |ui| {
+        if ui.radio(t.midi.output == MidiTarget::None, s::NO_OUTPUT).clicked() {
+            set(nova, MidiTarget::None);
+            ui.close();
+        }
+        for port in &ports {
+            let now = match &t.midi.output {
+                MidiTarget::Port { name, channel } if name == port => Some(*channel),
+                _ => None,
+            };
+            ui.menu_button(port, |ui| {
+                channels(ui, now, false, |c| {
+                    set(nova, MidiTarget::Port { name: port.clone(), channel: c.unwrap_or(0) });
+                });
+            });
+        }
+        ui.separator();
+        for o in p.tracks.iter().filter(|o| o.id != t.id && o.kind == TrackKind::Midi) {
+            // Checked as if that track listened.
+            let ok = mixer::allowed(&p, |p| {
+                if let Some(t) = track_mut(p, t.id) {
+                    t.midi.output = MidiTarget::Track(o.id);
+                }
+                if let Some(o) = track_mut(p, o.id) {
+                    o.routing.monitor = Monitor::In;
+                }
+            });
+            ui.add_enabled_ui(ok, |ui| {
+                ui.menu_button(&o.name, |ui| {
+                    if ui.radio(t.midi.output == MidiTarget::Track(o.id), s::TRACK_IN).clicked() {
+                        set(nova, MidiTarget::Track(o.id));
+                        ui.close();
+                    }
+                    let Some(d) = o.instrument().map(|i| &o.chain[i]) else { return };
+                    let now = match t.midi.output {
+                        MidiTarget::Device { device, channel, .. } if device == d.id => Some(channel),
+                        _ => None,
+                    };
+                    ui.menu_button(device_name(o.id, d.id), |ui| {
+                        channels(ui, now, false, |c| {
+                            set(nova, MidiTarget::Device { track: o.id, device: d.id, channel: c.unwrap_or(0) });
+                        });
+                    });
+                });
+            });
+        }
+    });
+}
+
 pub fn input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
+    if t.kind == TrackKind::Midi {
+        return midi_input_menu(nova, ui, t, width);
+    }
     let p = nova.project().clone();
     let text = match t.routing.input {
         Input::None => s::NO_INPUT.to_owned(),
@@ -491,6 +640,9 @@ fn external_text(first: u16, stereo: bool) -> String {
 }
 
 pub fn output_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
+    if t.kind == TrackKind::Midi && t.instrument().is_none() {
+        return midi_output_menu(nova, ui, t, width);
+    }
     let p = nova.project().clone();
     let is_main = t.kind == TrackKind::Main;
     let name_of = |id: TrackId| p.track(id).map_or(String::new(), |t| t.name.clone());

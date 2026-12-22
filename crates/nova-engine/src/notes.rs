@@ -9,12 +9,13 @@ use nova_core::arrangement::Placement;
 use nova_core::notes::GroupMode;
 use nova_core::time::TempoMap;
 
-use crate::graph::{Chunk, NoteEvent};
+use nova_core::midi::Message;
+
+use crate::graph::Chunk;
+use crate::live::{MAX_EVENTS, MidiEvent, SPARE};
 
 /// Notes of one key follow each other: at most this many sound at once.
 const KEYS: usize = 128;
-/// Events a block can carry. Ends always find a place.
-pub const MAX_EVENTS: usize = 4_096;
 
 /// One note on the song timeline, in samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +41,8 @@ pub struct NotePlan {
     pub spans: Arc<[NoteSpan]>,
     /// Longest note, to know how far back to look for those that sound.
     pub longest: i64,
+    /// Where the clips are, in order.
+    pub clips: Arc<[(i64, i64)]>,
 }
 
 fn mix(a: u64, b: u64) -> u64 {
@@ -96,7 +99,14 @@ impl NotePlan {
         }
         spans.sort_by_key(|s| (s.on, s.key));
         let longest = spans.iter().map(|s| s.off - s.on).max().unwrap_or(0);
-        NotePlan { spans: spans.into(), longest }
+        let place = |c: &Placement| (tempo.sample_at(c.start, rate), tempo.sample_at(c.end(), rate));
+        let clips = clips.iter().filter(|c| c.clip.active && c.clip.midi().is_some()).map(place).collect();
+        NotePlan { spans: spans.into(), longest, clips }
+    }
+
+    /// Whether a clip plays at this sample.
+    pub fn busy(&self, song: i64) -> bool {
+        self.clips.get(self.clips.partition_point(|c| c.1 <= song)).is_some_and(|c| c.0 <= song)
     }
 
     /// Notes that started before `pos` and still sound there.
@@ -123,12 +133,17 @@ pub struct NotePlayer {
     next: Option<i64>,
     /// Counts the times the position moved: each pass draws again.
     pass: u64,
-    pub events: Vec<NoteEvent>,
+    pub events: Vec<MidiEvent>,
 }
 
 impl Default for NotePlayer {
     fn default() -> Self {
-        NotePlayer { held: Vec::with_capacity(KEYS), next: None, pass: 0, events: Vec::with_capacity(MAX_EVENTS) }
+        NotePlayer {
+            held: Vec::with_capacity(KEYS),
+            next: None,
+            pass: 0,
+            events: Vec::with_capacity(MAX_EVENTS + SPARE),
+        }
     }
 }
 
@@ -206,13 +221,14 @@ impl NotePlayer {
         let span = s.deviation.unsigned_abs() as u64 + 1;
         let extra = (mix(self.pass, s.id ^ 1) % span) as i32 * s.deviation.signum() as i32;
         let velocity = (s.velocity as i32 + extra).clamp(1, 127) as u8;
-        self.events.push(NoteEvent { offset, channel: 0, key: s.key, velocity, on: true });
+        self.events.push(MidiEvent { offset, channel: 0, message: Message::On { key: s.key, velocity } });
         self.held.push(Held { key: s.key, release: s.release, off: s.off, id: s.id });
     }
 
     fn end(&mut self, i: usize, offset: usize) {
         let h = self.held.swap_remove(i);
-        self.events.push(NoteEvent { offset, channel: 0, key: h.key, velocity: h.release, on: false });
+        let message = Message::Off { key: h.key, velocity: h.release };
+        self.events.push(MidiEvent { offset, channel: 0, message });
     }
 
     fn release_all(&mut self, offset: usize) {
@@ -234,45 +250,57 @@ impl NotePlayer {
 /// Holds notes back until the audio that goes with them arrives.
 #[derive(Debug)]
 pub struct NoteDelay {
-    queue: std::collections::VecDeque<(u64, NoteEvent)>,
+    /// In the order they are due.
+    queue: std::collections::VecDeque<(u64, MidiEvent)>,
     clock: u64,
-    /// Keys whose start found no room: their end is dropped too.
-    dropped: [bool; KEYS],
-    pub out: Vec<NoteEvent>,
+    /// Keys whose start found no room, a bit each, by channel: their end is dropped too.
+    dropped: [u128; 16],
+    pub out: Vec<MidiEvent>,
 }
 
 impl Default for NoteDelay {
     fn default() -> Self {
         NoteDelay {
-            queue: std::collections::VecDeque::with_capacity(MAX_EVENTS),
+            queue: std::collections::VecDeque::with_capacity(MAX_EVENTS + SPARE),
             clock: 0,
-            dropped: [false; KEYS],
-            out: Vec::with_capacity(MAX_EVENTS),
+            dropped: [0; 16],
+            out: Vec::with_capacity(MAX_EVENTS + SPARE),
         }
     }
 }
 
 impl NoteDelay {
-    /// The events of a block of `n` samples, `delay` samples later. Allocates nothing.
-    pub fn run(&mut self, events: &[NoteEvent], delay: usize, n: usize) {
-        self.out.clear();
-        for e in events {
-            let key = e.key as usize % KEYS;
-            if e.on {
-                // Room is kept for the end of every note that sounds.
-                self.dropped[key] = self.queue.len() + 2 * KEYS > MAX_EVENTS;
+    /// Adds an event of the coming block, `delay` samples later. Allocates nothing.
+    pub fn push(&mut self, e: MidiEvent, delay: usize) {
+        // Room is kept for the end of every note that sounds.
+        let full = self.queue.len() >= MAX_EVENTS;
+        let dropped = &mut self.dropped[(e.channel & 15) as usize];
+        let skip = match e.message {
+            Message::On { key, .. } => {
+                let bit = 1u128 << (key & 127);
+                *dropped = if full { *dropped | bit } else { *dropped & !bit };
+                full
             }
-            if self.dropped[key] {
-                continue;
-            }
-            self.queue.push_back((self.clock + (e.offset + delay) as u64, *e));
+            Message::Off { key, .. } => *dropped & (1u128 << (key & 127)) != 0,
+            _ => full,
+        };
+        if skip || self.queue.len() == self.queue.capacity() {
+            return;
         }
+        let at = self.clock + (e.offset + delay) as u64;
+        let place = self.queue.partition_point(|(t, _)| *t <= at);
+        self.queue.insert(place, (at, e));
+    }
+
+    /// Fills `out` with what is due in a block of `n` samples. Allocates nothing.
+    pub fn run(&mut self, n: usize) {
+        self.out.clear();
         let end = self.clock + n as u64;
         while let Some((at, e)) = self.queue.front().copied().filter(|(at, _)| *at < end)
-            && self.out.len() < MAX_EVENTS
+            && self.out.len() < self.out.capacity()
         {
             self.queue.pop_front();
-            self.out.push(NoteEvent { offset: at.saturating_sub(self.clock) as usize, ..e });
+            self.out.push(MidiEvent { offset: at.saturating_sub(self.clock) as usize, ..e });
         }
         self.clock = end;
     }

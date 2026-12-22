@@ -161,7 +161,18 @@ pub fn add_plugin(nova: &mut Nova, id: &PluginId, instrument: bool) {
     let at = insertion(nova, track);
     let kind = DeviceKind::Plugin(Box::new(Plugin::new(id.clone(), instrument)));
     let mut new = None;
-    nova.history.edit(s::UNDO_ADD_DEVICE, |p| new = edit::insert_device(p, track, at, kind));
+    let alone = nova.mixer.exclusive_arm;
+    nova.history.edit(s::UNDO_ADD_DEVICE, |p| {
+        // An instrument on an empty MIDI track: ready to be played.
+        let empty = |t: &&Arc<nova_core::arrangement::Track>| {
+            t.kind == TrackKind::Midi && t.chain.is_empty() && t.clips.is_empty()
+        };
+        let arm = alone && instrument && p.track(track).as_ref().is_some_and(empty);
+        new = edit::insert_device(p, track, at, kind);
+        if arm {
+            crate::strip::arm_only(p, track);
+        }
+    });
     if let Some(new) = new {
         nova.device_view.selected = vec![new];
         if nova.plugins.prefs.auto_open {
@@ -439,6 +450,13 @@ fn title_menu(nova: &mut Nova, back: &egui::Response, id: DeviceId) {
                 run(nova, action);
                 ui.close();
             }
+        }
+        let mpe = plugin_of(nova.project(), id).filter(|p| p.instrument && p.id.format == PluginFormat::Vst3);
+        if let Some(mut on) = mpe.map(|p| p.mpe)
+            && ui.checkbox(&mut on, s::MPE_MODE).changed()
+        {
+            edit_plugin(nova, id, s::UNDO_MPE, |p| p.mpe = on);
+            ui.close();
         }
     });
 }

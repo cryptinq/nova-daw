@@ -8,7 +8,7 @@ use crate::arrangement::{
     Asset, AssetId, COLORS, Clip, ClipContent, Device, DeviceId, DeviceKind, Fades, Placement, PlacementId, SideChain,
     Track, TrackId, TrackKind,
 };
-use crate::mixer::{Input, MAX_RETURNS, Output, Tap, clean_references, try_edit};
+use crate::mixer::{Input, MAX_RETURNS, MidiSource, MidiTarget, Output, Tap, clean_references, try_edit};
 use crate::notes::{Midi, Window};
 use crate::project::{Locator, Project, TickRange};
 use crate::time::{Meter, Signature, SignatureChange, Ticks};
@@ -197,6 +197,12 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
         if let Output::Track(o) = &mut t.routing.output {
             *o = renamed(*o);
         }
+        if let MidiSource::Track(o) = &mut t.midi.input {
+            *o = renamed(*o);
+        }
+        if let MidiTarget::Track(o) | MidiTarget::Device { track: o, .. } = &mut t.midi.output {
+            *o = renamed(*o);
+        }
         for d in &mut t.chain {
             let d = Arc::make_mut(d);
             let new = DeviceId(p.alloc_id());
@@ -216,7 +222,11 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
             Some(SideChain { tap: Tap::Aux { device, .. }, .. }) => Some(device),
             _ => None,
         });
-        for d in sides.chain(aux) {
+        let fed = match &mut t.midi.output {
+            MidiTarget::Device { device, .. } => Some(device),
+            _ => None,
+        };
+        for d in sides.chain(aux).chain(fed) {
             if let Some((_, new)) = devices.iter().find(|(old, _)| old == d) {
                 *d = *new;
             }
@@ -354,6 +364,13 @@ fn follow_devices(p: &mut Project) {
             && home(&tap, track) != Some(track)
         {
             Arc::make_mut(t).routing.input = home(&tap, track).map_or(Input::None, |track| Input::Track { track, tap });
+        }
+        if let MidiTarget::Device { track, device, channel } = t.midi.output {
+            let now = at.iter().find(|(d, _)| *d == device).map(|(_, t)| *t);
+            if now != Some(track) {
+                let to = |track| MidiTarget::Device { track, device, channel };
+                Arc::make_mut(t).midi.output = now.map_or(MidiTarget::None, to);
+            }
         }
         for i in 0..t.chain.len() {
             if let Some(s) = t.chain[i].sidechain
