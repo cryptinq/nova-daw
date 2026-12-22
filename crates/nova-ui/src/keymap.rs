@@ -15,6 +15,7 @@ pub enum Action {
     Undo,
     Redo,
     Settings,
+    FullScreen,
     // Arrangement.
     Split,
     Consolidate,
@@ -143,11 +144,13 @@ pub fn default_table() -> Vec<Binding> {
     ];
     if cfg!(target_os = "macos") {
         t.push(bind(Action::Redo, CMD_SHIFT, Key::Z));
+        t.push(bind(Action::FullScreen, Modifiers { ctrl: true, ..CMD }, Key::F));
         // Clip edges: Option+arrows on a Mac.
         t.push(arr(Action::NextEdge, ALT, Key::ArrowRight));
         t.push(arr(Action::PrevEdge, ALT, Key::ArrowLeft));
     } else {
         t.push(bind(Action::Redo, CMD, Key::Y));
+        t.push(bind(Action::FullScreen, NONE, Key::F11));
         t.push(arr(Action::NextEdge, CMD, Key::ArrowRight));
         t.push(arr(Action::PrevEdge, CMD, Key::ArrowLeft));
     }

@@ -27,3 +27,18 @@ Lancement : `pw-jack cargo run --release -p nova-app` (sans `pw-jack`, Nova pren
 - [ ] **Réglages audio (`Ctrl+,`).** Change de pilote (JACK, ALSA) puis de fréquence pendant la lecture : le son reprend, la position continue, la barre d'état affiche le nouveau périphérique et la taille de bloc réelle.
 - [ ] **Vumètre et CPU.** Le vumètre de sortie bouge sur le clic ; la charge CPU reste à quelques pour cent.
 - [ ] **Clavier AZERTY.** `O` déclenche bien le métronome, et rien ne se déclenche pendant la saisie dans un champ.
+
+## Phase 2 : arrangement et clips audio
+
+Lancement : `pw-jack cargo run --release -p nova-app`, puis dépose quelques fichiers audio dans les pistes.
+
+- [ ] **Édition à la souris.** Déplace un clip par sa barre de titre, copie-le avec `Ctrl`, redimensionne-le par un bord en tirant vite vers l'extérieur, fais glisser son contenu avec `Ctrl+Shift`. `Alt` suspend l'aimantation. Chaque geste s'annule en un seul `Ctrl+Z`.
+- [ ] **Fondus à l'oreille.** Tire les poignées d'un clip, puis `Ctrl+Alt+F` sur une plage à cheval sur deux clips : aucun clic à la jonction.
+- [ ] **Zoom et défilement au trackpad.** Pincer, défiler, `Ctrl+Alt+glisser`, `Z` puis `X`, `H`, `W`, vue d'ensemble : rien ne saccade.
+- [ ] **Locators.** « Set » pendant la lecture en pose un. En cliquer un autre pendant la lecture : le saut attend la mesure suivante et ne claque pas. Essaie `Ctrl+6` à `Ctrl+0` pour changer la quantification.
+- [ ] **Scrub.** Maintiens le clic dans la bande des locators : la tranche se répète. Relâche : la lecture continue.
+- [ ] **Suivi.** `Alt+Shift+F`. La vue suit la lecture, s'arrête de suivre quand tu édites ou défiles, reprend après un stop.
+- [ ] **Signatures.** Clic droit dans la règle, insère un changement au milieu d'une mesure : la mesure incomplète est hachurée. Essaie les deux commandes qui la suppriment ou la complètent. Vérifie que le métronome suit.
+- [ ] **Re-Pitch à l'oreille.** Double-clic sur le titre d'un clip, « Warp », règle son BPM. Change le tempo du morceau pendant la lecture : la hauteur suit, sans clic ni souffle. `Shift+glisser` un bord étire le clip.
+- [ ] **Vue Clip.** Inverser, rogner et remplacer un fichier. L'original sur le disque ne change pas.
+- [ ] **Sauvegarde.** Enregistre, ferme, rouvre : même projet, même zoom, mêmes hauteurs de pistes.

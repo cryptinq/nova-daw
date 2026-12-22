@@ -265,7 +265,12 @@ impl Nova {
         }
         let now = ctx.input(|i| i.time);
         for a in self.keymap.triggered(&ctx, self.view.focus) {
-            self.act(a, now);
+            if a == Action::FullScreen {
+                let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+            } else {
+                self.act(a, now);
+            }
         }
         self.audio.collect();
         self.status = self.audio.status();

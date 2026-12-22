@@ -93,6 +93,8 @@ enum Drag {
         id: PlacementId,
         edge: Edge,
         base: Arc<Project>,
+        /// `Shift` on a warped clip: its audio follows the edge.
+        stretch: bool,
     },
     Fade {
         id: PlacementId,
@@ -580,7 +582,9 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     let st = &nova.arrange;
     let slot = painter.add(egui::Shape::Noop);
     let mut instances = Vec::new();
-    let hover = resp.hover_pos();
+    // A drag starts a few points after the press: what counts is where the button went down.
+    let origin = resp.drag_started().then(|| ui.input(|i| i.pointer.press_origin())).flatten();
+    let hover = origin.or(resp.hover_pos());
     let mut hovered_clip: Option<(PlacementId, Rect)> = None;
     for &(i, top, h) in &rws {
         if top > lanes.bottom() || top + h < lanes.top() {
@@ -649,7 +653,12 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
 
 /// Fade handle positions: (fade-in end, fade-out start) on the top of the waveform band, and
 /// the curve handles halfway along each fade.
-fn fade_handles(st: &Xform, lanes: Rect, c: &Placement, cr: Rect) -> [(Pos2, (bool, bool)); 4] {
+fn fade_handles(
+    st: &Xform,
+    lanes: Rect,
+    c: &Placement,
+    cr: Rect,
+) -> impl Iterator<Item = (Pos2, (bool, bool))> + use<> {
     let f = c.clip.fades;
     let top = cr.top() + TITLE_HEIGHT + HANDLE / 2.0;
     let xi = st.x_of(lanes, c.start + f.fade_in).max(cr.left() + HANDLE / 2.0);
@@ -664,6 +673,9 @@ fn fade_handles(st: &Xform, lanes: Rect, c: &Placement, cr: Rect) -> [(Pos2, (bo
         (mid(cr.left(), xi, f.in_curve, true), (true, true)),
         (mid(xo, cr.right(), f.out_curve, false), (false, true)),
     ]
+    .into_iter()
+    // Without a fade there is no curve to bend, and its handle would cover the clip's edge.
+    .filter(move |(_, (fade_in, curve))| !curve || (if *fade_in { f.fade_in } else { f.fade_out }) > Ticks::ZERO)
 }
 
 /// Where a clip goes to the GPU: the instance list, the uploaded peaks, the callback rect.
@@ -903,9 +915,8 @@ fn lane_input(
     }
 
     if resp.drag_started_by(egui::PointerButton::Primary)
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
-        let origin = pos - resp.drag_delta();
         let base = Arc::new(project.clone());
         let t = nova.arrange.t_of(lanes, origin.x);
         let track_i = row_near(rws, origin.y);
@@ -924,8 +935,10 @@ fn lane_input(
                 Drag::Move { ids, base, grab_t: t, grab_track: track_i, anchor, copy: mods.command }
             }
             Hit::Edge(id, edge) => {
-                nova.history.begin_gesture(s::UNDO_RESIZE_CLIP);
-                Drag::Resize { id, edge, base }
+                let warped = edit::find(&project, id).is_some_and(|(_, c)| c.clip.warp.is_some());
+                let stretch = mods.shift && warped;
+                nova.history.begin_gesture(if stretch { s::UNDO_STRETCH } else { s::UNDO_RESIZE_CLIP });
+                Drag::Resize { id, edge, base, stretch }
             }
             Hit::Fade(id, fade_in, curve) => {
                 nova.history.begin_gesture(s::UNDO_FADE);
@@ -963,13 +976,17 @@ fn lane_input(
                 nova.arrange.selection = Selection::Clips(moved);
                 ui.ctx().set_cursor_icon(if copy { CursorIcon::Copy } else { CursorIcon::Grabbing });
             }
-            Some(Drag::Resize { id, edge, base }) => {
+            Some(Drag::Resize { id, edge, base, stretch }) => {
                 let t = nova.arrange.t_of(lanes, pos.x);
                 let to = nova.arrange.snap(&base, t, free, &magnets(&base, &[id]));
                 let min_len = Ticks((PPQ as f64 * 2.0 / nova.arrange.px_per_quarter as f64) as i64).max(Ticks(1));
                 nova.history.edit(s::UNDO_RESIZE_CLIP, |p| {
                     *p = (*base).clone();
-                    edit::resize(p, id, edge, to, min_len);
+                    if stretch {
+                        edit::stretch(p, id, edge, to, min_len);
+                    } else {
+                        edit::resize(p, id, edge, to, min_len);
+                    }
                 });
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }

@@ -188,6 +188,7 @@ pub const CLIP_BPM: &str = "BPM";
 pub const CLIP_BPM_LABEL: &str = "Clip tempo";
 pub const HALVE_BPM: &str = "Halve the clip tempo";
 pub const DOUBLE_BPM: &str = "Double the clip tempo";
+pub const UNDO_STRETCH: &str = "Stretch Clip";
 pub const UNDO_WARP: &str = "Toggle Warp";
 pub const UNDO_CLIP_BPM: &str = "Change Clip Tempo";
 pub const GAIN: &str = "Gain";

@@ -6,7 +6,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 |---|---|---|
 | 0 | Socle et preuves de risque | fait |
 | 1 | Moteur, transport, rendu hors ligne | fait |
-| 2 | Arrangement et clips audio | à faire |
+| 2 | Arrangement et clips audio | fait |
 | 3 | Mixer, routing, compensation de latence | à faire |
 | 4 | Plugins VST3 et VST2 | à faire |
 | 5 | MIDI | à faire |
@@ -78,6 +78,14 @@ Critères :
 - Tests par propriétés : après une suite aléatoire d'éditions, aucun chevauchement dans une lane, N annulations rendent le document initial, N rétablissements rendent le document final.
 - Sauver, recharger, sauver : les deux fichiers sont identiques.
 - Budget d'image tenu pendant un zoom continu.
+
+État au 22/12/2026 :
+
+- Critères de rendu vérifiés par `nova-engine` (`offline::tests`) : clip identique à la source, 100 coupes sans effet, sauts et tranches de scrub à l'échantillon près, Re-Pitch de 120 à 90 BPM à −498 cents (± 0,1), rampe de tempo suivie à 1 ms près.
+- Éditions aléatoires (`nova-core`, `edit::tests`, 6 000 cas) : ni chevauchement ni lecture hors du fichier, annulation et rétablissement exacts, warp et étirement compris. Sauver, recharger, sauver : fichiers identiques (`nova-project`).
+- Budget d'image (`zoom_bench`, 3 000 clips, 2560 × 1440) : p95 4,97 ms pour 6 ms. La mesure était de 3,73 ms avant la vue d'ensemble et les locators : à surveiller en phase 3.
+- Interface : décisions `0005` à `0008`, captures `arrangement`, `navigation`, `clip_view`, `clip_view_warped`.
+- Reporté, absent de l'interface : boucle de clip (phase 5, modèle commun avec les clips MIDI) ; transposition, ajustement fin, haute qualité, analyse à l'import et réglages par défaut du fichier (phase 8) ; plein écran de la Vue Clip et palette de commandes (phase 11).
 
 ## Phase 3 : mixer, routing, compensation de latence
 

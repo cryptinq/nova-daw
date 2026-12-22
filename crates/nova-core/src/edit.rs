@@ -399,8 +399,9 @@ pub fn source_region(p: &Project, c: &Placement) -> (i64, i64) {
     (frame_at(p, c, c.start).round() as i64, frame_at(p, c, c.end()).round() as i64)
 }
 
-/// Gives a clip a new warp (or none), playing the same part of its file from the same start.
-fn rewarp(p: &mut Project, id: PlacementId, map: Option<(WarpMap, WarpMode)>) {
+/// Gives a clip a new warp (or none), playing the same part of its file. `fixed` is the edge
+/// that stays in place.
+fn rewarp(p: &mut Project, id: PlacementId, map: Option<(WarpMap, WarpMode)>, fixed: Edge) {
     let Some((tid, c)) = find(p, id) else { return };
     let mut c = c.clone();
     let (a, b) = (frame_at(p, &c, c.start), frame_at(p, &c, c.end()));
@@ -425,7 +426,10 @@ fn rewarp(p: &mut Project, id: PlacementId, map: Option<(WarpMap, WarpMode)>) {
     let k = |t: Ticks| Ticks((t.0 as f64 * (end - c.start).0 as f64 / old_len.0 as f64).round() as i64);
     let f = c.clip.fades;
     Arc::make_mut(&mut c.clip).fades = Fades { fade_in: k(f.fade_in), fade_out: k(f.fade_out), ..f };
-    let c = trim_end(&c, end);
+    let mut c = trim_end(&c, end);
+    if fixed == Edge::End {
+        c.start = (c.start + (old_len - c.len)).max(Ticks::ZERO);
+    }
     if let Some(t) = track_mut(p, tid) {
         t.clips.retain(|x| x.id != id);
     }
@@ -442,7 +446,7 @@ pub fn set_warp(p: &mut Project, id: PlacementId, on: bool) {
     let ClipContent::Audio { asset, .. } = c.clip.content;
     let Some(a) = p.assets.get(&asset) else { return };
     let map = on.then(|| (WarpMap::constant(a.frames, a.rate, p.tempo.bpm_at(c.start)), WarpMode::RePitch));
-    rewarp(p, id, map);
+    rewarp(p, id, map, Edge::Start);
 }
 
 /// Tempo of a warped clip's file. The clip gets longer or shorter in beats.
@@ -451,7 +455,23 @@ pub fn set_clip_bpm(p: &mut Project, id: PlacementId, bpm: f64) {
     let ClipContent::Audio { asset, .. } = c.clip.content;
     let (Some(w), Some(a)) = (&c.clip.warp, p.assets.get(&asset)) else { return };
     let map = (w.map.with_bpm(a.rate, bpm), w.mode);
-    rewarp(p, id, Some(map));
+    rewarp(p, id, Some(map), Edge::Start);
+}
+
+/// Moves one edge of a warped clip and stretches its audio to fit. Does nothing on an
+/// unwarped clip.
+pub fn stretch(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: Ticks) {
+    let Some((_, c)) = find(p, id) else { return };
+    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let (Some(w), Some(a)) = (&c.clip.warp, p.assets.get(&asset)) else { return };
+    let (len, fixed) = match edge {
+        Edge::Start => (c.end() - to.max(Ticks::ZERO), Edge::End),
+        Edge::End => (to - c.start, Edge::Start),
+    };
+    let len = len.max(min_len.min(c.len));
+    let bpm = w.map.bpm(a.rate) * len.0 as f64 / c.len.0 as f64;
+    let map = (w.map.with_bpm(a.rate, bpm), w.mode);
+    rewarp(p, id, Some(map), fixed);
 }
 
 /// Moves the Start or End of a clip to `frame` of its file (Clip View). The audio keeps its
@@ -835,6 +855,21 @@ mod tests {
         assert!(lanes_are_valid(&p));
     }
 
+    #[test]
+    fn stretching_moves_one_edge_and_keeps_the_audio() {
+        let q = Ticks::quarters;
+        let (mut p, _, id) = project_with_clip();
+        set_warp(&mut p, id, true);
+        let c = find(&p, id).unwrap().1.clone();
+        let region = source_region(&p, &c);
+        stretch(&mut p, id, Edge::Start, c.start + q(2), Ticks(1));
+        let d = find(&p, id).unwrap().1.clone();
+        assert_eq!((d.start, d.end(), source_region(&p, &d)), (c.start + q(2), c.end(), region));
+        stretch(&mut p, id, Edge::End, c.end() + q(4), Ticks(1));
+        let e = find(&p, id).unwrap().1.clone();
+        assert_eq!((e.start, e.end(), source_region(&p, &e)), (d.start, c.end() + q(4), region));
+    }
+
     fn sig(n: u8, d: u8) -> Signature {
         Signature::new(n, d).unwrap()
     }
@@ -898,6 +933,7 @@ mod tests {
         Warp(usize, bool),
         Bpm(usize, i64),
         Slide(usize, i64),
+        Stretch(usize, bool, i64),
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -916,6 +952,7 @@ mod tests {
             (0usize..8, any::<bool>()).prop_map(|(c, on)| Op::Warp(c, on)),
             (0usize..8, 40i64..240).prop_map(|(c, b)| Op::Bpm(c, b)),
             (0usize..8, -100_000i64..100_000).prop_map(|(c, f)| Op::Slide(c, f)),
+            (0usize..8, any::<bool>(), 0i64..64).prop_map(|(c, e, t)| Op::Stretch(c, e, t)),
         ]
     }
 
@@ -974,6 +1011,12 @@ mod tests {
             Op::Bpm(c, b) => {
                 if let Some(id) = nth_clip(p, c) {
                     set_clip_bpm(p, id, b as f64);
+                }
+            }
+            Op::Stretch(c, start, t) => {
+                if let Some(id) = nth_clip(p, c) {
+                    let edge = if start { Edge::Start } else { Edge::End };
+                    stretch(p, id, edge, Ticks(Ticks::beat(16).0 * t), Ticks(1));
                 }
             }
             Op::Slide(c, f) => {

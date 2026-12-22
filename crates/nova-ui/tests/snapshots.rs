@@ -459,3 +459,41 @@ fn reversing_a_warped_clip_twice_gives_the_same_sound() {
     // The two ends of the region are whole frames: the rest is interpolation rounding.
     assert!(worst < 1e-3, "{worst}");
 }
+
+#[test]
+fn shift_dragging_an_edge_stretches_a_warped_clip() {
+    let mut h = clip_view_harness(1.0);
+    h.get_by_label("Warp").click();
+    h.run_steps(2);
+    let clip = |h: &Harness<'static, Nova>| h.state().project().tracks[1].clips[1].clone();
+    let before = clip(&h);
+    let region = nova_core::edit::source_region(h.state().project(), &before);
+    // The title bar has priority over the edge: press below it, on a taller view.
+    h.state_mut().clip_view.open = false;
+    h.run_steps(2);
+    let lanes = h.state().arrange.lanes();
+    let ppq = h.state().arrange.px_per_quarter;
+    let x = lanes.left() + before.end().as_quarters() as f32 * ppq - 2.0;
+    let y = lanes.top() + 130.0;
+    h.event(egui::Event::PointerMoved(egui::pos2(x, y)));
+    h.run_steps(1);
+    let shift = egui::Modifiers::SHIFT;
+    let button = |pressed, x: f32| egui::Event::PointerButton {
+        pos: egui::pos2(x, y),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: shift,
+    };
+    h.event(egui::Event::ModifiersChanged(shift));
+    h.event(button(true, x));
+    h.run_steps(1);
+    for d in [10.0, 30.0, 2.0 * ppq] {
+        h.event(egui::Event::PointerMoved(egui::pos2(x + d, y)));
+        h.run_steps(1);
+    }
+    h.event(button(false, x + 2.0 * ppq));
+    h.run_steps(2);
+    let after = clip(&h);
+    assert_eq!((after.start, after.len), (before.start, before.len + Ticks::quarters(2)));
+    assert_eq!(nova_core::edit::source_region(h.state().project(), &after), region);
+}
