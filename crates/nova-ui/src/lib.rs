@@ -2,8 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod arrange;
+pub mod commands;
 pub mod control_bar;
+pub mod files;
+pub mod grid;
 pub mod keymap;
+pub mod media;
 pub mod settings;
 pub mod strings;
 pub mod theme;

@@ -128,6 +128,19 @@ pub fn add_track(p: &mut Project, kind: TrackKind, index: Option<usize>) -> Trac
     id
 }
 
+/// Copies a track (with new ids) right below it. Returns the copy's id.
+pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
+    let i = p.track_index(id)?;
+    let mut t = (*p.tracks[i]).clone();
+    t.id = TrackId(p.alloc_id());
+    for c in &mut t.clips {
+        c.id = PlacementId(p.alloc_id());
+    }
+    let new = t.id;
+    p.tracks.insert(i + 1, Arc::new(t));
+    Some(new)
+}
+
 pub fn delete_tracks(p: &mut Project, ids: &[TrackId]) {
     p.tracks.retain(|t| !ids.contains(&t.id));
 }

@@ -1,0 +1,143 @@
+//! New, open and save. The interface state that belongs to a project (zoom, track heights)
+//! is saved with it.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use nova_core::arrangement::TrackId;
+use nova_core::history::History;
+use nova_core::project::Project;
+use nova_core::time::Ticks;
+use serde_json::{Value, json};
+
+use crate::app::Nova;
+use crate::arrange::{ArrangeState, Selection};
+use crate::strings as s;
+
+fn view_json(nova: &Nova) -> Value {
+    let a = &nova.arrange;
+    let heights: HashMap<String, f32> = a.heights.iter().map(|(k, v)| (k.0.to_string(), *v)).collect();
+    let folded: Vec<u64> = a.folded.iter().map(|t| t.0).collect();
+    json!({
+        "px_per_quarter": a.px_per_quarter,
+        "scroll": a.scroll,
+        "heights": heights,
+        "folded": folded,
+        "insert": nova.view.insert.0,
+        "grid": { "adaptive": a.grid.adaptive, "level": a.grid.level, "triplet": a.grid.triplet, "snap": a.grid.snap },
+    })
+}
+
+fn apply_view(nova: &mut Nova, v: &Value) {
+    let mut a = ArrangeState::default();
+    if let Some(x) = v["px_per_quarter"].as_f64() {
+        a.px_per_quarter = x as f32;
+    }
+    if let Some(x) = v["scroll"].as_f64() {
+        a.scroll = x;
+    }
+    if let Some(h) = v["heights"].as_object() {
+        a.heights = h.iter().filter_map(|(k, v)| Some((TrackId(k.parse().ok()?), v.as_f64()? as f32))).collect();
+    }
+    if let Some(f) = v["folded"].as_array() {
+        a.folded = f.iter().filter_map(|x| x.as_u64().map(TrackId)).collect::<HashSet<_>>();
+    }
+    let g = &v["grid"];
+    if g.is_object() {
+        a.grid.adaptive = g["adaptive"].as_bool().unwrap_or(true);
+        a.grid.level = g["level"].as_u64().unwrap_or(2) as usize;
+        a.grid.triplet = g["triplet"].as_bool().unwrap_or(false);
+        a.grid.snap = g["snap"].as_bool().unwrap_or(true);
+    }
+    nova.arrange = a;
+    nova.view.insert = Ticks(v["insert"].as_i64().unwrap_or(0));
+}
+
+/// Replaces the document. Stops playback first.
+fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
+    nova.audio.send(nova_engine::realtime::Command::Stop);
+    nova.history = History::new(project);
+    nova.arrange = ArrangeState::default();
+    nova.arrange.selection = Selection::None;
+    nova.view.insert = Ticks::ZERO;
+    nova.view.file = file;
+    nova.saved_revision = nova.history.revision();
+}
+
+/// Asks to save unsaved changes. Returns `false` if the user cancelled.
+fn confirm_discard(nova: &mut Nova) -> bool {
+    if !nova.is_dirty() {
+        return true;
+    }
+    let answer = rfd::MessageDialog::new()
+        .set_title("Nova")
+        .set_description(s::SAVE_CHANGES)
+        .set_buttons(rfd::MessageButtons::YesNoCancel)
+        .show();
+    match answer {
+        rfd::MessageDialogResult::Yes => {
+            save(nova, false);
+            !nova.is_dirty()
+        }
+        rfd::MessageDialogResult::No => true,
+        _ => false,
+    }
+}
+
+pub fn new(nova: &mut Nova) {
+    if confirm_discard(nova) {
+        replace(nova, Project::default(), None);
+    }
+}
+
+pub fn open_dialog(nova: &mut Nova) {
+    if !confirm_discard(nova) {
+        return;
+    }
+    if let Some(path) = rfd::FileDialog::new().add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION]).pick_file() {
+        open(nova, &path);
+    }
+}
+
+pub fn open(nova: &mut Nova, path: &Path) {
+    match nova_project::load_with_view(path) {
+        Ok((p, v)) => {
+            replace(nova, p, Some(path.to_path_buf()));
+            apply_view(nova, &v);
+            nova.view.message.clear();
+        }
+        Err(e) => nova.view.message = format!("{}: {e}", path.display()),
+    }
+}
+
+/// Saves to the current file, or asks where (`as_new`, or never saved).
+pub fn save(nova: &mut Nova, as_new: bool) {
+    let path = match (&nova.view.file, as_new) {
+        (Some(p), false) => p.clone(),
+        _ => {
+            let Some(mut p) = rfd::FileDialog::new()
+                .add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION])
+                .set_file_name(format!("{}.{}", s::UNTITLED, nova_project::EXTENSION))
+                .save_file()
+            else {
+                return;
+            };
+            if p.extension().is_none() {
+                p.set_extension(nova_project::EXTENSION);
+            }
+            p
+        }
+    };
+    save_to(nova, &path);
+}
+
+pub fn save_to(nova: &mut Nova, path: &Path) {
+    match nova_project::save_with_view(nova.project(), &view_json(nova), path) {
+        Ok(()) => {
+            nova.view.file = Some(path.to_path_buf());
+            nova.saved_revision = nova.history.revision();
+            nova.view.message = s::saved(&path.display().to_string());
+        }
+        Err(e) => nova.view.message = format!("{}: {e}", path.display()),
+    }
+}

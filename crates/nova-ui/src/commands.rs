@@ -1,0 +1,518 @@
+//! Commands run from the keymap or menus. Each document change is one undo step.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nova_core::arrangement::{Asset, ClipContent, PlacementId, TrackId, TrackKind};
+use nova_core::edit;
+use nova_core::project::{Project, TickRange};
+use nova_core::time::Ticks;
+use nova_engine::audio_data::AudioData;
+use nova_engine::plan::{Library, RenderOptions};
+
+use crate::app::Nova;
+use crate::arrange::{FOLDED_HEIGHT, MAX_TRACK_HEIGHT, MIN_UNFOLDED_HEIGHT, Selection};
+use crate::keymap::Action;
+use crate::strings as s;
+
+pub fn run(nova: &mut Nova, action: Action) {
+    let p = nova.project().clone();
+    let span = nova.arrange.selection.span(&p);
+    let px = nova.arrange.px_per_quarter;
+    match action {
+        Action::Split => {
+            if let Some((range, tracks)) = span {
+                nova.history.edit(s::UNDO_SPLIT, |p| {
+                    if range.is_empty() {
+                        edit::split(p, &tracks, range.start);
+                    } else {
+                        edit::split_range(p, &tracks, range);
+                    }
+                });
+            } else {
+                let tracks: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
+                let at = nova.view.insert;
+                nova.history.edit(s::UNDO_SPLIT, |p| edit::split(p, &tracks, at));
+            }
+        }
+        Action::Delete => match &nova.arrange.selection {
+            Selection::Tracks(ids) => {
+                let ids = ids.clone();
+                nova.history.edit(s::UNDO_DELETE_TRACK, |p| edit::delete_tracks(p, &ids));
+                nova.arrange.selection = Selection::None;
+            }
+            Selection::Clips(ids) => {
+                let ids = ids.clone();
+                nova.history.edit(s::UNDO_DELETE, |p| {
+                    for id in &ids {
+                        if let Some((t, c)) = edit::find(p, *id) {
+                            let r = TickRange { start: c.start, len: c.len };
+                            edit::clear(p, t, r);
+                        }
+                    }
+                });
+                nova.arrange.selection = Selection::None;
+            }
+            _ => {
+                if let Some((range, tracks)) = span {
+                    nova.history.edit(s::UNDO_DELETE, |p| edit::delete(p, &tracks, range));
+                }
+            }
+        },
+        Action::Duplicate => {
+            if let Some((range, tracks)) = span.filter(|(r, _)| !r.is_empty()) {
+                let was_clips = matches!(nova.arrange.selection, Selection::Clips(_));
+                let mut new_range = range;
+                nova.history.edit(s::UNDO_DUPLICATE, |p| new_range = edit::duplicate(p, &tracks, range));
+                nova.arrange.selection = if was_clips {
+                    let p = nova.project();
+                    let ids = p
+                        .tracks
+                        .iter()
+                        .filter(|t| tracks.contains(&t.id))
+                        .flat_map(|t| {
+                            t.clips
+                                .iter()
+                                .filter(|c| c.start >= new_range.start && c.end() <= new_range.end())
+                                .map(|c| c.id)
+                        })
+                        .collect();
+                    Selection::Clips(ids)
+                } else {
+                    Selection::Range { range: new_range, tracks }
+                };
+                nova.view.insert = new_range.start;
+            }
+        }
+        Action::Copy | Action::Cut => {
+            if let Some((range, tracks)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.arrange.clipboard = Some(edit::copy(&p, &tracks, range));
+                if action == Action::Cut {
+                    nova.history.edit(s::UNDO_CUT, |p| edit::delete(p, &tracks, range));
+                }
+            }
+        }
+        Action::Paste => {
+            if let Some(clip) = nova.arrange.clipboard.clone() {
+                let first =
+                    span.as_ref().and_then(|(_, t)| t.first().copied()).or_else(|| p.tracks.first().map(|t| t.id));
+                if let Some(first) = first {
+                    let at = nova.view.insert;
+                    let mut written = Vec::new();
+                    nova.history.edit(s::UNDO_PASTE, |p| written = edit::paste(p, &clip, first, at));
+                    nova.arrange.selection =
+                        Selection::Range { range: TickRange { start: at, len: clip.len }, tracks: written };
+                    nova.view.insert = at + clip.len;
+                }
+            }
+        }
+        Action::CutTime | Action::CopyTime => {
+            if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.arrange.clipboard = Some(edit::copy_time(&p, range));
+                if action == Action::CutTime {
+                    nova.history.edit(s::UNDO_CUT_TIME, |p| edit::delete_time(p, range));
+                }
+            }
+        }
+        Action::PasteTime => {
+            if let Some(clip) = nova.arrange.clipboard.clone() {
+                let at = nova.view.insert;
+                nova.history.edit(s::UNDO_PASTE_TIME, |p| edit::paste_time(p, &clip, at));
+            }
+        }
+        Action::DuplicateTime => {
+            if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
+                let clip = edit::copy_time(&p, range);
+                nova.history.edit(s::UNDO_DUPLICATE_TIME, |p| edit::paste_time(p, &clip, range.end()));
+                let tracks = p.tracks.iter().map(|t| t.id).collect();
+                nova.arrange.selection =
+                    Selection::Range { range: TickRange { start: range.end(), len: range.len }, tracks };
+            }
+        }
+        Action::DeleteTime => {
+            if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.history.edit(s::UNDO_DELETE_TIME, |p| edit::delete_time(p, range));
+            }
+        }
+        Action::InsertSilence => {
+            if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.history.edit(s::UNDO_INSERT_SILENCE, |p| edit::insert_time(p, range.start, range.len));
+            }
+        }
+        Action::Crop => {
+            if let Some((range, tracks)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.history.edit(s::UNDO_CROP, |p| edit::crop(p, &tracks, range));
+            }
+        }
+        Action::Deactivate => {
+            let ids = clips_in_selection(nova);
+            if !ids.is_empty() {
+                // All on if any is off, otherwise all off.
+                let any_off = ids.iter().any(|id| edit::find(&p, *id).is_some_and(|(_, c)| !c.clip.active));
+                nova.history.edit(s::UNDO_DEACTIVATE, |p| edit::update_clips(p, &ids, |c, _| c.active = any_off));
+            } else if let Selection::Tracks(ts) = &nova.arrange.selection {
+                let ts = ts.clone();
+                nova.history.edit(s::UNDO_TRACK_ACTIVATOR, |p| {
+                    for t in p.tracks.iter_mut().filter(|t| ts.contains(&t.id)) {
+                        Arc::make_mut(t).active = !t.active;
+                    }
+                });
+            }
+        }
+        Action::Fade => {
+            if let Some((range, tracks)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.history.edit(s::UNDO_FADE, |p| fade_range(p, &tracks, range));
+            }
+        }
+        Action::Reverse => {
+            if let Err(e) = reverse(nova) {
+                nova.view.message = e;
+            }
+        }
+        Action::Consolidate => {
+            if let Err(e) = consolidate(nova) {
+                nova.view.message = e;
+            }
+        }
+        Action::SelectAll => {
+            let end = p.content_end();
+            let tracks = p.tracks.iter().map(|t| t.id).collect();
+            nova.arrange.selection = Selection::Range { range: TickRange { start: Ticks::ZERO, len: end }, tracks };
+        }
+        Action::LoopSelection => {
+            if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.history.edit(s::UNDO_LOOP, |p| {
+                    p.loop_brace = range;
+                    p.loop_on = true;
+                });
+            }
+        }
+        Action::NewAudioTrack => {
+            let after = nova.arrange.selection.tracks(&p).iter().filter_map(|t| p.track_index(*t)).max();
+            let mut id = TrackId(0);
+            nova.history.edit(s::UNDO_NEW_TRACK, |p| id = edit::add_track(p, TrackKind::Audio, after.map(|i| i + 1)));
+            nova.arrange.selection = Selection::Tracks(vec![id]);
+        }
+        Action::Rename => {
+            if let Some(t) = nova.arrange.selection.tracks(&p).first().and_then(|id| p.track(*id)) {
+                nova.arrange.renaming = Some((t.id, t.name.clone()));
+            }
+        }
+        Action::ZoomToSelection => {
+            if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
+                nova.arrange.zoom_to(range);
+            }
+        }
+        Action::ZoomBack => nova.arrange.zoom_back(),
+        Action::FitWidth => {
+            let end = p.content_end().max(Ticks::quarters(16));
+            nova.arrange.zoom_to(TickRange { start: Ticks::ZERO, len: end });
+        }
+        Action::FitHeight => {
+            let n = p.tracks.len().max(1) as f32;
+            let h = (nova.arrange_height() / n).clamp(FOLDED_HEIGHT, MAX_TRACK_HEIGHT);
+            nova.arrange.folded.clear();
+            for t in &p.tracks {
+                nova.arrange.heights.insert(t.id, h.max(MIN_UNFOLDED_HEIGHT));
+            }
+            nova.arrange.scroll_y = 0.0;
+        }
+        Action::Unfold => {
+            for t in nova.arrange.selection.tracks(&p) {
+                nova.arrange.toggle_fold(t);
+            }
+        }
+        Action::UnfoldAll => {
+            if nova.arrange.folded.is_empty() {
+                nova.arrange.folded = p.tracks.iter().map(|t| t.id).collect();
+            } else {
+                nova.arrange.folded.clear();
+            }
+        }
+        Action::TrackTaller | Action::TrackShorter => {
+            let k = if action == Action::TrackTaller { 1.25 } else { 0.8 };
+            for t in nova.arrange.selection.tracks(&p) {
+                let h = (nova.arrange.track_height(t) * k).clamp(MIN_UNFOLDED_HEIGHT, MAX_TRACK_HEIGHT);
+                nova.arrange.folded.remove(&t);
+                nova.arrange.heights.insert(t, h);
+            }
+        }
+        Action::GridNarrower => nova.arrange.grid.narrower(),
+        Action::GridWider => nova.arrange.grid.wider(),
+        Action::GridTriplet => nova.arrange.grid.triplet = !nova.arrange.grid.triplet,
+        Action::GridSnap => nova.arrange.grid.snap = !nova.arrange.grid.snap,
+        Action::GridFixed => nova.arrange.grid.toggle_mode(px),
+        Action::Left | Action::Right | Action::ExtendLeft | Action::ExtendRight => {
+            let fwd = matches!(action, Action::Right | Action::ExtendRight);
+            let extend = matches!(action, Action::ExtendLeft | Action::ExtendRight);
+            let g = nova.arrange.grid;
+            match (&nova.arrange.selection, extend) {
+                (Selection::Range { range, tracks }, true) => {
+                    let moving = if range.start < nova.view.insert { range.start } else { range.end() };
+                    let fixed = if moving == range.start { range.end() } else { range.start };
+                    let to = g.step_from(&p.meter, px, moving, fwd);
+                    nova.arrange.selection =
+                        Selection::Range { range: TickRange::new(fixed, to), tracks: tracks.clone() };
+                }
+                _ => {
+                    let to = g.step_from(&p.meter, px, nova.view.insert, fwd);
+                    nova.view.insert = to;
+                    let tracks = nova.arrange.selection.tracks(&p);
+                    nova.arrange.selection =
+                        Selection::Range { range: TickRange { start: to, len: Ticks::ZERO }, tracks };
+                }
+            }
+        }
+        Action::NextEdge | Action::PrevEdge => {
+            let tracks = nova.arrange.selection.tracks(&p);
+            if let Some(t) = edit::next_edge(&p, &tracks, nova.view.insert, action == Action::NextEdge) {
+                nova.view.insert = t;
+                nova.arrange.selection = Selection::Range { range: TickRange { start: t, len: Ticks::ZERO }, tracks };
+            }
+        }
+        Action::Up | Action::Down | Action::ExtendUp | Action::ExtendDown => {
+            let up = matches!(action, Action::Up | Action::ExtendUp);
+            let cur = nova.arrange.selection.tracks(&p);
+            let idx: Vec<usize> = cur.iter().filter_map(|t| p.track_index(*t)).collect();
+            let edge = if up { idx.iter().min() } else { idx.iter().max() };
+            let next = match edge {
+                Some(&i) if up => i.saturating_sub(1),
+                Some(&i) => (i + 1).min(p.tracks.len().saturating_sub(1)),
+                None => 0,
+            };
+            if let Some(t) = p.tracks.get(next).map(|t| t.id) {
+                let range = span.map_or(TickRange { start: nova.view.insert, len: Ticks::ZERO }, |(r, _)| r);
+                let mut tracks = if matches!(action, Action::ExtendUp | Action::ExtendDown) { cur } else { Vec::new() };
+                if !tracks.contains(&t) {
+                    tracks.push(t);
+                }
+                let order = p.tracks.iter().map(|t| t.id).filter(|id| tracks.contains(id)).collect();
+                nova.arrange.selection = Selection::Range { range, tracks: order };
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Clip ids touched by the selection.
+fn clips_in_selection(nova: &Nova) -> Vec<PlacementId> {
+    let p = nova.project();
+    match &nova.arrange.selection {
+        Selection::Clips(v) => v.clone(),
+        sel => match sel.span(p) {
+            Some((range, tracks)) => p
+                .tracks
+                .iter()
+                .filter(|t| tracks.contains(&t.id))
+                .flat_map(|t| {
+                    t.clips
+                        .iter()
+                        .filter(|c| c.start < range.end().max(range.start + Ticks(1)) && c.end() > range.start)
+                        .map(|c| c.id)
+                })
+                .collect(),
+            None => Vec::new(),
+        },
+    }
+}
+
+/// `Ctrl+Alt+F` on a range: a fade-in where the range covers a clip start, a fade-out where it
+/// covers a clip end; across the boundary of two neighbours, both (a crossfade).
+fn fade_range(p: &mut Project, tracks: &[TrackId], range: TickRange) {
+    for &tid in tracks {
+        let Some(t) = p.track(tid) else { continue };
+        let clips = t.clips.clone();
+        for c in &clips {
+            if c.start >= range.start && c.start < range.end() && c.end() > range.end() {
+                edit::set_fade(p, c.id, true, range.end() - c.start, c.clip.fades.in_curve);
+            }
+            if c.end() > range.start && c.end() <= range.end() && c.start < range.start {
+                edit::set_fade(p, c.id, false, c.end() - range.start, c.clip.fades.out_curve);
+            }
+        }
+    }
+}
+
+/// Where files written by Nova go: next to the saved project, else in the cache.
+pub fn processed_dir(nova: &Nova, kind: &str) -> PathBuf {
+    let base = match &nova.view.file {
+        Some(f) => f.parent().map(Path::to_path_buf).unwrap_or_default().join("Samples").join("Processed"),
+        None => nova_io::decode::cache_dir().join("Unsaved").join("Samples").join("Processed"),
+    };
+    base.join(kind)
+}
+
+fn unique_path(dir: &Path, stem: &str) -> PathBuf {
+    let clean: String = stem.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+    for n in 1.. {
+        let p = dir.join(format!("{clean} {n}.wav"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    unreachable!("an unused file name always exists")
+}
+
+fn asset_for(path: &Path, data: &AudioData) -> Asset {
+    Asset {
+        path: path.to_string_lossy().into_owned(),
+        rate: data.rate,
+        channels: data.channels.len() as u16,
+        frames: data.frames as i64,
+    }
+}
+
+/// The audio of an asset at its own rate.
+fn source_audio(nova: &Nova, asset: nova_core::arrangement::AssetId) -> Result<Arc<AudioData>, String> {
+    let a = nova.project().assets.get(&asset).ok_or("missing file")?;
+    let lib = nova.media.library();
+    if lib.rate == a.rate
+        && let Some(d) = lib.files.get(&asset)
+    {
+        return Ok(d.clone());
+    }
+    Ok(Arc::new(nova_io::decode::decode(Path::new(&a.path))?))
+}
+
+/// `R`: reverses the audio of the selected clips (cut to the selection first). The reversed
+/// audio is a new file; the original is untouched.
+fn reverse(nova: &mut Nova) -> Result<(), String> {
+    let p0 = nova.project().clone();
+    let span = nova.arrange.selection.span(&p0);
+    let mut p = p0.clone();
+    if let (Some((range, tracks)), false) = (&span, matches!(nova.arrange.selection, Selection::Clips(_))) {
+        if range.is_empty() {
+            return Ok(());
+        }
+        edit::split_range(&mut p, tracks, *range);
+    }
+    let ids: Vec<PlacementId> = match &nova.arrange.selection {
+        Selection::Clips(v) => v.clone(),
+        _ => match &span {
+            Some((range, tracks)) => p
+                .tracks
+                .iter()
+                .filter(|t| tracks.contains(&t.id))
+                .flat_map(|t| t.clips.iter().filter(|c| c.start >= range.start && c.end() <= range.end()).map(|c| c.id))
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+    let dir = processed_dir(nova, "Reverse");
+    let mut written: Vec<(nova_core::arrangement::AssetId, AudioData)> = Vec::new();
+    for id in ids {
+        let Some((_, c)) = edit::find(&p, id) else { continue };
+        let c = c.clone();
+        let ClipContent::Audio { asset, offset } = c.clip.content;
+        let src = source_audio(nova, asset)?;
+        let used = edit::source_frames(&p, asset, c.start, c.end());
+        let (a, b) =
+            (offset.clamp(0, src.frames as i64) as usize, (offset + used).clamp(0, src.frames as i64) as usize);
+        let rev = AudioData {
+            rate: src.rate,
+            frames: b - a,
+            channels: src.channels.iter().map(|ch| ch[a..b].iter().rev().copied().collect()).collect(),
+        };
+        let path = unique_path(&dir, &format!("{} R", c.clip.name));
+        nova_io::decode::write_wav(&path, &rev)?;
+        let aid = edit::add_asset(&mut p, asset_for(&path, &rev));
+        edit::update_clips(&mut p, &[id], |clip, _| {
+            clip.content = ClipContent::Audio { asset: aid, offset: 0 };
+            std::mem::swap(&mut clip.fades.fade_in, &mut clip.fades.fade_out);
+            std::mem::swap(&mut clip.fades.in_curve, &mut clip.fades.out_curve);
+        });
+        written.push((aid, rev));
+    }
+    for (aid, d) in &written {
+        nova.media.insert(*aid, d);
+    }
+    nova.history.edit(s::UNDO_REVERSE, |doc| *doc = p);
+    Ok(())
+}
+
+/// `Ctrl+J`: renders the selection of each track into one new clip, with clip gain and fades
+/// but without track effects or mixer.
+fn consolidate(nova: &mut Nova) -> Result<(), String> {
+    let p0 = nova.project().clone();
+    let Some((range, tracks)) = nova.arrange.selection.span(&p0).filter(|(r, _)| !r.is_empty()) else {
+        return Ok(());
+    };
+    let rate = nova.media.library().rate;
+    let dir = processed_dir(nova, "Consolidate");
+    let mut p = p0.clone();
+    let mut new_ids = Vec::new();
+    for tid in tracks {
+        let Some(track) = p0.track(tid) else { continue };
+        let Some(first) = track.clips.iter().find(|c| c.end() > range.start && c.start < range.end()) else { continue };
+        let name = first.clip.name.clone();
+        // A project holding only this track, active, without click or loop.
+        let mut solo = p0.clone();
+        solo.metronome.on = false;
+        solo.loop_on = false;
+        solo.tracks.retain(|t| t.id == tid);
+        if let Some(t) = solo.tracks.first_mut() {
+            Arc::make_mut(t).active = true;
+        }
+        let a = p0.tempo.sample_at(range.start, rate);
+        let b = p0.tempo.sample_at(range.end(), rate);
+        let frames = (b - a).max(0) as usize;
+        let lib = Library { rate, files: nova.media.library().files.clone() };
+        let opts = RenderOptions { edge_fades: nova.view.edge_fades };
+        let inter = nova_engine::offline::render_with(&solo, &lib, opts, 1024, range.start, frames);
+        let data = AudioData {
+            rate,
+            frames,
+            channels: vec![
+                inter.iter().step_by(2).copied().collect(),
+                inter.iter().skip(1).step_by(2).copied().collect(),
+            ],
+        };
+        let path = unique_path(&dir, &name);
+        nova_io::decode::write_wav(&path, &data)?;
+        let aid = edit::add_asset(&mut p, asset_for(&path, &data));
+        edit::clear(&mut p, tid, range);
+        if let Some(mut pl) = edit::new_audio_placement(&p, tid, aid, range.start, &name) {
+            Arc::make_mut(&mut pl.clip).color = first.clip.color;
+            new_ids.push(edit::place(&mut p, tid, pl));
+        }
+        nova.media.insert(aid, &data);
+    }
+    nova.history.edit(s::UNDO_CONSOLIDATE, |doc| *doc = p);
+    nova.arrange.selection = Selection::Clips(new_ids);
+    Ok(())
+}
+
+/// Imports files at `at`: the first on track `first` (a new track when `None`), the next ones
+/// on the tracks below, new tracks when there are no more.
+pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<usize>, at: Ticks) {
+    let mut assets = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        if !nova_io::decode::is_audio_file(path) {
+            errors.push(format!("{}: {}", path.display(), s::NOT_AUDIO));
+            continue;
+        }
+        match crate::media::probe_asset(path) {
+            Ok(a) => assets.push((a, path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())),
+            Err(e) => errors.push(e),
+        }
+    }
+    if !assets.is_empty() {
+        let mut placed = Vec::new();
+        nova.history.edit(s::UNDO_IMPORT, |p| {
+            let mut idx = first;
+            for (asset, name) in assets {
+                let tid = match idx.and_then(|i| p.tracks.get(i)).map(|t| t.id) {
+                    Some(t) => t,
+                    None => edit::add_track(p, TrackKind::Audio, None),
+                };
+                if let Some(id) = edit::import_audio(p, tid, asset, at, &name) {
+                    placed.push(id);
+                }
+                idx = Some(p.track_index(tid).unwrap_or(0) + 1);
+            }
+        });
+        nova.arrange.selection = Selection::Clips(placed);
+    }
+    nova.view.message = errors.join("; ");
+}

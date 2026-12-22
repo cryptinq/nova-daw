@@ -70,7 +70,7 @@ pub struct DeviceStatus {
 }
 
 /// State of the view that is not part of the document.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ViewState {
     /// Insert marker: where Space starts playback.
     pub insert: Ticks,
@@ -80,17 +80,43 @@ pub struct ViewState {
     pub taps: Vec<f64>,
     /// Shown in the status bar.
     pub message: String,
+    /// Where the project is saved, if it is.
+    pub file: Option<std::path::PathBuf>,
+    /// "Create Fades on Clip Edges" (a setting, not part of the document).
+    pub edge_fades: bool,
+    /// Area that receives the keyboard: the last one clicked.
+    pub focus: crate::keymap::Context,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        ViewState {
+            insert: Ticks::ZERO,
+            settings_open: false,
+            settings: settings::Cache::default(),
+            taps: Vec::new(),
+            message: String::new(),
+            file: None,
+            edge_fades: true,
+            focus: crate::keymap::Context::Arrangement,
+        }
+    }
 }
 
 pub struct Nova {
     pub history: History,
     pub keymap: Keymap,
     pub view: ViewState,
+    pub arrange: crate::arrange::ArrangeState,
+    pub media: crate::media::Media,
     pub audio: Box<dyn AudioPort>,
     pub status: Status,
     sent_revision: Option<u64>,
     sent_rate: u32,
+    sent_media: u64,
     styled: bool,
+    /// History revision at the last save.
+    pub saved_revision: u64,
 }
 
 impl std::fmt::Debug for Nova {
@@ -105,16 +131,25 @@ impl Nova {
             history: History::new(project),
             keymap: Keymap::default(),
             view: ViewState::default(),
+            arrange: crate::arrange::ArrangeState::default(),
+            media: crate::media::Media::default(),
             audio,
             status: Status::default(),
             sent_revision: None,
             sent_rate: 0,
+            sent_media: 0,
             styled: false,
+            saved_revision: 0,
         }
     }
 
     pub fn project(&self) -> &Project {
         self.history.project()
+    }
+
+    /// Changed since the last save.
+    pub fn is_dirty(&self) -> bool {
+        self.history.revision() != self.saved_revision
     }
 
     /// Device rate, or 48 kHz when audio is off (for plans compiled ahead of a device).
@@ -129,13 +164,20 @@ impl Nova {
     /// Sends a new plan when the document or the device rate changed.
     fn sync_plan(&mut self) {
         let rate = self.rate();
-        if self.sent_revision == Some(self.history.revision()) && self.sent_rate == rate {
+        self.media.sync(self.history.project(), rate);
+        self.media.poll();
+        if self.sent_revision == Some(self.history.revision())
+            && self.sent_rate == rate
+            && self.sent_media == self.media.version()
+        {
             return;
         }
-        let plan = Arc::new(RenderPlan::compile(self.project(), rate));
+        let opts = nova_engine::plan::RenderOptions { edge_fades: self.view.edge_fades };
+        let plan = Arc::new(RenderPlan::compile_with(self.project(), rate, self.media.library(), opts));
         if self.audio.send(Command::Plan(plan)) || self.audio.device().is_none() {
             self.sent_revision = Some(self.history.revision());
             self.sent_rate = rate;
+            self.sent_media = self.media.version();
         }
     }
 
@@ -178,6 +220,11 @@ impl Nova {
                 self.view.settings_open = !self.view.settings_open;
                 self.view.settings = settings::Cache::default();
             }
+            Action::New => crate::files::new(self),
+            Action::Open => crate::files::open_dialog(self),
+            Action::Save => crate::files::save(self, false),
+            Action::SaveAs => crate::files::save(self, true),
+            other => crate::commands::run(self, other),
         }
     }
 
@@ -185,6 +232,11 @@ impl Nova {
     pub fn locate(&mut self, to: Ticks) {
         self.view.insert = to.max(Ticks::ZERO);
         self.audio.send(Command::Locate(self.view.insert));
+    }
+
+    /// Height of the lanes area of the arrangement, for "fit height".
+    pub fn arrange_height(&self) -> f32 {
+        self.arrange.lanes_height()
     }
 
     /// Draws the whole window.
@@ -198,7 +250,7 @@ impl Nova {
             return;
         }
         let now = ctx.input(|i| i.time);
-        for a in self.keymap.triggered(&ctx) {
+        for a in self.keymap.triggered(&ctx, self.view.focus) {
             self.act(a, now);
         }
         self.audio.collect();
@@ -213,12 +265,15 @@ impl Nova {
             .exact_size(theme::STATUS_BAR_HEIGHT)
             .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
             .show(ui, |ui| self.status_bar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(th.window)).show(ui, |_ui| {});
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(th.window)).show(ui, |ui| {
+            let rect = ui.max_rect();
+            crate::arrange::show(self, ui, rect);
+        });
         if self.view.settings_open {
             settings::window(self, &ctx);
         }
         self.sync_plan();
-        if self.status.playing || self.audio.device().is_some() {
+        if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
@@ -228,6 +283,7 @@ impl Nova {
         ui.horizontal_centered(|ui| {
             let msg = match self.audio.device().and_then(|d| d.error) {
                 Some(e) => strings::audio_error(&e),
+                None if self.media.busy() > 0 => strings::decoding(self.media.busy()),
                 None => self.view.message.clone(),
             };
             ui.label(egui::RichText::new(msg).color(th.text2).font(theme::body(theme::SIZE_SMALL)));

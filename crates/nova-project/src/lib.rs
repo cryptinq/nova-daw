@@ -43,16 +43,27 @@ impl From<std::io::Error> for Error {
 struct Envelope<P> {
     schema_version: u32,
     project: P,
+    /// Interface state saved with the project (panel sizes, zoom, track heights).
+    #[serde(default)]
+    view: serde_json::Value,
 }
 
 /// Serializes to the on-disk bytes. Deterministic: the same project gives the same bytes.
 pub fn to_bytes(project: &Project) -> Result<Vec<u8>, Error> {
-    let json = serde_json::to_vec(&Envelope { schema_version: SCHEMA_VERSION, project })
+    to_bytes_with_view(project, &serde_json::Value::Null)
+}
+
+pub fn to_bytes_with_view(project: &Project, view: &serde_json::Value) -> Result<Vec<u8>, Error> {
+    let json = serde_json::to_vec(&Envelope { schema_version: SCHEMA_VERSION, project, view: view.clone() })
         .map_err(|e| Error::Format(e.to_string()))?;
     zstd::encode_all(&json[..], 3).map_err(Error::Io)
 }
 
 pub fn from_bytes(bytes: &[u8]) -> Result<Project, Error> {
+    from_bytes_with_view(bytes).map(|(p, _)| p)
+}
+
+pub fn from_bytes_with_view(bytes: &[u8]) -> Result<(Project, serde_json::Value), Error> {
     let json = zstd::decode_all(bytes).map_err(|e| Error::Format(e.to_string()))?;
     let value: serde_json::Value = serde_json::from_slice(&json).map_err(|e| Error::Format(e.to_string()))?;
     let version =
@@ -62,12 +73,16 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Project, Error> {
     }
     // Migrations from older versions go here, one step at a time.
     let env: Envelope<Project> = serde_json::from_value(value).map_err(|e| Error::Format(e.to_string()))?;
-    Ok(env.project)
+    Ok((env.project, env.view))
 }
 
 /// Writes atomically: a temporary file next to the target, then a rename.
 pub fn save(project: &Project, path: &Path) -> Result<(), Error> {
-    let bytes = to_bytes(project)?;
+    save_with_view(project, &serde_json::Value::Null, path)
+}
+
+pub fn save_with_view(project: &Project, view: &serde_json::Value, path: &Path) -> Result<(), Error> {
+    let bytes = to_bytes_with_view(project, view)?;
     let tmp = path.with_extension("nova.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
@@ -80,6 +95,10 @@ pub fn save(project: &Project, path: &Path) -> Result<(), Error> {
 
 pub fn load(path: &Path) -> Result<Project, Error> {
     from_bytes(&std::fs::read(path)?)
+}
+
+pub fn load_with_view(path: &Path) -> Result<(Project, serde_json::Value), Error> {
+    from_bytes_with_view(&std::fs::read(path)?)
 }
 
 #[cfg(test)]

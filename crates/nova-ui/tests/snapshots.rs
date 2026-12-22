@@ -185,3 +185,84 @@ fn metronome_key_toggles_the_click() {
     h.run_steps(2);
     assert!(h.state().project().metronome.on);
 }
+
+/// Writes test audio: a decaying 220 Hz tone and a noise burst pattern, in the temp dir.
+fn test_files() -> Vec<std::path::PathBuf> {
+    use nova_engine::audio_data::AudioData;
+    let dir = std::env::temp_dir().join("nova-ui-snapshots");
+    let rate = 48_000;
+    let tone = |i: usize| {
+        (std::f32::consts::TAU * 220.0 * i as f32 / rate as f32).sin() * (-(i as f32) / 60_000.0).exp() * 0.8
+    };
+    let mut x = 7u32;
+    let mut noise = move |i: usize| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let env = if (i / 12_000).is_multiple_of(2) { 0.6 } else { 0.1 };
+        (x as f32 / u32::MAX as f32 * 2.0 - 1.0) * env
+    };
+    let a = AudioData { rate, frames: 192_000, channels: vec![(0..192_000).map(tone).collect()] };
+    let n: Vec<f32> = (0..96_000).map(&mut noise).collect();
+    let b = AudioData { rate, frames: 96_000, channels: vec![n.clone(), n] };
+    let pa = dir.join("tone.wav");
+    let pb = dir.join("drums.wav");
+    nova_io::decode::write_wav(&pa, &a).unwrap();
+    nova_io::decode::write_wav(&pb, &b).unwrap();
+    vec![pa, pb]
+}
+
+fn arrangement_harness(scale: f32) -> Harness<'static, Nova> {
+    let mut nova = Nova::new(Project::default(), Box::new(StepPort::new()));
+    let files = test_files();
+    nova_ui::commands::import_files(&mut nova, &files[..1], None, Ticks::ZERO);
+    nova_ui::commands::import_files(&mut nova, &files[1..], None, Ticks::quarters(4));
+    // A split and a fade, so both show.
+    let t1 = nova.project().tracks[1].id;
+    nova.history.edit("setup", |p| {
+        nova_core::edit::split(p, &[t1], Ticks::quarters(6));
+        let id = p.tracks[0].clips[0].id;
+        nova_core::edit::set_fade(p, id, false, Ticks::quarters(2), 0.0);
+    });
+    nova.media.sync(nova.history.project(), 48_000);
+    nova.media.wait();
+    nova.arrange.px_per_quarter = 60.0;
+    nova.arrange.selection = nova_ui::arrange::Selection::Clips(vec![nova.project().tracks[1].clips[1].id]);
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1280.0, 480.0)).with_pixels_per_point(scale).wgpu().build_ui_state(
+            |ui, nova: &mut Nova| {
+                let full = ui.ctx().content_rect();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| nova.ui(ui));
+            },
+            nova,
+        );
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn arrangement() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = arrangement_harness(scale);
+        h.snapshot(format!("arrangement_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn split_and_undo_from_the_keyboard() {
+    let mut h = arrangement_harness(1.0);
+    let t0 = h.state().project().tracks[0].id;
+    h.state_mut().view.insert = Ticks::quarters(3);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Range {
+        range: nova_core::project::TickRange { start: Ticks::quarters(3), len: Ticks::ZERO },
+        tracks: vec![t0],
+    };
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::E);
+    h.run_steps(2);
+    assert_eq!(h.state().project().tracks[0].clips.len(), 2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(h.state().project().tracks[0].clips.len(), 1);
+}

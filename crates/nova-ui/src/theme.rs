@@ -156,3 +156,34 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_global_style(style);
 }
+
+/// Track colour `i` of 24: OKLCH hues every 15°, lightness 0.76, chroma 0.12.
+pub fn track_color(i: u8) -> Color32 {
+    let h = (i % 24) as f32 * 15.0_f32.to_radians();
+    let (l, c) = (0.76f32, 0.12f32);
+    let (a, b) = (c * h.cos(), c * h.sin());
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
+    let g = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
+    let bl = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
+    let enc = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        let y = if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+        (y * 255.0).round() as u8
+    };
+    Color32::from_rgb(enc(r), enc(g), enc(bl))
+}
+
+/// Linear mix of two colours: `t` = 0 gives `a`.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Height (0..1) of a fade curve halfway along the fade.
+pub fn fade_point(curve: f32, _rising: bool) -> f32 {
+    0.5f32.powf(4f32.powf(curve))
+}

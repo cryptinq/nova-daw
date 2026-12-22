@@ -1,0 +1,204 @@
+//! Audio files in use: decoded on a background thread, converted to the engine rate, with
+//! their peaks for drawing. A clip shows at once; it plays once its file is decoded
+//! (`docs/spec/04-audio-warp.md` §1).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use nova_core::arrangement::{Asset, AssetId};
+use nova_core::project::Project;
+use nova_engine::audio_data::{AudioData, Peaks};
+use nova_engine::plan::Library;
+
+struct Job {
+    asset: AssetId,
+    path: PathBuf,
+    rate: u32,
+}
+
+struct Done {
+    asset: AssetId,
+    rate: u32,
+    result: Result<(Arc<AudioData>, Arc<Peaks>), String>,
+}
+
+pub struct Media {
+    library: Library,
+    peaks: HashMap<AssetId, Arc<Peaks>>,
+    errors: HashMap<AssetId, String>,
+    pending: HashSet<AssetId>,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    /// Bumped when a file finishes decoding: the plan and the waveform store follow it.
+    version: u64,
+}
+
+impl std::fmt::Debug for Media {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Media").field("files", &self.library.files.len()).field("pending", &self.pending).finish()
+    }
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self::new(48_000)
+    }
+}
+
+fn run(j: &Job) -> Result<(Arc<AudioData>, Arc<Peaks>), String> {
+    let d = nova_io::decode::decode(&j.path)?;
+    let peaks = Arc::new(nova_io::decode::peaks(&j.path, &d));
+    let data = Arc::new(nova_io::decode::resample(&d, j.rate)?);
+    Ok((data, peaks))
+}
+
+impl Media {
+    pub fn new(rate: u32) -> Media {
+        let (jt, jr) = channel::<Job>();
+        let (dt, dr) = channel::<Done>();
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+        let jr = Arc::new(std::sync::Mutex::new(jr));
+        for i in 0..workers {
+            let (jr, dt) = (jr.clone(), dt.clone());
+            let _ = std::thread::Builder::new().name(format!("nova-decode-{i}")).spawn(move || {
+                loop {
+                    // The lock is only held while waiting for the next job.
+                    let job = match jr.lock() {
+                        Ok(rx) => rx.recv(),
+                        Err(_) => break,
+                    };
+                    let Ok(j) = job else { break };
+                    let result = run(&j);
+                    if dt.send(Done { asset: j.asset, rate: j.rate, result }).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Media {
+            library: Library { rate, ..Default::default() },
+            peaks: HashMap::new(),
+            errors: HashMap::new(),
+            pending: HashSet::new(),
+            jobs: jt,
+            done: dr,
+            version: 0,
+        }
+    }
+
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn peaks(&self, asset: AssetId) -> Option<&Arc<Peaks>> {
+        self.peaks.get(&asset)
+    }
+
+    pub fn all_peaks(&self) -> &HashMap<AssetId, Arc<Peaks>> {
+        &self.peaks
+    }
+
+    pub fn error(&self, asset: AssetId) -> Option<&str> {
+        self.errors.get(&asset).map(String::as_str)
+    }
+
+    pub fn is_pending(&self, asset: AssetId) -> bool {
+        self.pending.contains(&asset)
+    }
+
+    pub fn busy(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Queues the project's files that are not decoded at `rate` yet. A new rate re-decodes
+    /// everything.
+    pub fn sync(&mut self, project: &Project, rate: u32) {
+        if rate != self.library.rate {
+            self.library = Library { rate, ..Default::default() };
+            self.pending.clear();
+            self.version += 1;
+        }
+        for (id, a) in &project.assets {
+            if self.library.files.contains_key(id) || self.pending.contains(id) || self.errors.contains_key(id) {
+                continue;
+            }
+            self.pending.insert(*id);
+            let _ = self.jobs.send(Job { asset: *id, path: PathBuf::from(&a.path), rate });
+        }
+    }
+
+    /// Takes finished decodes. Returns `true` when something changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(d) = self.done.try_recv() {
+            if d.rate != self.library.rate {
+                continue;
+            }
+            self.pending.remove(&d.asset);
+            match d.result {
+                Ok((data, peaks)) => {
+                    self.library.files.insert(d.asset, data);
+                    self.peaks.insert(d.asset, peaks);
+                }
+                Err(e) => {
+                    self.errors.insert(d.asset, e);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.version += 1;
+        }
+        changed
+    }
+
+    /// Waits until nothing is pending (tests and offline work).
+    pub fn wait(&mut self) {
+        while !self.pending.is_empty() {
+            match self.done.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(d) => {
+                    self.pending.remove(&d.asset);
+                    if d.rate == self.library.rate {
+                        match d.result {
+                            Ok((data, peaks)) => {
+                                self.library.files.insert(d.asset, data);
+                                self.peaks.insert(d.asset, peaks);
+                            }
+                            Err(e) => {
+                                self.errors.insert(d.asset, e);
+                            }
+                        }
+                    }
+                    self.version += 1;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Adds already decoded audio (written by Nova itself: consolidation, reverse).
+    pub fn insert(&mut self, asset: AssetId, data: &AudioData) {
+        if let Ok(conv) = nova_io::decode::resample(data, self.library.rate) {
+            self.library.files.insert(asset, Arc::new(conv));
+            self.peaks.insert(asset, Arc::new(Peaks::build(data)));
+            self.version += 1;
+        }
+    }
+}
+
+/// Reads a file's header for a new asset.
+pub fn probe_asset(path: &Path) -> Result<Asset, String> {
+    let info = nova_io::decode::probe(path)?;
+    Ok(Asset {
+        path: path.to_string_lossy().into_owned(),
+        rate: info.rate,
+        channels: info.channels,
+        frames: info.frames,
+    })
+}

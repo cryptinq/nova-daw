@@ -14,12 +14,64 @@ pub enum Action {
     Undo,
     Redo,
     Settings,
+    // Arrangement.
+    Split,
+    Consolidate,
+    Duplicate,
+    Reverse,
+    Deactivate,
+    Crop,
+    Fade,
+    Delete,
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    CutTime,
+    CopyTime,
+    PasteTime,
+    DuplicateTime,
+    DeleteTime,
+    InsertSilence,
+    LoopSelection,
+    NewAudioTrack,
+    Rename,
+    ZoomToSelection,
+    ZoomBack,
+    FitHeight,
+    FitWidth,
+    Unfold,
+    UnfoldAll,
+    TrackTaller,
+    TrackShorter,
+    GridNarrower,
+    GridWider,
+    GridTriplet,
+    GridSnap,
+    GridFixed,
+    Left,
+    Right,
+    ExtendLeft,
+    ExtendRight,
+    Up,
+    Down,
+    ExtendUp,
+    ExtendDown,
+    NextEdge,
+    PrevEdge,
+    // Files.
+    New,
+    Open,
+    Save,
+    SaveAs,
 }
 
 /// Where a binding applies. `Global` bindings work in every focus area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Context {
     Global,
+    /// The Arrangement View has the keyboard focus.
+    Arrangement,
 }
 
 /// How the key is matched.
@@ -43,6 +95,18 @@ const fn bind(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Global, key, mods, by: Match::Logical }
 }
 
+const fn arr(action: Action, mods: Modifiers, key: Key) -> Binding {
+    Binding { action, context: Context::Arrangement, key, mods, by: Match::Logical }
+}
+
+/// Digits are read on the physical key (AZERTY keyboards).
+const fn arr_digit(action: Action, mods: Modifiers, key: Key) -> Binding {
+    Binding { action, context: Context::Arrangement, key, mods, by: Match::Physical }
+}
+
+const ALT: Modifiers = Modifiers::ALT;
+const CMD_ALT: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
+
 const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
 const CMD: Modifiers = Modifiers::COMMAND;
@@ -61,9 +125,62 @@ pub fn default_table() -> Vec<Binding> {
     ];
     if cfg!(target_os = "macos") {
         t.push(bind(Action::Redo, CMD_SHIFT, Key::Z));
+        // Clip edges: Option+arrows on a Mac.
+        t.push(arr(Action::NextEdge, ALT, Key::ArrowRight));
+        t.push(arr(Action::PrevEdge, ALT, Key::ArrowLeft));
     } else {
         t.push(bind(Action::Redo, CMD, Key::Y));
+        t.push(arr(Action::NextEdge, CMD, Key::ArrowRight));
+        t.push(arr(Action::PrevEdge, CMD, Key::ArrowLeft));
     }
+    t.extend([
+        bind(Action::New, CMD, Key::N),
+        bind(Action::Open, CMD, Key::O),
+        bind(Action::Save, CMD, Key::S),
+        bind(Action::SaveAs, CMD_SHIFT, Key::S),
+        arr(Action::Split, CMD, Key::E),
+        arr(Action::Consolidate, CMD, Key::J),
+        arr(Action::Duplicate, CMD, Key::D),
+        arr(Action::Reverse, NONE, Key::R),
+        arr_digit(Action::Deactivate, NONE, Key::Num0),
+        arr(Action::Fade, CMD_ALT, Key::F),
+        arr(Action::Delete, NONE, Key::Delete),
+        arr(Action::Delete, NONE, Key::Backspace),
+        arr(Action::Copy, CMD, Key::C),
+        arr(Action::Cut, CMD, Key::X),
+        arr(Action::Paste, CMD, Key::V),
+        arr(Action::SelectAll, CMD, Key::A),
+        arr(Action::CutTime, CMD_SHIFT, Key::X),
+        arr(Action::PasteTime, CMD_SHIFT, Key::V),
+        arr(Action::DuplicateTime, CMD_SHIFT, Key::D),
+        arr(Action::DeleteTime, CMD_SHIFT, Key::Delete),
+        arr(Action::InsertSilence, CMD, Key::I),
+        arr(Action::LoopSelection, CMD, Key::L),
+        bind(Action::NewAudioTrack, CMD, Key::T),
+        arr(Action::Rename, CMD, Key::R),
+        arr(Action::ZoomToSelection, NONE, Key::Z),
+        arr(Action::ZoomBack, NONE, Key::X),
+        arr(Action::FitHeight, NONE, Key::H),
+        arr(Action::FitWidth, NONE, Key::W),
+        arr(Action::Unfold, NONE, Key::U),
+        arr(Action::UnfoldAll, ALT, Key::U),
+        arr(Action::TrackTaller, ALT, Key::Plus),
+        arr(Action::TrackTaller, ALT, Key::Equals),
+        arr(Action::TrackShorter, ALT, Key::Minus),
+        arr_digit(Action::GridNarrower, CMD, Key::Num1),
+        arr_digit(Action::GridWider, CMD, Key::Num2),
+        arr_digit(Action::GridTriplet, CMD, Key::Num3),
+        arr_digit(Action::GridSnap, CMD, Key::Num4),
+        arr_digit(Action::GridFixed, CMD, Key::Num5),
+        arr(Action::Left, NONE, Key::ArrowLeft),
+        arr(Action::Right, NONE, Key::ArrowRight),
+        arr(Action::ExtendLeft, SHIFT, Key::ArrowLeft),
+        arr(Action::ExtendRight, SHIFT, Key::ArrowRight),
+        arr(Action::Up, NONE, Key::ArrowUp),
+        arr(Action::Down, NONE, Key::ArrowDown),
+        arr(Action::ExtendUp, SHIFT, Key::ArrowUp),
+        arr(Action::ExtendDown, SHIFT, Key::ArrowDown),
+    ]);
     t
 }
 
@@ -83,6 +200,14 @@ pub fn describe(b: &Binding) -> String {
     s.push_str(match b.key {
         Key::Space => "Space",
         Key::Comma => ",",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Plus | Key::Equals => "+",
+        Key::Minus => "-",
         k => k.name(),
     });
     s
@@ -104,12 +229,15 @@ impl Keymap {
         self.table.iter().find(|b| b.action == action).map(describe)
     }
 
-    /// Actions triggered this frame. Their key events are consumed, so a focused button does
-    /// not also react to them. Nothing fires while a text field has the keyboard.
-    pub fn triggered(&self, ctx: &egui::Context) -> Vec<Action> {
+    /// Actions triggered this frame in focus area `focus`. Their key events are consumed, so a
+    /// focused button does not also react to them. Nothing fires while a text field has the
+    /// keyboard, nor while a numeric field has it (it takes arrows and digits itself).
+    pub fn triggered(&self, ctx: &egui::Context, focus: Context) -> Vec<Action> {
         if ctx.text_edit_focused() {
             return Vec::new();
         }
+        // A focused numeric field keeps arrows, digits and Delete for itself.
+        let control_focus = crate::widgets::num_field_focused(ctx);
         ctx.input_mut(|i| {
             let mut out = Vec::new();
             let mut used = Vec::new();
@@ -122,6 +250,9 @@ impl Keymap {
                     continue;
                 }
                 for b in &self.table {
+                    if b.context != Context::Global && (b.context != focus || control_focus) {
+                        continue;
+                    }
                     let k = match b.by {
                         Match::Logical => Some(*key),
                         Match::Physical => *physical_key,
@@ -159,8 +290,15 @@ mod tests {
             Action::Undo,
             Action::Redo,
             Action::Settings,
+            Action::Split,
         ] {
             assert_eq!(t.iter().filter(|b| b.action == a).count(), 1, "{a:?}");
+        }
+        // No two bindings share a key, modifiers and context.
+        for (i, a) in t.iter().enumerate() {
+            for b in &t[i + 1..] {
+                assert!(!(a.key == b.key && a.mods == b.mods && a.context == b.context), "{a:?} / {b:?}");
+            }
         }
     }
 }

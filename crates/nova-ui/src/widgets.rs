@@ -4,6 +4,14 @@ use egui::{Align2, Response, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetIn
 
 use crate::theme::{self, Theme};
 
+const NUM_FOCUS: &str = "nova-num-field-focus";
+
+/// Whether a numeric field has the keyboard focus.
+pub fn num_field_focused(ctx: &egui::Context) -> bool {
+    let id: Option<egui::Id> = ctx.data(|d| d.get_temp(egui::Id::unique(NUM_FOCUS)));
+    id.is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+}
+
 /// Pixels of vertical drag per step; Shift makes the drag this many times finer.
 const PX_PER_STEP: f32 = 4.0;
 const FINE: f32 = 8.0;
@@ -162,6 +170,7 @@ impl<'a> NumField<'a> {
             r.request_focus();
         }
         if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(NUM_FOCUS), r.id));
             let (up, down, del, typed) = ui.input(|i| {
                 let typed = i.events.iter().find_map(|e| match e {
                     egui::Event::Text(t) if t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') => {

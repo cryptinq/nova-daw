@@ -72,3 +72,60 @@ pub fn redo_named(label: &str) -> String {
 pub fn audio_error(e: &str) -> String {
     format!("Audio device error: {e}")
 }
+
+// Arrangement.
+pub const SCRUB_AREA: &str = "Scrub Area: click to play from here";
+pub const SNAP_OFF: &str = "snap off";
+pub const ANALYZING: &str = "Analyzing...";
+pub const SPLIT: &str = "Split";
+pub const CONSOLIDATE: &str = "Consolidate";
+pub const DUPLICATE: &str = "Duplicate";
+pub const REVERSE: &str = "Reverse";
+pub const DEACTIVATE: &str = "Deactivate Clip(s)";
+pub const CROP: &str = "Crop Clip(s)";
+pub const FADE: &str = "Create Fade In/Out";
+pub const DELETE: &str = "Delete";
+pub const COPY: &str = "Copy";
+pub const FOLD_TRACK: &str = "Fold or unfold the track";
+pub const TRACK_ACTIVATOR: &str = "Track Activator";
+pub const RENAME: &str = "Rename";
+pub const DUPLICATE_TRACK: &str = "Duplicate Track";
+pub const DELETE_TRACK: &str = "Delete Track";
+pub const NOT_AUDIO: &str = "not an audio file Nova can read";
+pub const UNTITLED: &str = "Untitled";
+pub const PROJECT_FILES: &str = "Nova Project";
+
+pub const UNDO_MOVE_CLIPS: &str = "Move Clips";
+pub const UNDO_COPY_CLIPS: &str = "Copy Clips";
+pub const UNDO_RESIZE_CLIP: &str = "Resize Clip";
+pub const UNDO_FADE: &str = "Change Fade";
+pub const UNDO_SLIDE: &str = "Slide Clip Content";
+pub const UNDO_TRACK_ACTIVATOR: &str = "Track Activator";
+pub const UNDO_RENAME_TRACK: &str = "Rename Track";
+pub const UNDO_DUPLICATE_TRACK: &str = "Duplicate Track";
+pub const UNDO_DELETE_TRACK: &str = "Delete Track";
+pub const UNDO_NEW_TRACK: &str = "Insert Audio Track";
+pub const UNDO_SPLIT: &str = "Split";
+pub const UNDO_DELETE: &str = "Delete";
+pub const UNDO_DUPLICATE: &str = "Duplicate";
+pub const UNDO_CUT: &str = "Cut";
+pub const UNDO_PASTE: &str = "Paste";
+pub const UNDO_CUT_TIME: &str = "Cut Time";
+pub const UNDO_PASTE_TIME: &str = "Paste Time";
+pub const UNDO_DUPLICATE_TIME: &str = "Duplicate Time";
+pub const UNDO_DELETE_TIME: &str = "Delete Time";
+pub const UNDO_INSERT_SILENCE: &str = "Insert Silence";
+pub const UNDO_CROP: &str = "Crop";
+pub const UNDO_DEACTIVATE: &str = "Activate/Deactivate Clips";
+pub const UNDO_REVERSE: &str = "Reverse";
+pub const UNDO_CONSOLIDATE: &str = "Consolidate";
+pub const UNDO_IMPORT: &str = "Import Audio";
+
+pub fn saved(path: &str) -> String {
+    format!("Saved {path}")
+}
+
+pub fn decoding(n: usize) -> String {
+    format!("Analyzing {n} file(s)")
+}
+pub const SAVE_CHANGES: &str = "Save changes to the current project before closing it?";
