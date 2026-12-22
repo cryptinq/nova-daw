@@ -1108,12 +1108,31 @@ mod tests {
             assert!([0, 24_000, 48_000, 72_000].iter().all(|c| heard.contains(c)), "no count-in");
             r.stop();
             read_log(&mut r, &mut log);
-            let passes = log.take_passes(clock, 0, i64::MAX);
+            let passes = log.take_passes(clock);
             let got: Vec<_> = passes.iter().map(|p| (p.song, p.len)).collect();
             assert_eq!(got, [(0, 96_000), (0, clock - 192_000 - 300)]);
-            let notes: Vec<_> = log.notes_of(t, &passes, 1).map(|(n, a, b)| (n.key, a, b)).collect();
+            let (from, to) = (passes[1].clock, passes[1].end());
+            let notes: Vec<_> = log.notes_of(t, from, to, false).map(|(n, a, b)| (n.key, a - from, b - from)).collect();
             assert_eq!(notes, [(50, 48_000, 60_000)]);
         }
+    }
+
+    #[test]
+    fn a_new_tempo_keeps_the_beat() {
+        let mut p = click_project();
+        let mut c = crate::plan::Compiler::default();
+        let first = c.compile(&p, 48_000, &Library::default(), NO_FADES);
+        c.sent(&first);
+        let mut r = Renderer::new(first);
+        r.play(Ticks::ZERO);
+        let mut all = vec![0.0f32; 2 * 60_000];
+        all.chunks_mut(2 * 480).for_each(|o| r.process(o, 2));
+        // At beat 2.5, twice as slow: the next click is half a slow beat away.
+        p.tempo.bpm = 60.0;
+        r.set_plan(c.compile(&p, 48_000, &Library::default(), NO_FADES));
+        let mut out = vec![0.0f32; 2 * 60_000];
+        out.chunks_mut(2 * 480).for_each(|o| r.process(o, 2));
+        assert_eq!(onsets(&out).iter().find(|o| **o > 0), Some(&24_000));
     }
 
     #[test]

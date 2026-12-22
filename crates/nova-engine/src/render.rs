@@ -137,18 +137,34 @@ impl Renderer {
     /// Swaps the plan, and the graph state when the update has one. Returns what is no longer
     /// used, to be freed off the audio thread.
     pub fn set_plan(&mut self, mut next: PlanUpdate) -> PlanUpdate {
+        let id = self.plan.tempo_id;
+        let place = (self.plan.tempo != next.plan.tempo)
+            .then(|| self.plan.tempo.ticks_at_seconds(self.song_sample as f64 / self.rate()));
+        let old = self.swap_plan(&mut next);
+        if let Some(t) = place.filter(|_| old) {
+            // Another tempo: the song stays on the same beat.
+            self.song_sample = self.plan.tempo.sample_at(t, self.plan.rate);
+            (self.since_move, self.before_move) = (0, self.song_sample);
+        }
+        if self.plan.tempo_id != id {
+            self.log_move();
+        }
+        next
+    }
+
+    fn swap_plan(&mut self, next: &mut PlanUpdate) -> bool {
         let Some(state) = next.state.as_mut() else {
             if !next.plan.graph.same_layout(&self.plan.graph) {
                 debug_assert!(false, "a plan with a new layout must come with its state");
-                return next;
+                return false;
             }
             std::mem::swap(&mut self.plan, &mut next.plan);
-            return next;
+            return true;
         };
         state.take_over(&next.plan.graph, &self.state, &self.plan.graph);
         std::mem::swap(&mut self.state, state);
         std::mem::swap(&mut self.plan, &mut next.plan);
-        next
+        true
     }
 
     pub fn plan(&self) -> &RenderPlan {
@@ -204,7 +220,7 @@ impl Renderer {
 
     fn log_move(&mut self) {
         let song = self.running().then_some(self.song_sample);
-        self.log(self.clock, Logged::Move(song));
+        self.log(self.clock, Logged::Move { song, tempo: self.plan.tempo_id });
     }
 
     /// Hands the log over, as long as `take` accepts.

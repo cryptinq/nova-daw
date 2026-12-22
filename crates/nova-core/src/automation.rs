@@ -571,19 +571,33 @@ pub struct Move {
     pub value: f64,
 }
 
-/// Applies what the user does to the controls as they are heard at `t`. An automated parameter
-/// that is moved is suspended at its new value; while `recording`, moves are returned instead,
-/// and the document keeps its values.
-pub fn touch(p: &mut Project, t: Ticks, recording: bool, f: impl FnOnce(&mut Project)) -> Vec<Move> {
+/// The project with its controls where they are heard at `t`: where automation puts them, or
+/// where the user holds them.
+fn heard(p: &Project, t: Ticks, held: &[Move]) -> Project {
+    let mut out = p.clone();
+    for track in out.all_tracks_mut() {
+        let mine: Vec<&Move> = held.iter().filter(|m| m.track == track.id && m.param != ParamId::Tempo).collect();
+        if mine.is_empty() && track.active_envelopes().next().is_none() {
+            continue;
+        }
+        let mut now = track.heard(t);
+        mine.iter().for_each(|m| set_value(&mut now, m.param, Some(m.value)));
+        *track = Arc::new(now);
+    }
+    out.tempo.bpm = p.tempo.bpm_at(t);
+    if let Some(m) = held.iter().find(|m| m.param == ParamId::Tempo) {
+        out.tempo.bpm = m.value;
+    }
+    out
+}
+
+/// Applies what the user does to the controls as they are heard at `t`; `held` are those
+/// being recorded. An automated parameter that is moved is suspended at its new value; while
+/// `recording`, moves are returned instead, and the document keeps its values. The value of
+/// the tempo is in BPM.
+pub fn touch(p: &mut Project, t: Ticks, recording: bool, held: &[Move], f: impl FnOnce(&mut Project)) -> Vec<Move> {
     let before = p.clone();
-    let mut heard = before.clone();
-    for t0 in heard.all_tracks_mut().filter(|x| x.active_envelopes().next().is_some()) {
-        *t0 = Arc::new(t0.heard(t));
-    }
-    if let Some(points) = before.tempo.active_points() {
-        heard.tempo.bpm = before.tempo.bpm_at(t);
-        debug_assert!(!points.is_empty());
-    }
+    let heard = heard(&before, t, held);
     let mut after = heard.clone();
     f(&mut after);
     let mut moves = Vec::new();
@@ -599,8 +613,9 @@ pub fn touch(p: &mut Project, t: Ticks, recording: bool, f: impl FnOnce(&mut Pro
         for id in ids {
             let (was, now) = (value(h, id), value(a, id));
             let automated = b.active_envelope(id).is_some() && a.automation.contains_key(&id);
+            let is_held = held.iter().any(|m| (m.track, m.param) == (b.id, id));
             if was == now {
-                if automated {
+                if automated || is_held {
                     restore(a, b, id);
                 }
             } else if recording && let Some(value) = now {
@@ -611,19 +626,78 @@ pub fn touch(p: &mut Project, t: Ticks, recording: bool, f: impl FnOnce(&mut Pro
             }
         }
     }
-    if after.tempo.bpm != heard.tempo.bpm && after.tempo.points == before.tempo.points {
-        if recording {
-            let value = after.tempo.bpm;
-            moves.push(Move { track: crate::project::MAIN, param: ParamId::Tempo, value });
-            after.tempo.bpm = before.tempo.bpm;
-        } else if before.tempo.active_points().is_some() {
-            after.tempo.suspended = true;
-        }
-    } else if after.tempo.bpm == heard.tempo.bpm {
+    if after.tempo.bpm == heard.tempo.bpm {
         after.tempo.bpm = before.tempo.bpm;
+    } else if recording {
+        moves.push(Move { track: crate::project::MAIN, param: ParamId::Tempo, value: after.tempo.bpm });
+        after.tempo.bpm = before.tempo.bpm;
+    } else if before.tempo.active_points().is_some() && after.tempo.points == before.tempo.points {
+        after.tempo.suspended = true;
     }
     *p = after;
     moves
+}
+
+/// The project as it sounds while the user holds controls and records them.
+pub fn with_held(p: &Project, held: &[Move]) -> Project {
+    let mut p = p.clone();
+    for m in held {
+        if m.param == ParamId::Tempo {
+            p.tempo.bpm = m.value;
+            p.tempo.suspended = true;
+        } else if let Some(t) = crate::edit::track_mut(&mut p, m.track) {
+            set_value(t, m.param, Some(m.value));
+            t.suspended.insert(m.param);
+        }
+    }
+    p
+}
+
+/// Writes recorded values, from the start of `r`, in the envelope of a parameter. Without
+/// one, the parameter had the document's value until then, and keeps the last one afterwards.
+/// `tolerance`: how far the envelope may pass from what was recorded.
+pub fn write_take(
+    p: &mut Project,
+    track: TrackId,
+    id: ParamId,
+    stepped: bool,
+    r: TickRange,
+    points: &[Point],
+    tolerance: f64,
+) {
+    let Some(last) = points.last() else { return };
+    let mut e = envelope(p, track, id).unwrap_or_else(|| {
+        let base = match id {
+            ParamId::Tempo => Some(tempo_pos(p, p.tempo.bpm)),
+            _ => p.track(track).and_then(|t| value(t, id)),
+        };
+        let base = base.unwrap_or(points[0].value);
+        let end = Point::new(r.end(), base);
+        // The step to the last value, which holds.
+        let from = if stepped { Point::new(Ticks::ZERO, base) } else { end };
+        Envelope::new(vec![from, Point::new(r.end(), last.value)], stepped)
+    });
+    if stepped {
+        // The last value holds until the next point.
+        let kept = e.points.iter().filter(|q| q.at < r.start || q.at > r.end()).copied();
+        let new = points.iter().map(|q| Point { at: q.at + r.start, ..*q });
+        e = Envelope::new(kept.chain(new).collect(), true);
+    } else {
+        e.write(r, points);
+        e.simplify(r, tolerance);
+    }
+    set_envelope(p, track, id, e);
+}
+
+/// Place of a tempo between the bounds shown.
+pub fn tempo_pos(p: &Project, bpm: f64) -> f64 {
+    let (lo, hi) = p.tempo_range;
+    (bpm - lo) / (hi - lo)
+}
+
+pub fn tempo_at(p: &Project, pos: f64) -> f64 {
+    let (lo, hi) = p.tempo_range;
+    lo + pos * (hi - lo)
 }
 
 /// The envelope of a parameter. That of the tempo is made from the tempo map, over the range
@@ -645,8 +719,8 @@ pub fn set_envelope(p: &mut Project, track: TrackId, id: ParamId, e: Envelope) {
         let old = p.tempo.points.clone();
         let points = e.points.iter().map(|q| {
             let bpm = lo + q.value * (hi - lo);
-            // Those that did not move keep their exact tempo.
-            let same = old.iter().find(|o| o.at == q.at && (o.bpm - bpm).abs() < 1e-6);
+            // Those that did not move keep their exact tempo, even outside of what is shown.
+            let same = old.iter().find(|o| o.at == q.at && (o.bpm.clamp(lo, hi) - bpm).abs() < 1e-6);
             TempoPoint { at: q.at, bpm: same.map_or(bpm, |o| o.bpm) }
         });
         p.tempo.points = points.collect();
@@ -903,7 +977,7 @@ mod tests {
         let doc = p.clone();
         // From where it is heard, not from where the document left it.
         let louder = |p: &mut Project| track_mut(p, t).unwrap().mixer.volume_db -= 3.0;
-        assert!(touch(&mut p, q(4.0), false, louder).is_empty());
+        assert!(touch(&mut p, q(4.0), false, &[], louder).is_empty());
         let track = p.track(t).unwrap();
         assert_eq!(track.mixer.volume_db, MAX_VOLUME_DB - 3.0);
         assert_eq!((track.suspended.len(), track.mixer.pan), (1, Pan::Stereo(0.0)));
@@ -912,10 +986,15 @@ mod tests {
         assert_eq!(p.track(t).unwrap().heard(q(2.0)).mixer.volume_db, level_at(0.5, MAX_VOLUME_DB));
         // While recording, the document keeps its values.
         let mut p = doc.clone();
-        let moves = touch(&mut p, q(4.0), true, louder);
+        let moves = touch(&mut p, q(4.0), true, &[], louder);
         assert_eq!((moves.len(), moves[0].param, &p), (1, ParamId::Volume, &doc));
+        // Held where it was put, it goes on from there.
+        let next = touch(&mut p, q(4.0), true, &moves, louder);
+        assert!((level_at(next[0].value, MAX_VOLUME_DB) - (MAX_VOLUME_DB - 6.0)).abs() < 1e-3);
+        assert!(touch(&mut p, q(4.0), true, &moves, |_| ()).is_empty());
+        assert_eq!(p, doc);
         // Something else on the track leaves the automation alone.
-        touch(&mut p, q(1.0), false, |p| track_mut(p, t).unwrap().name = "x".into());
+        touch(&mut p, q(1.0), false, &[], |p| track_mut(p, t).unwrap().name = "x".into());
         assert!(!any_suspended(&p));
         assert_eq!(p.track(t).unwrap().mixer, doc.track(t).unwrap().mixer);
     }
@@ -968,5 +1047,36 @@ mod tests {
         assert_eq!(p.track(b).unwrap().automation.len(), 1);
         delete_devices(&mut p, &[d]);
         assert!(p.track(b).unwrap().automation.is_empty());
+    }
+
+    #[test]
+    fn a_recorded_move_ends_on_what_was_there_or_holds() {
+        let mut p = Project::default();
+        let t = add_track(&mut p, TrackKind::Audio, None);
+        track_mut(&mut p, t).unwrap().mixer.volume_db = 0.0;
+        let zero = level_pos(0.0, MAX_VOLUME_DB);
+        let line: Vec<Point> = (0..=100).map(|i| Point::new(q(i as f64 / 50.0), 0.1 + i as f64 / 200.0)).collect();
+        write_take(&mut p, t, ParamId::Volume, false, range(4.0, 6.0), &line, 0.005);
+        let e = p.track(t).unwrap().automation[&ParamId::Volume].clone();
+        assert_eq!((e.value_at(q(3.9)), e.value_at(q(4.0)), e.value_at(q(9.0))), (zero, 0.1, 0.6));
+        assert!(e.points.len() <= 4, "{:?}", e.points);
+        // Over an envelope: back to it at the end.
+        write_take(
+            &mut p,
+            t,
+            ParamId::Volume,
+            false,
+            range(8.0, 9.0),
+            &[Point::new(q(0.0), 0.9), Point::new(q(1.0), 0.9)],
+            0.005,
+        );
+        let e = &p.track(t).unwrap().automation[&ParamId::Volume];
+        assert_eq!((e.value_at(q(7.9)), e.value_at(q(8.5)), e.value_at(q(9.0))), (0.6, 0.9, 0.6));
+        // A switch holds until the next point.
+        for (at, v) in [(2.0, 0.0), (6.0, 1.0)] {
+            write_take(&mut p, t, ParamId::TrackOn, true, range(at, at), &[Point::new(q(0.0), v)], 0.0);
+        }
+        let e = &p.track(t).unwrap().automation[&ParamId::TrackOn];
+        assert_eq!([1.0, 3.0, 5.9, 7.0].map(|t| e.value_at(q(t))), [1.0, 0.0, 0.0, 1.0]);
     }
 }

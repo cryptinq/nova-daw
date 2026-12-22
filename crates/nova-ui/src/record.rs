@@ -1,6 +1,7 @@
 //! Recording notes: the take in progress, step recording and Capture MIDI
 //! (`docs/spec/10-enregistrement.md`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nova_core::arrangement::{PlacementId, TrackId, TrackKind};
@@ -9,8 +10,8 @@ use nova_core::mixer::Monitor;
 use nova_core::notes::{Note, NoteId};
 use nova_core::project::{CountIn, Project, TickRange};
 use nova_core::record::{self, Recorded, Take};
-use nova_core::time::Ticks;
-use nova_engine::capture::{Log, Played};
+use nova_core::time::{TempoMap, Ticks};
+use nova_engine::capture::{Log, Pass, Played};
 use nova_engine::realtime::Command;
 
 use crate::app::Nova;
@@ -22,10 +23,14 @@ use crate::strings as s;
 const SILENCE: f64 = 4.0;
 /// The finest grid line: 1/64 notes and their triplets.
 const LINE: i64 = nova_core::time::PPQ / 48;
+/// A tempo change moves the song by less than this.
+const JOINT: i64 = nova_core::time::PPQ / 1_000;
 
 #[derive(Debug)]
 pub struct Recorder {
     log: Log,
+    /// The tempo maps given to the engine, by id.
+    tempos: HashMap<u32, TempoMap>,
     /// "Start Playback with Record" (a setting).
     pub starts_playback: bool,
     /// Tracks armed at some point of the take.
@@ -46,6 +51,7 @@ impl Default for Recorder {
     fn default() -> Self {
         Recorder {
             log: Log::default(),
+            tempos: HashMap::new(),
             starts_playback: true,
             tracks: Vec::new(),
             preview: None,
@@ -58,6 +64,20 @@ impl Default for Recorder {
 }
 
 impl Recorder {
+    /// The engine was given a plan.
+    pub(crate) fn sent(&mut self, id: u32, tempo: &TempoMap) {
+        self.tempos.entry(id).or_insert_with(|| tempo.clone());
+    }
+
+    fn tempo<'a>(&'a self, id: u32, p: &'a Project) -> &'a TempoMap {
+        self.tempos.get(&id).unwrap_or(&p.tempo)
+    }
+
+    /// A take is in progress.
+    pub fn is_on(&self) -> bool {
+        self.log.take.is_some()
+    }
+
     /// The document as heard and shown during a take.
     pub fn preview(&self) -> Option<&Arc<Project>> {
         self.preview.as_ref()
@@ -93,31 +113,53 @@ pub fn toggle(nova: &mut Nova, other: bool) {
     }
 }
 
+/// Song time at a clock of a pass that may be made of several parts.
+fn tick(r: &Recorder, p: &Project, parts: &[Pass], clock: i64) -> Ticks {
+    let part = parts.iter().find(|x| clock <= x.end()).or(parts.last());
+    let Some(x) = part else { return Ticks::ZERO };
+    r.tempo(x.tempo, p).ticks_at_seconds(((x.song + clock - x.clock) as f64 + 0.5) / f64::from(r.rate))
+}
+
 /// The takes of a track so far, in song time.
 fn takes(p: &Project, r: &Recorder, track: TrackId) -> Vec<Take> {
     let (a, b) = p.punch_range();
-    let at = |t: Ticks| p.tempo.sample_at(t, r.rate);
-    let passes = r.log.take_passes(r.now, a.map_or(0, at), b.map_or(i64::MAX, at));
-    let ticks = |sample: i64| p.tempo.ticks_at_seconds((sample as f64 + 0.5) / f64::from(r.rate));
-    let one = |i: usize| {
-        let pass = passes[i];
+    // Each pass, cut where the tempo changed.
+    let mut passes: Vec<(TickRange, Vec<Pass>)> = Vec::new();
+    for pass in r.log.take_passes(r.now) {
+        let tempo = r.tempo(pass.tempo, p);
+        let at = |t: Ticks| tempo.sample_at(t, r.rate);
+        let Some(pass) = pass.within(a.map_or(0, at), b.map_or(i64::MAX, at)) else { continue };
         // The ends that are known exactly stay exact.
-        let edge = |sample: i64| {
+        let edge = |clock: i64| {
+            let sample = pass.song + clock - pass.clock;
+            let near = tick(r, p, &[pass], clock);
             let known = [a, b, Some(p.loop_brace.start), Some(p.loop_brace.end()), Some(Ticks::ZERO)];
             // So does playback that started on a grid line, which is where songs usually start.
-            let line = Ticks((ticks(sample).0 + LINE / 2).div_euclid(LINE) * LINE);
-            let exact = known.into_iter().flatten().chain([line]).find(|t| at(*t) == sample);
-            exact.unwrap_or_else(|| ticks(sample))
+            let line = Ticks((near.0 + LINE / 2).div_euclid(LINE) * LINE);
+            known.into_iter().flatten().chain([line]).find(|t| at(*t) == sample).unwrap_or(near)
         };
-        let range = TickRange::new(edge(pass.song), edge(pass.song + pass.len));
-        let notes = r.log.notes_of(track, &passes, i).map(|(n, from, to)| {
-            let start = ticks(from).max(range.start);
-            let end = ticks(to).min(range.end()).max(start + Ticks(1));
+        let range = TickRange::new(edge(pass.clock), edge(pass.end()));
+        match passes.last_mut() {
+            Some((before, parts))
+                if parts.last().is_some_and(|l| l.end() == pass.clock)
+                    && (before.end().0 - range.start.0).abs() < JOINT =>
+            {
+                *before = TickRange::new(before.start, range.end());
+                parts.push(pass);
+            }
+            _ => passes.push((range, vec![pass])),
+        }
+    }
+    let one = |(i, (range, parts)): (usize, &(TickRange, Vec<Pass>))| {
+        let (from, to) = (parts[0].clock, parts[parts.len() - 1].end());
+        let notes = r.log.notes_of(track, from, to, i == 0).map(|(n, from, to)| {
+            let start = tick(r, p, parts, from).max(range.start);
+            let end = tick(r, p, parts, to).min(range.end()).max(start + Ticks(1));
             Note { release: n.release, ..Note::new(n.key, start, end - start, n.velocity) }
         });
-        Take { range, notes: notes.collect() }
+        Take { range: *range, notes: notes.collect() }
     };
-    (0..passes.len()).map(one).collect()
+    passes.iter().enumerate().map(one).collect()
 }
 
 fn write(p: &mut Project, r: &Recorder) -> Vec<Recorded> {
@@ -265,11 +307,16 @@ pub fn capture(nova: &mut Nova) {
     };
     let mut made = Vec::new();
     if nova.status.playing {
-        let at = |sample: i64| p.tempo.ticks_at_seconds((sample as f64 + 0.5) / rate);
+        let at = |clock: i64| {
+            let (song, tempo) = r.log.song_at(clock).filter(|s| s.0 >= 0)?;
+            Some(r.tempo(tempo, &p).ticks_at_seconds((song as f64 + 0.5) / rate))
+        };
         let notes_of = |t: TrackId| {
             let notes = phrase.iter().filter(|n| n.track == t).filter_map(|n| {
-                let song = r.log.song_at(n.on).filter(|s| *s >= 0)?;
-                let (a, b) = (at(song), at(song + off(n) - n.on));
+                let a = at(n.on)?;
+                // Held through a jump of the song, it lasts as long as it was held.
+                let held = Ticks::from_quarters((off(n) - n.on) as f64 / rate * p.tempo.bpm_at(a) / 60.0);
+                let b = at(off(n)).filter(|b| *b > a).unwrap_or(a + held);
                 Some(Note { release: n.release, ..Note::new(n.key, a, b - a, n.velocity) })
             });
             notes.collect::<Vec<_>>()

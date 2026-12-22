@@ -38,6 +38,8 @@ pub struct ClickPlan {
 pub struct RenderPlan {
     pub rate: u32,
     pub tempo: TempoMap,
+    /// Changes with the tempo map; zero for a plan made alone.
+    pub tempo_id: u32,
     pub meter: Meter,
     /// Loop range on the song timeline, in samples from tick 0, when the loop is on.
     pub loop_samples: Option<(i64, i64)>,
@@ -283,6 +285,7 @@ fn clip_event(
 struct Cache {
     /// What all events depend on.
     tempo: TempoMap,
+    tempo_id: u32,
     rate: u32,
     edge_fades: bool,
     tracks: HashMap<TrackId, (Vec<Placement>, TrackEvents)>,
@@ -362,12 +365,17 @@ impl PlanUpdate {
 #[derive(Debug, Default)]
 pub struct Compiler {
     cache: Cache,
+    tempo: Option<TempoMap>,
     /// What the engine runs once its queue is empty.
     current: Option<(Arc<RenderPlan>, Arc<GraphState>)>,
 }
 
 impl Compiler {
     pub fn compile(&mut self, project: &Project, rate: u32, library: &Library, opts: RenderOptions) -> PlanUpdate {
+        if self.tempo.as_ref() != Some(&project.tempo) {
+            self.tempo = Some(project.tempo.clone());
+            self.cache.tempo_id += 1;
+        }
         let plan = Arc::new(RenderPlan::compile_cached(project, rate, library, opts, &mut self.cache));
         let fits = self.current.as_ref().is_some_and(|(p, _)| p.graph.same_layout(&plan.graph));
         let state = (!fits).then(|| Arc::new(GraphState::new(&plan.graph)));
@@ -439,7 +447,17 @@ impl RenderPlan {
             cache.events(project, t, &tempo, rate, library, opts)
         });
         let meter = project.meter.clone();
-        RenderPlan { rate, tempo, meter, loop_samples, click, graph, overdub: project.overdub, punch }
+        RenderPlan {
+            rate,
+            tempo,
+            tempo_id: cache.tempo_id,
+            meter,
+            loop_samples,
+            click,
+            graph,
+            overdub: project.overdub,
+            punch,
+        }
     }
 
     /// Transport of a device that hears the song `late` samples behind the start of `chunk`.

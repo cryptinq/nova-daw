@@ -253,6 +253,7 @@ impl Nova {
         let update = self.compiler.compile(project, rate, &library, opts);
         if self.audio.send(Command::Plan(update.clone())) || self.audio.device().is_none() {
             self.compiler.sent(&update);
+            self.recorder.sent(update.plan.tempo_id, &update.plan.tempo);
             self.sent_revision = Some(self.history.revision());
             self.sent_rate = rate;
             self.sent_media = self.media.version();
