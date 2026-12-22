@@ -1457,6 +1457,7 @@ pub fn action(a: crate::keymap::Action) -> String {
         A::FullClipView => "Full-Size Clip View".to_owned(),
         A::MidiMap => MIDI_MAP_MODE.to_owned(),
         A::KeyMap => KEY_MAP_MODE.to_owned(),
+        A::ApplyTool => "Apply MIDI Tool".to_owned(),
         A::InfoView => "Show / Hide Info View".to_owned(),
         A::PlayStop => "Play / Stop".to_owned(),
         A::Continue => "Continue from Stop Point".to_owned(),
@@ -1693,6 +1694,59 @@ pub fn remote_button(b: nova_core::remote::Button) -> &'static str {
         B::SetLocator => SET_LOCATOR,
         B::NextLocator => NEXT_LOCATOR,
         B::Follow => FOLLOW,
+    }
+}
+
+pub const TAB_TRANSFORM: &str = "Transform";
+pub const TAB_GENERATE: &str = "Generate";
+pub const MIDI_TOOL: &str = "MIDI Tool";
+pub const AUTO_APPLY: &str = "Auto Apply";
+pub const AUTO_APPLY_TIP: &str = "Change the notes with each setting. Turned off, they come back as they were";
+pub const RESET_TOOL_TIP: &str = "The settings of this tool as they were at first";
+pub const ADD_CHORD: &str = "Add Chord";
+pub const DELETE_CHORD: &str = "Delete Chord";
+pub const CHORD: &str = "Chord";
+pub const CHORD_ROOT: &str = "Chord Root";
+pub const CHORD_INVERSION: &str = "Chord Inversion";
+pub const CHORD_LENGTH: &str = "Chord Duration";
+pub const CHORD_OFFSET: &str = "Chord Offset";
+
+pub fn chord_number(i: usize) -> String {
+    format!("Chord {}", i + 1)
+}
+
+pub fn bar_number(i: usize) -> String {
+    format!("Bar {}", i + 1)
+}
+
+pub fn part_state(level: f64) -> &'static str {
+    match level as u8 {
+        0 => "Gap",
+        1 => "Note",
+        2 => "Stretched note",
+        _ => "Stretched gap",
+    }
+}
+
+pub fn midi_tool(t: nova_core::note_gen::Tool) -> &'static str {
+    use nova_core::note_gen::Tool as T;
+    match t {
+        T::Arpeggiate => "Arpeggiate",
+        T::Chop => "Chop",
+        T::Connect => "Connect",
+        T::Glissando => "Glissando",
+        T::Lfo => "LFO",
+        T::Ornament => "Ornament",
+        T::Recombine => "Recombine",
+        T::Span => "Span",
+        T::Strum => "Strum",
+        T::TimeWarp => "Time Warp",
+        T::VelocityShaper => "Velocity Shaper",
+        T::Rhythm => "Rhythm",
+        T::Seed => "Seed",
+        T::Shape => "Shape",
+        T::Stacks => "Stacks",
+        T::Euclidean => "Euclidean",
     }
 }
 

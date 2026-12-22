@@ -140,6 +140,7 @@ pub enum Action {
     /// Held: the mouse draws a line that cuts notes.
     CutNotes,
     FitNotes,
+    ApplyTool,
     InvertSelection,
     Deselect,
     /// From the selected time to its notes and back.
@@ -380,6 +381,7 @@ pub fn default_table() -> Vec<Binding> {
         clip(Action::Split, CMD, Key::E),
         clip(Action::Consolidate, CMD, Key::J),
         clip(Action::FitNotes, CMD_ALT, Key::J),
+        clip(Action::ApplyTool, CMD, Key::Enter),
         clip(Action::SelectAll, CMD, Key::A),
         clip(Action::InvertSelection, CMD_SHIFT, Key::A),
         clip(Action::Deselect, NONE, Key::Escape),

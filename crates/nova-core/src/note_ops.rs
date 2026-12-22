@@ -12,11 +12,11 @@ pub const MIN_LEN: Ticks = Ticks::beat(128);
 
 /// A small generator, so that a given seed always gives the same result.
 #[derive(Debug)]
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
     /// From -1 to 1.
-    fn next(&mut self) -> f64 {
+    pub fn next(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut x = self.0;
         x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -26,11 +26,11 @@ impl Rng {
     }
 }
 
-fn scaled(t: Ticks, k: f64) -> Ticks {
+pub(crate) fn scaled(t: Ticks, k: f64) -> Ticks {
     Ticks((t.0 as f64 * k).round() as i64)
 }
 
-fn velocity(v: f64) -> u8 {
+pub(crate) fn velocity(v: f64) -> u8 {
     v.round().clamp(1.0, 127.0) as u8
 }
 

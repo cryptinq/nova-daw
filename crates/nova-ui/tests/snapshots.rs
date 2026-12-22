@@ -3954,3 +3954,63 @@ fn the_song_follows_a_midi_clock() {
     drop(h);
     results.unwrap();
 }
+
+#[test]
+fn midi_tools_change_and_make_notes() {
+    use nova_core::note_gen::Tool;
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = note_harness();
+    let choose = |h: &mut Harness<'static, Nova>, tool: Tool| {
+        click_on(h, "MIDI Tool");
+        click_on(h, nova_ui::strings::midi_tool(tool));
+    };
+    let first = note_shapes(&h);
+    click_on(&mut h, "Show Transform");
+    choose(&mut h, Tool::Recombine);
+    // Each setting starts from the notes there were.
+    click_on(&mut h, "Mirror of Recombine");
+    let mirrored = note_shapes(&h);
+    assert_ne!(mirrored, first);
+    click_on(&mut h, "Mirror of Recombine");
+    click_on(&mut h, "Rotation Steps of Recombine");
+    type_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(note_shapes(&h), first, "no rotation, no mirror");
+    h.state_mut().view.focus = nova_ui::keymap::Context::Clip;
+    click_on(&mut h, "Mirror of Recombine");
+    click_on(&mut h, "Auto Apply");
+    assert_eq!(note_shapes(&h), first, "the notes come back");
+    click_on(&mut h, "Mirror of Recombine");
+    click_on(&mut h, "Mirror of Recombine");
+    assert_eq!(note_shapes(&h), first, "until it is applied");
+    type_key(&mut h, egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert_ne!(note_shapes(&h), first);
+    click_on(&mut h, "Auto Apply");
+    choose(&mut h, Tool::Chop);
+    click_on(&mut h, "Bar 2 of Chop");
+    assert_named(&h);
+    results.add(h.try_snapshot("midi_tool_chop"));
+
+    let steps = h.state().history.revision();
+    click_on(&mut h, "Show Generate");
+    assert_eq!(h.state().history.revision(), steps, "nothing until something is set");
+    choose(&mut h, Tool::Stacks);
+    click_on(&mut h, "Add Chord");
+    let made = note_shapes(&h).len();
+    // With Alt, the keys of the editor give the root.
+    let at = note_pos(&h, 45, 0.0);
+    let keys = egui::pos2(h.state().notes.area.left() - 12.0, at.y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    drag(&mut h, keys, keys + egui::vec2(0.0, 0.5));
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(2);
+    assert!(note_shapes(&h).iter().any(|n| n.0 == 45 || n.0 == 49), "{:?}", note_shapes(&h));
+    assert!(note_shapes(&h).len() <= made + 1, "in the place of the last ones");
+    assert_named(&h);
+    results.add(h.try_snapshot("midi_tool_stacks"));
+    choose(&mut h, Tool::Shape);
+    click_on(&mut h, "Density of Shape");
+    type_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    results.add(h.try_snapshot("midi_tool_shape"));
+    drop(h);
+    results.unwrap();
+}

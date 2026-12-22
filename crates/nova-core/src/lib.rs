@@ -1,6 +1,7 @@
 //! Document, musical time, editing and undo history. No threads, no I/O.
 #![forbid(unsafe_code)]
 
+pub mod arp;
 pub mod arrangement;
 pub mod automation;
 pub mod clip_envelope;
@@ -15,6 +16,7 @@ pub mod midi;
 pub mod mixer;
 pub mod native;
 pub mod note_find;
+pub mod note_gen;
 pub mod note_ops;
 pub mod notes;
 pub mod plugin;

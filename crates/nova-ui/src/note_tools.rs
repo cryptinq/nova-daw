@@ -27,15 +27,19 @@ pub enum Tab {
     Notes,
     Quantize,
     Find,
+    Transform,
+    Generate,
 }
 
 impl Tab {
-    pub const ALL: [(Tab, &'static str); 5] = [
+    pub const ALL: [(Tab, &'static str); 7] = [
         (Tab::Clip, s::TAB_CLIP),
         (Tab::Envelopes, s::TAB_ENVELOPES),
         (Tab::Notes, s::TAB_NOTES),
         (Tab::Quantize, s::TAB_QUANTIZE),
         (Tab::Find, s::TAB_FIND),
+        (Tab::Transform, s::TAB_TRANSFORM),
+        (Tab::Generate, s::TAB_GENERATE),
     ];
 }
 
@@ -355,6 +359,7 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
             group(nova, &clips, &picks, on.then_some(GroupMode::PlayAll));
         }
         Action::Quantize => quantize(nova, &clips, &m),
+        Action::ApplyTool => crate::midi_tools::apply_again(nova, &clips),
         Action::QuantizeSettings => nova.notes.tools.tab = Tab::Quantize,
         Action::Reverse => tool(nova, s::UNDO_REVERSE, &clips, |m, ids, _| m.reverse(ids)),
         // Time in the clip; its markers stay where they are.
@@ -514,8 +519,8 @@ pub fn audio_quantization(nova: &Nova, bar: Ticks) -> (Option<Ticks>, f64) {
 
 pub fn tabs(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = theme::GRID / 2.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::splat(theme::GRID / 2.0);
         for (tab, text) in Tab::ALL {
             let on = nova.notes.tools.tab == tab;
             if small_toggle(ui, on, text, &s::show_tab(text), th.accent, &s::show_tab(text)).clicked() {
@@ -620,6 +625,8 @@ pub fn panel(nova: &mut Nova, ui: &mut Ui, clips: &[Shown]) {
                 }
             }
             Tab::Find => find(nova, ui, clips),
+            Tab::Transform => crate::midi_tools::panel(nova, ui, clips, false),
+            Tab::Generate => crate::midi_tools::panel(nova, ui, clips, true),
         }
     });
 }

@@ -214,6 +214,7 @@ pub struct NoteEditor {
     pub clipboard: (Vec<Note>, Ticks),
     pub zoom_back: Vec<(f32, f64, f32, f32)>,
     pub tools: crate::note_tools::Tools,
+    pub midi_tools: crate::midi_tools::MidiTools,
     shown: Vec<PlacementId>,
     drag: Option<Drag>,
     /// The grid area, as last drawn.
@@ -245,6 +246,7 @@ impl Default for NoteEditor {
             clipboard: (Vec::new(), Ticks::ZERO),
             zoom_back: Vec::new(),
             tools: Default::default(),
+            midi_tools: Default::default(),
             shown: Vec::new(),
             drag: None,
             area: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 200.0)),
@@ -735,6 +737,13 @@ fn keys_input(nova: &mut Nova, ui: &mut Ui, r: Rect, clips: &[Shown]) {
     let resp = ui.interact(r, ui.scope_id().with("note-keys"), Sense::click_and_drag());
     let Some(pos) = resp.interact_pointer_pos() else { return };
     let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+    if ui.input(|i| i.modifiers.alt) {
+        let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+        let (from, to) = (nova.notes.key_at(from.y), nova.notes.key_at(pos.y));
+        if crate::midi_tools::pick_key(nova, clips, from, to) {
+            return;
+        }
+    }
     if pressed && let Some(i) = active(nova, clips) {
         listen(nova, clips[i].id, nova.notes.key_at(pos.y), NEW_VELOCITY, None);
     }

@@ -25,6 +25,7 @@ pub mod live;
 pub mod load;
 pub mod media;
 pub mod midi_clip;
+pub mod midi_tools;
 pub mod missing;
 pub mod mixer_view;
 pub mod native_view;

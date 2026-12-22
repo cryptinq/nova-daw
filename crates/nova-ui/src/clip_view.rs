@@ -261,10 +261,12 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         let shown = crate::note_editor::clips(nova);
         crate::note_tools::tabs(nova, &mut child);
         if nova.notes.tools.tab == crate::note_tools::Tab::Clip {
-            properties(nova, &mut child, &p, &clips);
-            crate::note_tools::scale_row(nova, &mut child, &shown);
+            scrolled(&mut child, "clip-properties", |ui| {
+                properties(nova, ui, &p, &clips);
+                crate::note_tools::scale_row(nova, ui, &shown);
+            });
         } else if nova.notes.tools.tab == crate::note_tools::Tab::Envelopes {
-            crate::clip_envelope::panel(nova, &mut child);
+            scrolled(&mut child, "clip-envelopes", |ui| crate::clip_envelope::panel(nova, ui));
         } else {
             crate::note_tools::panel(nova, &mut child, &shown);
         }
@@ -280,8 +282,10 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         }
     });
     match nova.automation.clip.audio {
-        AudioTab::Clip => properties(nova, &mut child, &p, &clips),
-        AudioTab::Envelopes => crate::clip_envelope::panel(nova, &mut child),
+        AudioTab::Clip => scrolled(&mut child, "clip-properties", |ui| properties(nova, ui, &p, &clips)),
+        AudioTab::Envelopes => {
+            scrolled(&mut child, "clip-envelopes", |ui| crate::clip_envelope::panel(nova, ui));
+        }
         AudioTab::Quantize => crate::note_tools::audio_quantize(nova, &mut child),
     }
     crate::audio_panel::show(nova, &mut column(ui, sound), &p, &clips, &ids);
@@ -406,6 +410,10 @@ fn color_menu(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[Placemen
             }
         });
     });
+}
+
+fn scrolled(ui: &mut Ui, name: &str, body: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical().id_salt(name).auto_shrink([false, false]).show(ui, body);
 }
 
 pub(crate) fn row_label(ui: &mut Ui, text: &str) {
