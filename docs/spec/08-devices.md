@@ -9,7 +9,7 @@
 - Supprimer, couper, coller, dupliquer comme dans le reste de l'application. Un device désactivé ne consomme pas de CPU.
 - `Q`\* ouvre le hot-swap : le navigateur propose des remplaçants, chargés un à un sur place.
 - Comparaison A/B : deux états par device, avec copie de l'un vers l'autre.
-- Presets propres à Trame, plus un preset par défaut par device.
+- Presets propres à Nova, plus un preset par défaut par device.
 
 ## 2. Latence
 

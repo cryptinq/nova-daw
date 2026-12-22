@@ -24,7 +24,7 @@
 
 ## 4. Règles de warp à l'import
 
-- **Court ou long** : le manuel ne donne pas de seuil. Choix de Trame : long au-delà de 30 s, réglable.
+- **Court ou long** : le manuel ne donne pas de seuil. Choix de Nova : long au-delà de 30 s, réglable.
 - **Courts**, réglage « Auto » par défaut : un son isolé reste non warpé. Une boucle est supposée durer 1, 2, 4, 8 ou 16 mesures. Choisis la durée qui donne un tempo plausible, au plus près de celui du projet, et pose un marqueur au début et un à la fin.
 - Autres réglages : one-shot sans warp, one-shot warpé, boucle warpée.
 - **Longs**, auto-warp actif par défaut : suivi du tempo avec un marqueur au premier temps de chaque mesure. Si l'option est coupée, import sans warp.

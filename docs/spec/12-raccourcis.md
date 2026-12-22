@@ -17,7 +17,7 @@ Tout passe par une table `keymap` modifiable, avec un contexte par ligne. Sans p
 | Exporter\* | `Ctrl+Shift+R` | `Cmd+Shift+R` |
 | Réglages | `Ctrl+,` | `Cmd+,` |
 | Plein écran | `F11` | `Ctrl+Cmd+F` |
-| Palette de commandes (Trame) | `Ctrl+Shift+P` | `Cmd+Shift+P` |
+| Palette de commandes (Nova) | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 
 ## Affichage
 

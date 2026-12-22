@@ -31,7 +31,7 @@ Maintenir `A` ou `B` environ 500 ms active le mode le temps de l'appui. Un appui
 
 ## Vue Info et barre d'état
 
-La Vue Info décrit l'élément survolé, avec des textes écrits pour Trame. La barre d'état affiche la valeur du paramètre manipulé et les tâches de fond.
+La Vue Info décrit l'élément survolé, avec des textes écrits pour Nova. La barre d'état affiche la valeur du paramètre manipulé et les tâches de fond.
 
 ## Réglages
 

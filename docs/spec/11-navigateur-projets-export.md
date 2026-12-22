@@ -12,7 +12,7 @@
 
 ```
 Mon Morceau Project/
-├── Mon Morceau.trame
+├── Mon Morceau.nova
 ├── Backup/
 └── Samples/
     ├── Imported/

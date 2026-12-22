@@ -39,7 +39,7 @@ Critères :
 
 À lire : `spec/01`, `spec/02`.
 
-À livrer : callback audio, plan de rendu, carte de tempo, transport complet, métronome, vumètres, barre de contrôle, réglages audio, `trame-cli render`.
+À livrer : callback audio, plan de rendu, carte de tempo, transport complet, métronome, vumètres, barre de contrôle, réglages audio, `nova-cli render`.
 
 Critères :
 
@@ -82,7 +82,7 @@ Critères :
 
 Critères :
 
-- `trame-cli plugins --smoke` charge tous les plugins de référence, traite l'audio sans NaN et restaure l'état. Les exceptions sont listées avec leur cause.
+- `nova-cli plugins --smoke` charge tous les plugins de référence, traite l'audio sans NaN et restaure l'état. Les exceptions sont listées avec leur cause.
 - Un plugin qui plante pendant le scan est mis de côté sans toucher l'application.
 - Ouvrir et fermer 100 fois un éditeur pendant la lecture ne coupe pas le son (à la main sur macOS et Windows).
 - Un projet avec dix plugins se recharge à l'identique : rendu sous −120 dBFS d'écart pour les plugins déterministes.
