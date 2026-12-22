@@ -134,3 +134,18 @@ Lancement : `pw-jack cargo run --release -p nova-app`. Sélectionne une piste, `
 - [ ] **Racks.** `Ctrl+G` sur deux devices, ajoute une chaîne, mappe un réglage sur une macro, enregistre une variation. `Ctrl+Shift+G` défait le rack.
 - [ ] **Drum Rack.** Dépose plusieurs sons sur un pad vide : ils remplissent les suivants. Échange deux pads, puis réunis-les avec `Alt`. Mets les deux charlestons dans le même « Choke ». `D` passe du rack au pad.
 - [ ] **Tranches.** Clic droit sur une boucle de batterie, « Slice to New MIDI Track… ». Coupe l'original : le résultat sonne pareil. Déplace des notes.
+
+## Phase 10 : navigateur, projets, export
+
+Lancement : `pw-jack cargo run --release -p nova-app`. Le navigateur est à gauche, `Ctrl+Alt+B` l'affiche ou le cache.
+
+- [ ] **Dossier de samples.** « Add Folder… », choisis ton plus gros dossier. La fenêtre reste fluide pendant la lecture des fichiers. Ajoute et supprime un fichier depuis le système : la liste suit.
+- [ ] **Recherche.** `Ctrl+F`, tape deux mots, puis l'entonnoir pour les étiquettes. `↓` va aux résultats, `Entrée` charge.
+- [ ] **Pré-écoute.** Lance le morceau, clique des boucles : chacune part sur la mesure suivante et reste calée. « Raw » la joue tout de suite, à son tempo. Passe vite de l'une à l'autre : aucun clic. Clique dans la forme d'onde.
+- [ ] **Glisser.** Un son vers une piste, sous la dernière piste, sur un pad, dans un sampler. Un effet vers une piste. Un clip d'un autre projet, déplié dans la liste.
+- [ ] **Couleurs et étiquettes.** Touches `1` à `7` sur une sélection, `0` pour retirer. « Tag Editor » dans le menu à trois points.
+- [ ] **Presets et Hot-Swap.** Clic droit sur le titre d'un device, « Save to User Library… ». `Q`, puis `↓` et `Entrée` pour essayer les autres sur place. Refais-le avec un plugin.
+- [ ] **Save Default Clip.** Règle le warp et le gain d'un clip, enregistre ses réglages, dépose le même fichier ailleurs.
+- [ ] **Export.** Exporte Main en WAV 24 bits, réimporte-le sur une piste, inverse sa phase avec « Utility » : silence. Vérifie la mesure LUFS avec un autre outil.
+- [ ] **Projet.** Enregistre, « Collect All and Save », déplace le dossier, rouvre : rien ne manque. Renomme un sample utilisé : la barre d'état le signale, « Search Folder… » le retrouve.
+- [ ] **Geler.** `Ctrl+Alt+Shift+F` sur une piste lourde : la charge baisse. Déplace et coupe ses clips. Dégèle. `Ctrl+B` sur une sélection.

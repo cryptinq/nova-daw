@@ -14,7 +14,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 7 | Enregistrement et comping | fait |
 | 8 | Warp | fait |
 | 9 | Devices natifs et racks | fait |
-| 10 | Navigateur, projets, export | à faire |
+| 10 | Navigateur, projets, export | fait |
 | 11 | Finitions et distribution | à faire |
 
 Une phase est finie quand tous ses critères sont vérifiés par un test automatique, sauf mention « à la main ».
@@ -245,6 +245,14 @@ Critères :
 - « Collect All and Save » puis déplacement du dossier : aucun fichier manquant à l'ouverture.
 - Geler puis dégeler rend le document initial. Aplatir donne un rendu sous −120 dBFS d'écart.
 - L'export et la lecture enregistrée sont identiques, hors dither.
+
+État au 22/12/2026 (`decisions/0024` à `0027`) :
+
+- Recherche : 9 ms sur 50 000 fichiers (`fifty_thousand_files_are_searched_at_once`), moins de 23 ms par frappe avec l'affichage (`fifty_thousand_files_do_not_hold_the_window`, à lancer à la main).
+- Dossier déplacé : `a_project_has_its_folder_and_finds_its_files_again`.
+- Gel : document identique après dégel, aplati à −160 dB de l'original, bounce d'un groupe nul (`nova-io/tests/bounce.rs`). Export identique à la lecture au bit près (`nova-io/tests/export.rs`).
+- Navigateur : `the_browser_finds_and_loads`, `presets_clips_and_other_songs_come_from_the_browser`, `sounds_are_heard_before_they_are_loaded`, `plugins_are_sorted_by_maker_and_sounds_keep_their_settings`.
+- Reporté, absent de l'interface : dither POW-r et MP3 ; pré-écoute des clips MIDI et des presets ; presets `.fxp` dans le navigateur (ils se chargent depuis la carte du plugin) ; volume de pré-écoute sur Main.
 
 ## Phase 11 : finitions et distribution
 
