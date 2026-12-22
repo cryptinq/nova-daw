@@ -4,10 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use nova_core::arrangement::{DeviceId, TrackId};
+use nova_core::arrangement::{DeviceId, PlacementId, TrackId};
 use nova_core::history::History;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
+use nova_project::midi_file::{self, MidiFile};
 use serde_json::{Value, json};
 
 use crate::app::Nova;
@@ -203,4 +204,80 @@ pub fn save_to(nova: &mut Nova, path: &Path) {
         }
         Err(e) => nova.view.message = format!("{}: {e}", path.display()),
     }
+}
+
+const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
+
+pub fn is_midi(path: &Path) -> bool {
+    path.extension().is_some_and(|e| MIDI_EXTENSIONS.iter().any(|m| e.eq_ignore_ascii_case(m)))
+}
+
+/// Whether the song takes the tempo and the signatures of a MIDI file.
+pub fn ask_for_time() -> bool {
+    let answer = rfd::MessageDialog::new()
+        .set_title("Nova")
+        .set_description(s::IMPORT_TIME)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
+}
+
+/// Puts a MIDI file in the song at `at`, from track `first` down. `take_time` is asked only when
+/// the file would change the tempo or the signatures.
+pub fn import_midi(
+    nova: &mut Nova,
+    path: &Path,
+    first: Option<usize>,
+    at: Ticks,
+    take_time: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let error = |e: String| format!("{}: {e}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| error(e.to_string()))?;
+    let file = MidiFile::parse(&bytes).map_err(error)?;
+    if file.tracks.is_empty() {
+        return Err(error(s::NO_NOTES.to_owned()));
+    }
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let time = file.changes_time(nova.project(), at) && take_time();
+    let mut made = Vec::new();
+    nova.history.edit(s::UNDO_IMPORT_MIDI, |p| made = file.import(p, first, at, &name, time));
+    nova.arrange.selection = Selection::Clips(made);
+    Ok(())
+}
+
+/// "Import MIDI File…": at the insert marker, on the selected track.
+pub fn import_midi_dialog(nova: &mut Nova) {
+    let Some(path) = rfd::FileDialog::new().add_filter(s::MIDI_FILES, &MIDI_EXTENSIONS).pick_file() else { return };
+    let p = nova.project();
+    let first = nova.arrange.selection.tracks(p).first().and_then(|t| p.track_index(*t));
+    let at = nova.view.insert;
+    nova.view.message = import_midi(nova, &path, first, at, ask_for_time).err().unwrap_or_default();
+}
+
+/// The MIDI clip that is selected, alone.
+pub fn midi_clip(nova: &Nova) -> Option<PlacementId> {
+    let Selection::Clips(ids) = &nova.arrange.selection else { return None };
+    let [id] = ids[..] else { return None };
+    nova_core::edit::find(nova.project(), id)?.1.clip.midi().map(|_| id)
+}
+
+pub fn export_midi_dialog(nova: &mut Nova, id: PlacementId) {
+    let Some((_, clip)) = nova_core::edit::find(nova.project(), id) else { return };
+    let name = if clip.clip.name.is_empty() { s::UNTITLED } else { &clip.clip.name };
+    let name = format!("{}.mid", name.replace(['/', '\\'], "-"));
+    let dialog = rfd::FileDialog::new().add_filter(s::MIDI_FILES, &MIDI_EXTENSIONS).set_file_name(name);
+    let Some(mut path) = dialog.save_file() else { return };
+    if path.extension().is_none() {
+        path.set_extension("mid");
+    }
+    export_midi(nova, id, &path);
+}
+
+pub fn export_midi(nova: &mut Nova, id: PlacementId, path: &Path) {
+    let p = nova.project();
+    let Some(bytes) = nova_core::edit::find(p, id).and_then(|(_, c)| midi_file::export(p, c)) else { return };
+    nova.view.message = match std::fs::write(path, bytes) {
+        Ok(()) => s::saved(&path.display().to_string()),
+        Err(e) => format!("{}: {e}", path.display()),
+    };
 }

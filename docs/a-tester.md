@@ -69,3 +69,16 @@ Lancement : `pw-jack cargo run --release -p nova-app` (VST3), ou avec `--feature
 - [ ] **Presets et A/B.** Enregistre un `.vstpreset`, change des réglages, recharge-le. Compare avec A/B.
 - [ ] **Projet.** Enregistre, ferme, rouvre : même son. Renomme le dossier du plugin et rouvre : le device reste, marqué absent.
 - [ ] **macOS et Windows.** Ouvrir et fermer un éditeur 100 fois pendant la lecture ne coupe pas le son.
+
+## Phase 5 : MIDI
+
+Lancement : `pw-jack cargo run --release -p nova-app`. `Ctrl+Shift+T` crée une piste MIDI ; ajoutes-y un instrument VST3.
+
+- [ ] **Clavier de l'ordinateur.** `M`, puis `A` à `K` : l'instrument de la piste armée joue. `Z` et `X` changent d'octave. Change de fenêtre avec une touche tenue : la note s'arrête.
+- [ ] **Clavier MIDI.** Branche-le pendant que Nova tourne : il apparaît dans les réglages, onglet MIDI. Joue vite et tiens des accords : ni note bloquée, ni irrégularité.
+- [ ] **Éditeur de notes.** Double-clic sur un clip, dessine, déplace, étire, règle les vélocités. L'icône de casque fait entendre les notes touchées.
+- [ ] **Enregistrer à l'oreille.** Décompte d'une mesure, `F9`, joue sur le métronome : à la relecture, les notes tombent où tu les as entendues. À refaire à 128 et à 1 024 échantillons.
+- [ ] **Overdub en boucle.** Boucle de deux mesures, bouton `+`, ajoute des notes à chaque passe. Avec « Record Quantization », un premier `Ctrl+Z` retire la quantification, un second la prise.
+- [ ] **Pas à pas.** Piste armée, casque actif : tiens un accord et appuie sur `→`.
+- [ ] **Capture MIDI.** Projet vide, à l'arrêt, joue quatre mesures régulières puis `Ctrl+Shift+C` : le tempo trouvé doit être le tien.
+- [ ] **Fichiers `.mid`.** Dépose un fichier à plusieurs pistes. Clic droit sur un clip, « Export MIDI Clip… », et ouvre le résultat dans un autre logiciel.

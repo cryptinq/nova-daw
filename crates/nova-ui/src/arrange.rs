@@ -1238,7 +1238,22 @@ fn clip_menu(nova: &mut Nova, resp: &egui::Response) {
                 ui.close();
             }
         }
+        ui.separator();
+        import_item(nova, ui);
+        if let Some(id) = crate::files::midi_clip(nova)
+            && ui.button(s::EXPORT_MIDI).clicked()
+        {
+            ui.close();
+            crate::files::export_midi_dialog(nova, id);
+        }
     });
+}
+
+fn import_item(nova: &mut Nova, ui: &mut Ui) {
+    if ui.button(s::IMPORT_MIDI).clicked() {
+        ui.close();
+        crate::files::import_midi_dialog(nova);
+    }
 }
 
 fn headers_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
@@ -1503,6 +1518,8 @@ fn insert_menu(nova: &mut Nova, ui: &mut Ui) {
             ui.close();
         }
     }
+    ui.separator();
+    import_item(nova, ui);
 }
 
 /// Context menu of a track, in its header and in the Mixer.

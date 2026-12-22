@@ -4,6 +4,8 @@
 //! versions are migrated on load.
 #![forbid(unsafe_code)]
 
+pub mod midi_file;
+
 use std::io::Write;
 use std::path::Path;
 

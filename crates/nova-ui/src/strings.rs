@@ -121,6 +121,12 @@ pub const UNDO_DEACTIVATE: &str = "Activate/Deactivate Clips";
 pub const UNDO_REVERSE: &str = "Reverse";
 pub const UNDO_CONSOLIDATE: &str = "Consolidate";
 pub const UNDO_IMPORT: &str = "Import Audio";
+pub const UNDO_IMPORT_MIDI: &str = "Import MIDI File";
+pub const IMPORT_MIDI: &str = "Import MIDI File…";
+pub const EXPORT_MIDI: &str = "Export MIDI Clip…";
+pub const MIDI_FILES: &str = "MIDI File";
+pub const NO_NOTES: &str = "no notes in this file";
+pub const IMPORT_TIME: &str = "This MIDI file has its own tempo or time signatures. Use them in the song?";
 
 // Navigation: overview, locators, signature changes, Follow.
 pub const OVERVIEW: &str = "Overview: drag to scroll and zoom, double-click to show everything";

@@ -1445,3 +1445,39 @@ fn capture_midi_finds_the_tempo_of_an_empty_song() {
     assert_eq!((p.tracks[0].clips.len(), p.tempo.bpm), (1, bpm));
     assert_eq!(keys.iter().filter(|k| **k == 69).count(), 1, "{keys:?}");
 }
+
+#[test]
+fn a_midi_clip_goes_to_a_file_and_back() {
+    let mut h = playable();
+    let dir = std::env::temp_dir().join(format!("nova-midi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Bass.MID");
+    let n = h.state_mut();
+    n.history.edit("setup", |p| p.tempo.bpm = 97.0);
+    let clip = n.project().tracks[1].clips[0].clone();
+    nova_ui::files::export_midi(n, clip.id, &path);
+    n.history.edit("setup", |p| p.tempo.bpm = 120.0);
+    let tracks = n.project().tracks.len();
+    // On an audio track: a MIDI track is added.
+    nova_ui::files::import_midi(n, &path, Some(0), Ticks::quarters(4), || false).unwrap();
+    assert_eq!((n.project().tracks.len(), n.project().tempo.bpm), (tracks + 1, 120.0));
+    let id = nova_ui::files::midi_clip(n).unwrap();
+    let (_, new) = nova_core::edit::find(n.project(), id).unwrap();
+    assert_eq!((new.start, new.clip.name.as_str()), (Ticks::quarters(4), "Bass line"));
+    let mut played = nova_core::notes::Midi::new(clip.len);
+    played.write(Ticks::ZERO, clip.clip.midi().unwrap(), clip.len);
+    let of = |m: &nova_core::notes::Midi| {
+        m.notes.iter().filter(|n| n.on).map(|n| (n.key, n.start, n.len, n.velocity)).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&played), of(new.clip.midi().unwrap()));
+    n.history.undo();
+    assert_eq!(n.project().tracks.len(), tracks);
+    // The tempo is only asked for when it would change, and it is undone with the rest.
+    nova_ui::files::import_midi(n, &path, None, Ticks::ZERO, || true).unwrap();
+    assert_eq!(n.project().tempo.bpm, 97.0);
+    nova_ui::files::import_midi(n, &path, None, Ticks::ZERO, || panic!("nothing to ask")).unwrap();
+    std::fs::write(&path, b"not music").unwrap();
+    assert!(nova_ui::files::import_midi(n, &path, None, Ticks::ZERO, || true).is_err());
+    h.run_steps(3);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

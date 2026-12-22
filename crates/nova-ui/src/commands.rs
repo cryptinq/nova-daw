@@ -598,7 +598,12 @@ fn consolidate(nova: &mut Nova) -> Result<(), String> {
 pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<usize>, at: Ticks) {
     let mut assets = Vec::new();
     let mut errors = Vec::new();
+    let mut midi = Vec::new();
     for path in paths {
+        if crate::files::is_midi(path) {
+            midi.push(path);
+            continue;
+        }
         if !nova_io::decode::is_audio_file(path) {
             errors.push(format!("{}: {}", path.display(), s::NOT_AUDIO));
             continue;
@@ -624,6 +629,9 @@ pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<usize>, at
             }
         });
         nova.arrange.selection = Selection::Clips(placed);
+    }
+    for path in midi {
+        errors.extend(crate::files::import_midi(nova, path, first, at, crate::files::ask_for_time).err());
     }
     nova.view.message = errors.join("; ");
 }

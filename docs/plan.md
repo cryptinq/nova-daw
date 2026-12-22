@@ -9,7 +9,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 2 | Arrangement et clips audio | fait |
 | 3 | Mixer, routing, compensation de latence | fait |
 | 4 | Plugins VST3 et VST2 | fait |
-| 5 | MIDI | à faire |
+| 5 | MIDI | fait |
 | 6 | Automation | à faire |
 | 7 | Enregistrement et comping | à faire |
 | 8 | Warp | à faire |
@@ -85,7 +85,7 @@ Critères :
 - Éditions aléatoires (`nova-core`, `edit::tests`, 6 000 cas) : ni chevauchement ni lecture hors du fichier, annulation et rétablissement exacts, warp et étirement compris. Sauver, recharger, sauver : fichiers identiques (`nova-project`).
 - Budget d'image (`zoom_bench`, 3 000 clips, 2560 × 1440) : p95 4,97 ms pour 6 ms. La mesure était de 3,73 ms avant la vue d'ensemble et les locators : à surveiller en phase 3.
 - Interface : décisions `0005` à `0008`, captures `arrangement`, `navigation`, `clip_view`, `clip_view_warped`.
-- Reporté, absent de l'interface : boucle de clip (phase 5, modèle commun avec les clips MIDI) ; transposition, ajustement fin, haute qualité, analyse à l'import et réglages par défaut du fichier (phase 8) ; plein écran de la Vue Clip et palette de commandes (phase 11).
+- Reporté, absent de l'interface : boucle de clip audio (phase 8, avec le warp) ; transposition, ajustement fin, haute qualité, analyse à l'import et réglages par défaut du fichier (phase 8) ; plein écran de la Vue Clip et palette de commandes (phase 11).
 
 ## Phase 3 : mixer, routing, compensation de latence
 
@@ -141,6 +141,15 @@ Critères :
 - Aucune note bloquée après un stop, un saut, une suppression ou une désactivation.
 - Un clip de 10 000 notes reste fluide.
 - Importer puis exporter un `.mid` conserve notes, vélocités, tempo et signatures.
+
+État au 22/12/2026 :
+
+- Notes à l'échantillon près, passage de boucle compris, et aucune note bloquée (stop, saut, suppression, désactivation, changement de routing) : `nova-engine`, `offline::tests`.
+- Clip de 10 000 notes (`zoom_bench -- --notes`, budget 6 ms) : p95 4,7 à 4,9 ms à l'affichage, 6,9 ms quand toutes les notes sont transposées à chaque image. Ce cas extrême dépasse le budget. Arrangement seul : p95 4,08 ms.
+- `.mid` : aller-retour exact à 96, 120, 384, 480 et 960 ticks par noire (`nova-project`, `midi_file::tests`), et par l'interface (`a_midi_clip_goes_to_a_file_and_back`).
+- Enregistrement : prise, overdub en boucle, décompte, punch, quantification annulable seule, pas à pas, Capture MIDI. Testés de bout en bout dans l'interface, captures `recording` et `count_in`. Décisions `0013` et `0014`.
+- Compilation : `decisions/0015`, le terminal ne tombe plus avec elle.
+- Reporté, absent de l'interface : contrôleurs, pitch bend et pression, joués en direct mais ni enregistrés ni importés (phase 6, enveloppes de clip) ; passes gardées dans des take lanes (phase 7) ; Sync et Remote par port (phase 11) ; MIDI Tools (phase 11).
 
 ## Phase 6 : automation
 

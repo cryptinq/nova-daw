@@ -530,7 +530,7 @@ pub fn add_midi_clip(p: &mut Project, track: TrackId, range: TickRange) -> Optio
 }
 
 /// Places notes as a new clip of a MIDI track, over what was there.
-pub(crate) fn place_midi(p: &mut Project, track: TrackId, range: TickRange, midi: Midi, name: String) -> PlacementId {
+pub fn place_midi(p: &mut Project, track: TrackId, range: TickRange, midi: Midi, name: String) -> PlacementId {
     let color = p.track(track).map_or(0, |t| t.color);
     let clip = crate::record::midi_clip(color, midi, name);
     place(p, track, Placement { id: PlacementId(0), start: range.start, len: range.len, clip })
