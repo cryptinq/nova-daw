@@ -123,7 +123,7 @@ pub fn write(
         }
         Format::Aiff => {
             let mut w = BufWriter::new(File::create(path).map_err(|x| e(&x))?);
-            let head = aiff_header(data, bits, float).ok_or_else(|| e(&"too long for AIFF"))?;
+            let head = aiff_header(ch, data.rate, data.frames, bits, float).ok_or_else(|| e(&"too long for AIFF"))?;
             w.write_all(&head).map_err(|x| e(&x))?;
             for i in 0..data.frames {
                 if stop(i) {
@@ -167,17 +167,16 @@ pub fn write(
 }
 
 /// Everything before the samples. `None`: more than the format can count.
-fn aiff_header(data: &AudioData, bits: u16, float: bool) -> Option<Vec<u8>> {
-    let ch = data.channels.len();
-    let bytes = data.frames.checked_mul(ch * (bits / 8) as usize)?;
+pub(crate) fn aiff_header(ch: usize, rate: u32, frames: usize, bits: u16, float: bool) -> Option<Vec<u8>> {
+    let bytes = frames.checked_mul(ch * (bits / 8) as usize)?;
     let mut comm = Vec::new();
     comm.extend((ch as u16).to_be_bytes());
-    comm.extend(u32::try_from(data.frames).ok()?.to_be_bytes());
+    comm.extend(u32::try_from(frames).ok()?.to_be_bytes());
     comm.extend(bits.to_be_bytes());
     // The rate is an 80-bit floating point number.
-    let up = data.rate.leading_zeros();
+    let up = rate.leading_zeros();
     comm.extend((16_383 + 31 - up as u16).to_be_bytes());
-    comm.extend((u64::from(data.rate << up) << 32).to_be_bytes());
+    comm.extend((u64::from(rate << up) << 32).to_be_bytes());
     if float {
         // The name is a string: its length, then an even number of bytes in all.
         comm.extend(b"fl32");

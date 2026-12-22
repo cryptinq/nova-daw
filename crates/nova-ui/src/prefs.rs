@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nova_engine::auto_warp::Import;
-use nova_io::tape::Bits;
+use nova_io::tape::{Bits, Kind};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{AudioChoice, Nova};
@@ -80,6 +80,7 @@ pub struct Prefs {
     note_preview: bool,
     start_with_record: bool,
     bits: Bits,
+    record_as: Kind,
     import: Import,
     shortcuts: Vec<Change>,
     info: bool,
@@ -108,6 +109,7 @@ impl Default for Prefs {
             note_preview: false,
             start_with_record: true,
             bits: Bits::default(),
+            record_as: Kind::default(),
             import: Import::default(),
             shortcuts: Vec::new(),
             info: false,
@@ -143,6 +145,7 @@ impl Prefs {
             note_preview: nova.notes.preview,
             start_with_record: nova.recorder.starts_playback,
             bits: v.bits,
+            record_as: v.record_as,
             import: v.import,
             shortcuts: nova.keymap.changes(),
             info: v.info,
@@ -188,6 +191,7 @@ impl Prefs {
         v.chase_notes = self.chase_notes;
         v.auto_reset = self.auto_reset;
         v.bits = self.bits;
+        v.record_as = self.record_as;
         v.import = self.import;
         v.info = self.info;
         nova.remote.takeover = self.takeover;

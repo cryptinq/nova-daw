@@ -288,6 +288,7 @@ pub fn update(nova: &mut Nova) {
     let setup = Setup {
         dir: crate::commands::recorded_dir(nova),
         bits: nova.view.bits,
+        kind: nova.view.record_as,
         names: names.map(|t| (t.id, t.name.clone())).collect(),
     };
     let error = (nova.view.driver_error * nova.status.rate as f32 / 1e3).round() as i32;

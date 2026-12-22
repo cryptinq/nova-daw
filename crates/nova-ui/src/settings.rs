@@ -4,7 +4,7 @@ use egui::Grid;
 use nova_core::plugin::PluginFormat;
 use nova_io::audio::InputDevice;
 use nova_io::midi::Wanted;
-use nova_io::tape::Bits;
+use nova_io::tape::{Bits, Kind};
 use nova_plugins::catalog::Failure;
 
 use crate::app::{AudioChoice, DeviceCaps, Nova};
@@ -301,6 +301,17 @@ fn display_tab(nova: &mut Nova, ui: &mut egui::Ui) {
 fn record_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     let th = Theme::current(ui.ctx());
     ui.set_min_width(80.0 * theme::GRID);
+    ui.horizontal(|ui| {
+        let label = ui.label(s::FILE_TYPE).id;
+        let combo = egui::ComboBox::from_id_salt(s::FILE_TYPE)
+            .selected_text(s::take_type(nova.view.record_as))
+            .show_ui(ui, |ui| {
+                for k in Kind::ALL {
+                    ui.selectable_value(&mut nova.view.record_as, k, s::take_type(k));
+                }
+            });
+        let _ = combo.response.labelled_by(label);
+    });
     ui.horizontal(|ui| {
         let label = ui.label(s::BIT_DEPTH).id;
         let combo = egui::ComboBox::from_id_salt(s::BIT_DEPTH).selected_text(s::bits(nova.view.bits.count())).show_ui(

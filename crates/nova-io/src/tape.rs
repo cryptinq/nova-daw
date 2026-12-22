@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -23,7 +23,7 @@ const PRE_ROLL: i64 = 3;
 const HOLE_SECONDS: i64 = 1;
 /// Times per second the headers are written.
 const HEADERS: i64 = 4;
-/// A WAV file counts its bytes on 32 bits.
+/// WAV and AIFF files count their bytes on 32 bits.
 const MOST_BYTES: i64 = 4_000_000_000;
 /// Finest level of the peaks of a file being written.
 const LIVE_LEVEL: usize = 5;
@@ -49,11 +49,116 @@ impl Bits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Kind {
+    #[default]
+    Wav,
+    Aiff,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 2] = [Kind::Wav, Kind::Aiff];
+
+    fn extension(self) -> &'static str {
+        match self {
+            Kind::Wav => "wav",
+            Kind::Aiff => "aif",
+        }
+    }
+}
+
+/// What samples are written to.
+enum Sink {
+    Wav(hound::WavWriter<BufWriter<File>>),
+    Aiff { to: BufWriter<File>, rate: u32, channels: u16, bits: Bits, bytes: i64 },
+}
+
+fn failed(e: hound::Error) -> io::Error {
+    match e {
+        hound::Error::IoError(e) => e,
+        e => io::Error::other(e),
+    }
+}
+
+impl Sink {
+    fn new(kind: Kind, file: File, rate: u32, channels: u16, bits: Bits) -> io::Result<Sink> {
+        let to = BufWriter::new(file);
+        let mut sink = match kind {
+            Kind::Wav => {
+                let float = bits == Bits::Float32;
+                let spec = hound::WavSpec {
+                    channels,
+                    sample_rate: rate,
+                    bits_per_sample: bits.count(),
+                    sample_format: if float { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
+                };
+                Sink::Wav(hound::WavWriter::new(to, spec).map_err(failed)?)
+            }
+            Kind::Aiff => Sink::Aiff { to, rate, channels, bits, bytes: 0 },
+        };
+        sink.flush()?;
+        Ok(sink)
+    }
+
+    fn write(&mut self, x: f32, bits: Bits) -> io::Result<()> {
+        // What a converter of this depth gave comes back exactly. The casts clip.
+        let short = || (x * 32_768.0).round() as i16;
+        let whole = || ((x * 8_388_608.0).round() as i32).clamp(-8_388_608, 8_388_607);
+        match self {
+            Sink::Wav(w) => match bits {
+                Bits::Int16 => w.write_sample(short()),
+                Bits::Int24 => w.write_sample(whole()),
+                Bits::Float32 => w.write_sample(x),
+            }
+            .map_err(failed),
+            Sink::Aiff { to, bytes, .. } => {
+                *bytes += i64::from(bits.count() / 8);
+                match bits {
+                    Bits::Int16 => to.write_all(&short().to_be_bytes()),
+                    Bits::Int24 => to.write_all(&whole().to_be_bytes()[1..]),
+                    Bits::Float32 => to.write_all(&x.to_be_bytes()),
+                }
+            }
+        }
+    }
+
+    /// Everything so far, with a header that tells it.
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Sink::Wav(w) => w.flush().map_err(failed),
+            Sink::Aiff { to, rate, channels, bits, bytes } => {
+                let frame = i64::from(*channels) * i64::from(bits.count() / 8);
+                let (ch, frames) = (usize::from(*channels), (*bytes / frame) as usize);
+                let head = crate::encode::aiff_header(ch, *rate, frames, bits.count(), *bits == Bits::Float32);
+                to.seek(SeekFrom::Start(0))?;
+                to.write_all(&head.ok_or_else(|| io::Error::other("too long for AIFF"))?)?;
+                to.seek(SeekFrom::End(0))?;
+                to.flush()
+            }
+        }
+    }
+
+    fn close(mut self) -> io::Result<()> {
+        self.flush()?;
+        match self {
+            Sink::Wav(w) => w.finalize().map_err(failed),
+            Sink::Aiff { mut to, bytes, .. } => {
+                // Parts have an even length.
+                if bytes % 2 == 1 {
+                    to.write_all(&[0])?;
+                }
+                to.flush()
+            }
+        }
+    }
+}
+
 /// Where the next files go.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Setup {
     pub dir: PathBuf,
     pub bits: Bits,
+    pub kind: Kind,
     /// Names of the files, by track.
     pub names: HashMap<TrackId, String>,
 }
@@ -78,7 +183,7 @@ pub struct Reel {
 
 struct Open {
     reel: Reel,
-    wav: Option<hound::WavWriter<BufWriter<File>>>,
+    sink: Option<Sink>,
     bits: Bits,
     /// `[min, max, sum of squares]` of each block of frames.
     bins: Vec<[f32; 4]>,
@@ -94,41 +199,25 @@ impl Open {
         let clean: String =
             name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect();
         let channels = if mono { 1 } else { 2 };
-        let spec = hound::WavSpec {
-            channels,
-            sample_rate: rate,
-            bits_per_sample: setup.bits.count(),
-            sample_format: if setup.bits == Bits::Float32 {
-                hound::SampleFormat::Float
-            } else {
-                hound::SampleFormat::Int
-            },
-        };
         for n in 1.. {
-            let path = setup.dir.join(format!("{} {n:04}.wav", clean.trim()));
+            let path = setup.dir.join(format!("{} {n:04}.{}", clean.trim(), setup.kind.extension()));
             let file = match File::create_new(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 other => other.map_err(|e| error(&e))?,
             };
-            let mut wav = hound::WavWriter::new(BufWriter::new(file), spec).map_err(|e| error(&e))?;
-            wav.flush().map_err(|e| error(&e))?;
+            let sink = Sink::new(setup.kind, file, rate, channels, setup.bits).map_err(|e| error(&e))?;
             let peaks = Arc::default();
             let reel = Reel { track, path, rate, channels, clock, late, frames: 0, peaks, missing: 0, done: false };
-            return Ok(Open { reel, wav: Some(wav), bits: setup.bits, bins: Vec::new(), header: 0 });
+            return Ok(Open { reel, sink: Some(sink), bits: setup.bits, bins: Vec::new(), header: 0 });
         }
         Err(error(&"no free name"))
     }
 
-    fn write(&mut self, frame: [f32; 2]) -> Result<(), hound::Error> {
-        let Some(wav) = &mut self.wav else { return Ok(()) };
+    fn write(&mut self, frame: [f32; 2]) -> io::Result<()> {
+        let Some(sink) = &mut self.sink else { return Ok(()) };
         let channels = self.reel.channels as usize;
         for x in &frame[..channels] {
-            match self.bits {
-                // What a converter of this depth gave comes back exactly. The casts clip.
-                Bits::Int16 => wav.write_sample((x * 32_768.0).round() as i16)?,
-                Bits::Int24 => wav.write_sample(((x * 8_388_608.0).round() as i32).clamp(-8_388_608, 8_388_607))?,
-                Bits::Float32 => wav.write_sample(*x)?,
-            }
+            sink.write(*x, self.bits)?;
         }
         if self.reel.frames % LIVE_FRAMES == 0 {
             self.bins.push([f32::MAX, f32::MIN, 0.0, 0.0]);
@@ -141,14 +230,14 @@ impl Open {
         self.reel.frames += 1;
         if self.reel.frames - self.header >= i64::from(self.reel.rate) / HEADERS {
             self.header = self.reel.frames;
-            wav.flush()?;
+            sink.flush()?;
         }
         Ok(())
     }
 
-    fn close(&mut self) -> Result<(), hound::Error> {
+    fn close(&mut self) -> io::Result<()> {
         self.reel.done = true;
-        self.wav.take().map_or(Ok(()), hound::WavWriter::finalize)
+        self.sink.take().map_or(Ok(()), Sink::close)
     }
 
     fn bytes(&self) -> i64 {
@@ -295,7 +384,7 @@ impl Writer {
             }
             p.frames[first as usize..last as usize].iter().try_for_each(|x| f.write(*x))
         };
-        go().map_err(|e: hound::Error| format!("{}: {e}", f.reel.path.display()))
+        go().map_err(|e: io::Error| format!("{}: {e}", f.reel.path.display()))
     }
 }
 
@@ -361,7 +450,7 @@ mod tests {
     fn setup(name: &str, bits: Bits) -> Setup {
         let dir = std::env::temp_dir().join(format!("nova-tape-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Setup { dir, bits, names: [(T, "1-Audio/L".to_owned())].into() }
+        Setup { dir, bits, kind: Kind::Wav, names: [(T, "1-Audio/L".to_owned())].into() }
     }
 
     fn sound(clock: i64, late: i64) -> Packet {
@@ -382,8 +471,9 @@ mod tests {
 
     #[test]
     fn a_take_has_its_first_and_its_last_sample() {
-        for bits in Bits::ALL {
-            let mut w = Writer { setup: setup(&format!("ends{}", bits.count()), bits), ..Writer::new(48_000) };
+        for (bits, kind) in Bits::ALL.into_iter().flat_map(|b| Kind::ALL.map(|k| (b, k))) {
+            let setup = Setup { kind, ..setup(&format!("ends{}{kind:?}", bits.count()), bits) };
+            let mut w = Writer { setup, ..Writer::new(48_000) };
             feed(&mut w, 0, 12_800, 300);
             // Seen late: the take began at 10 000, heard 300 samples behind.
             w.push(&Packet::new(10_000, Packed::Record(true)));
@@ -393,7 +483,7 @@ mod tests {
             feed(&mut w, 25_600, 25_728, 300);
             assert_eq!(w.ended(), Some(20_000));
             let r = &w.reels()[0];
-            assert!(r.done && r.missing == 0 && r.path.ends_with("1-Audio-L 0001.wav"));
+            assert!(r.done && r.missing == 0 && r.path.ends_with(format!("1-Audio-L 0001.{}", kind.extension())));
             assert_eq!((r.clock, r.late), (10_300, 300));
             assert!(r.frames >= 10_000);
             let d = crate::decode::decode(&r.path).unwrap();

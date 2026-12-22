@@ -85,6 +85,25 @@ pub const UNDO_RENAME_TAKE: &str = "Rename Take Lane";
 pub const UNDO_MOVE_TAKES: &str = "Move Take Lane";
 pub const UNDO_COMP: &str = "Comp Takes";
 pub const TAB_RECORD: &str = "Record & Warp";
+pub const FILE_TYPE: &str = "File Type";
+
+pub fn take_type(k: nova_io::tape::Kind) -> &'static str {
+    match k {
+        nova_io::tape::Kind::Wav => "WAV",
+        nova_io::tape::Kind::Aiff => "AIFF",
+    }
+}
+
+/// What a screen reader says of a clip.
+pub fn clip_read(name: &str, track: &str, at: nova_core::time::BarBeat, len: [i64; 3]) -> String {
+    format!("Clip {name}, track {track}, at {at}, length {}.{}.{}", len[0], len[1], len[2])
+}
+
+/// What a screen reader says of a note.
+pub fn note_read(key: u8, at: nova_core::time::BarBeat, velocity: u8) -> String {
+    format!("Note {}, at {at}, velocity {velocity}", key_name(key))
+}
+
 pub const BIT_DEPTH: &str = "Bit Depth";
 pub const RECORDED_IN: &str = "Recordings go to";
 pub const RESAMPLING: &str = "Resampling";
@@ -1254,7 +1273,6 @@ pub const CONVERT_TO_MONO: &str = "Convert to Mono";
 pub const NORMALIZE_EXPORT: &str = "Normalize";
 pub const EXPORT_RATE: &str = "Export Sample Rate";
 pub const EXPORT_DEPTH: &str = "Export Bit Depth";
-pub const FILE_TYPE: &str = "File Type";
 pub const DITHER: &str = "Dither";
 
 pub fn hertz(rate: u32) -> String {

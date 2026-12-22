@@ -749,6 +749,8 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     let origin = resp.drag_started().then(|| ui.input(|i| i.pointer.press_origin())).flatten();
     let hover = origin.or(resp.hover_pos());
     let mut hovered_clip: Option<(PlacementId, Rect)> = None;
+    let read_aloud = crate::widgets::read_aloud(ui);
+    let mut heard = Vec::new();
     let mut used = Vec::new();
     for t in project.tracks.iter().filter(|t| st.shows_takes(t.id) && !t.lanes.is_empty()) {
         used.extend(comp::used(&project, t.id));
@@ -780,6 +782,12 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
                 let gpu_out = gpu.as_deref().map(|u| (&mut instances, u, lanes));
                 draw_clip(nova, &painter, &project, c, cr, selected, h, gpu_out);
             }
+            if read_aloud && take.is_none() {
+                let sig = project.meter.signature_at(c.start);
+                let len = crate::control_bar::length_parts(c.len, sig);
+                let name = s::clip_read(&c.clip.name, &track.name, project.meter.to_bar_beat(c.start), len);
+                heard.push((c.id, cr.intersect(lanes), name, selected));
+            }
             if hover.is_some_and(|p| cr.contains(p)) {
                 hovered_clip = Some((c.id, cr));
             }
@@ -792,6 +800,11 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
         let cb =
             crate::wave_gpu::WaveCallback { instances, canvas_px: [lanes.width() * ppp, lanes.height() * ppp], upload };
         painter.set(slot, egui_wgpu::Callback::new_paint_callback(lanes, cb));
+    }
+    for (id, rect, name, selected) in heard {
+        if crate::widgets::drawn_item(ui, ui.scope_id().with(("clip", id)), rect, name, selected) {
+            nova.arrange.selection = Selection::Clips(vec![id]);
+        }
     }
     // Fade handles of the hovered clip.
     if let Some((id, cr)) = hovered_clip

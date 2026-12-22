@@ -24,6 +24,7 @@ usage:
   nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N] [--no-edge-fades]
   nova-cli import PROJECT AUDIO_FILE [--bar N]
   nova-cli audio-stress [--cycles N]
+  nova-cli audio-soak [--minutes N] [--buffer N]
   nova-cli audio-loopback [--rate HZ] [--wait SECONDS]
   nova-cli engine-bench [--tracks N] [--block FRAMES] [--mode N] [--cut BEATS]
   nova-cli plugins [--folder DIR] [--rescan] [--only NAME] [--smoke [--min N]] [--reload] [--editors [--cycles N]]";
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         Some("render") if args.len() >= 3 => render(&args[1], &args[2], &args[3..]),
         Some("import") if args.len() >= 3 => import(&args[1], &args[2], &args[3..]),
         Some("audio-stress") => audio_stress(&args[1..]),
+        Some("audio-soak") => audio_soak(&args[1..]),
         Some("audio-loopback") => audio_loopback(&args[1..]),
         Some("engine-bench") => engine_bench(&args[1..]),
         Some("plugins") => plugins::run(&args[1..]),
@@ -202,6 +204,128 @@ fn audio_stress(args: &[String]) -> Result<(), String> {
     }
     println!("{cycles} reopenings without a crash, transport kept its position");
     Ok(())
+}
+
+/// Forty warped tracks, sixteen instruments that play all the time, effects on every one, two
+/// returns and envelopes that move.
+fn big_song(rate: u32) -> (Project, nova_engine::plan::Library) {
+    use nova_core::arrangement::{Asset, DeviceKind, TrackKind};
+    use nova_core::automation::{Envelope, ParamId, Point};
+    use nova_core::edit;
+    use nova_core::native::{Model, Native};
+    use nova_core::notes::Note;
+    use nova_core::project::TickRange;
+    use nova_core::warp::WarpMode;
+    use nova_engine::audio_data::AudioData;
+    use std::sync::Arc;
+
+    let bars = 64;
+    let mut p = Project::default();
+    let mut lib = nova_engine::plan::Library { rate, ..Default::default() };
+    let frames = rate as usize * 16;
+    let hit = rate as usize / 4;
+    let sound: Vec<f32> = (0..frames)
+        .map(|i| (i as f32 * 0.03).sin() * 0.05 * (-((i % hit) as f32) / (hit as f32 / 6.0)).exp())
+        .collect();
+    let data = Arc::new(AudioData { rate, frames, channels: vec![sound] });
+    let sounds = Arc::new(nova_dsp::analysis::Analysis::build(&data.channels, rate));
+    let device = |p: &mut Project, t, m| {
+        edit::insert_device(p, t, usize::MAX, DeviceKind::Native(Box::new(Native::new(m))));
+    };
+    let returns: Vec<_> = (0..2).filter_map(|_| edit::add_return(&mut p)).collect();
+    for (r, m) in returns.iter().zip([Model::Reverb, Model::Delay]) {
+        device(&mut p, *r, m);
+    }
+    for k in 0..56 {
+        let audio = k < 40;
+        let t = edit::add_track(&mut p, if audio { TrackKind::Audio } else { TrackKind::Midi }, None);
+        if audio {
+            let mode = [WarpMode::Beats, WarpMode::Tones, WarpMode::Complex, WarpMode::RePitch][k % 4];
+            for i in 0..bars / 8 {
+                let asset = Asset { path: "soak".into(), rate, channels: 1, frames: frames as i64 };
+                let at = Ticks::quarters(i * 32);
+                if let Some(id) = edit::import_audio(&mut p, t, asset, at, "soak") {
+                    let map = edit::song_map(&p, id);
+                    edit::set_warp(&mut p, id, map, mode);
+                }
+            }
+        } else {
+            device(&mut p, t, Model::Synth);
+            let range = TickRange { start: Ticks::ZERO, len: Ticks::quarters(bars * 4) };
+            if let Some(c) = edit::add_midi_clip(&mut p, t, range) {
+                let step = Ticks::beat(16);
+                let note = |i: i64| Note::new(40 + ((i * 7 + k as i64) % 36) as u8, Ticks(step.0 * i), step, 90);
+                edit::edit_midi(&mut p, c, |m| m.put((0..bars * 16).map(note)));
+            }
+        }
+        device(&mut p, t, Model::Eq);
+        device(&mut p, t, Model::Compressor);
+        if let Some(t) = edit::track_mut(&mut p, t) {
+            t.mixer.volume_db = -20.0;
+            returns.iter().for_each(|r| {
+                t.mixer.sends.insert(*r, -12.0);
+            });
+            let points = (0..bars * 2).map(|i| Point::new(Ticks::quarters(i * 2), 0.3 + 0.3 * (i % 2) as f64));
+            t.automation.insert(ParamId::Pan, Envelope::new(points.collect(), false));
+        }
+    }
+    p.tempo.bpm = 123.0;
+    (p.loop_on, p.loop_brace) = (true, TickRange { start: Ticks::ZERO, len: Ticks::quarters(bars * 4) });
+    // Heard by nobody, worked out all the same.
+    std::sync::Arc::make_mut(&mut p.main).mixer.volume_db = f32::NEG_INFINITY;
+    lib.analysis.extend(p.assets.keys().map(|id| (*id, sounds.clone())));
+    lib.files.extend(p.assets.keys().map(|id| (*id, data.clone())));
+    (p, lib)
+}
+
+/// Plays a big song on the real device, silently, and counts what goes wrong.
+fn audio_soak(args: &[String]) -> Result<(), String> {
+    use nova_engine::plan::{PlanUpdate, RenderOptions, RenderPlan};
+    use nova_engine::realtime::{Command, engine};
+    use nova_io::audio::{self, AudioSettings};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+
+    let minutes = opt::<u64>(args, "--minutes")?.unwrap_or(60);
+    let settings = AudioSettings { buffer: Some(opt(args, "--buffer")?.unwrap_or(512)), ..Default::default() };
+    let mut slot = None;
+    let out = audio::open(&settings, |rate| {
+        let (p, lib) = big_song(rate);
+        let (eng, h) = engine(PlanUpdate::fresh(RenderPlan::compile_with(&p, rate, &lib, RenderOptions::default())));
+        slot = Some(h);
+        eng
+    })?;
+    let mut h = slot.ok_or("engine not created")?;
+    std::thread::sleep(Duration::from_secs(1));
+    h.send(Command::Play(Ticks::ZERO));
+    std::thread::sleep(Duration::from_secs(1));
+    let before = out.xruns.load(Relaxed);
+    let (start, clock) = (Instant::now(), h.status().clock);
+    println!("{} at {} Hz, blocks of {}, {minutes} min", out.device, out.rate, out.frames.load(Relaxed));
+    let mut most = 0;
+    for m in 1..=minutes {
+        let (mut top, mut sum, mut n) = (0, 0u64, 0u64);
+        while start.elapsed() < Duration::from_secs(m * 60) {
+            std::thread::sleep(Duration::from_millis(5));
+            let load = out.load.load(Relaxed);
+            (top, sum, n) = (load.max(top), sum + u64::from(load), n + 1);
+            h.collect();
+        }
+        most = most.max(top);
+        let st = h.status();
+        // Samples played, against the clock on the wall.
+        let due = start.elapsed().as_secs_f64() * f64::from(out.rate);
+        let late = (due - (st.clock - clock) as f64) / f64::from(out.rate) * 1e3;
+        let xruns = out.xruns.load(Relaxed) - before;
+        let mean = sum as f64 / n.max(1) as f64 / 10.0;
+        println!("{m:>3} min: load {mean:.1} %, {:.1} % at most, {xruns} dropouts, {late:+.1} ms", top as f64 / 10.0);
+        if !st.playing || out.failed.load(Relaxed) {
+            return Err("the audio stopped".into());
+        }
+    }
+    let xruns = out.xruns.load(Relaxed) - before;
+    println!("{minutes} min, {xruns} dropouts, load {:.1} % at most", most as f64 / 10.0);
+    if xruns > 0 { Err(format!("{xruns} dropouts")) } else { Ok(()) }
 }
 
 /// Plays a click, records it with the real streams and tells where it lands.

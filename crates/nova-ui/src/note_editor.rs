@@ -508,6 +508,9 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     crate::clip_envelope::draw(nova, ui, grid);
     draw_keys(nova, ui, Rect::from_min_max(pos2(body.left(), grid.top()), grid.left_bottom()), &clips);
     draw_handles(nova, ui, handles, &clips);
+    if crate::widgets::read_aloud(ui) {
+        tell_notes(nova, ui, grid, &clips, &m);
+    }
     for (lane, r) in lane_rects {
         draw_lane(nova, ui, r, body.left(), lane, &clips);
     }
@@ -1478,6 +1481,29 @@ fn draw_braces(nova: &Nova, ui: &Ui, r: Rect, clips: &[Shown]) {
         if active && ed.brace {
             p.rect_stroke(bar, 2.0, Stroke::new(1.0, th.accent), egui::StrokeKind::Inside);
         }
+    }
+}
+
+/// The notes in view, for screen readers.
+fn tell_notes(nova: &mut Nova, ui: &Ui, r: Rect, clips: &[Shown], m: &Meter) {
+    let ed = &nova.notes;
+    let mut chosen = None;
+    let all = clips.iter().flat_map(|c| c.midi.notes.iter().filter(|n| visible(c, n)).map(move |n| (c, n)));
+    let shown = all.filter_map(|(c, n)| {
+        let y = ed.y_of(ed.row_of(n.key)?);
+        let x = ed.x_of(c.origin + n.start)..=ed.x_of(c.origin + n.end());
+        let rect = Rect::from_x_y_ranges(x, y..=y + ed.key_height).intersect(r);
+        rect.is_positive().then_some((c, n, rect))
+    });
+    for (c, n, rect) in shown.take(MAX_NAMED) {
+        let pick = (c.id, n.id);
+        let name = s::note_read(n.key, m.to_bar_beat(c.origin + n.start), n.velocity);
+        if crate::widgets::drawn_item(ui, ui.scope_id().with(("note", pick)), rect, name, ed.picks.contains(&pick)) {
+            chosen = Some(pick);
+        }
+    }
+    if let Some(pick) = chosen {
+        nova.notes.picks = [pick].into_iter().collect();
     }
 }
 

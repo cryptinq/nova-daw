@@ -154,6 +154,7 @@ pub struct ViewState {
     pub to_warp: Vec<nova_core::arrangement::PlacementId>,
     /// Bit depth of the recorded files.
     pub bits: Bits,
+    pub record_as: nova_io::tape::Kind,
     /// "Driver Error Compensation", in milliseconds.
     pub driver_error: f32,
     /// The Info View is shown.
@@ -188,6 +189,7 @@ impl Default for ViewState {
             import: Default::default(),
             to_warp: Vec::new(),
             bits: Bits::default(),
+            record_as: Default::default(),
             driver_error: 0.0,
             display: Default::default(),
             info: false,

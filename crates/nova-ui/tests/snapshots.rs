@@ -4154,3 +4154,35 @@ fn linked_tracks_are_edited_together() {
     drop(h);
     results.unwrap();
 }
+
+/// Clips and notes are drawn by hand: a screen reader finds them all the same, and selects them.
+#[test]
+fn a_screen_reader_finds_clips_and_notes() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    let mut h = note_harness();
+    assert_named(&h);
+    let ask = |h: &mut Harness<'static, Nova>, start: &str| {
+        let found: Vec<_> = h
+            .root()
+            .children_recursive()
+            .filter(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with(start)))
+            .map(|n| (n.accesskit_node().locate().0, n.accesskit_node().label().unwrap_or_default()))
+            .collect();
+        assert!(!found.is_empty(), "nothing called {start}");
+        let request =
+            ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: found[0].0, data: None };
+        h.event(egui::Event::AccessKitActionRequest(request));
+        h.run();
+        found[0].1.clone()
+    };
+    h.state_mut().notes.picks.clear();
+    h.run();
+    let note = ask(&mut h, "Note C");
+    assert!(note.contains(" at ") && note.contains("velocity "), "{note}");
+    assert_eq!(h.state().notes.picks.len(), 1);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::None;
+    h.run();
+    let clip = ask(&mut h, "Clip ");
+    assert!(clip.contains("track ") && clip.contains(" at ") && clip.contains("length "), "{clip}");
+    assert!(matches!(&h.state().arrange.selection, nova_ui::arrange::Selection::Clips(v) if v.len() == 1));
+}

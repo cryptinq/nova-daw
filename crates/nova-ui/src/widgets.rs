@@ -1,6 +1,6 @@
 //! Basic controls (`docs/spec/01-fenetre.md`, « Champs et potentiomètres »).
 
-use egui::{Align2, Response, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2};
+use egui::{Align2, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2};
 
 use crate::theme::{self, Theme};
 
@@ -616,4 +616,22 @@ pub fn menu_button(ui: &mut Ui, text: &str, name: &str, width: f32, menu: impl F
     crate::info::control(&r, name, text);
     egui::Popup::menu(&r).show(menu);
     r.on_hover_text(format!("{name}: {text}"));
+}
+
+/// Whether something reads the window aloud: only then is what is drawn by hand told too.
+pub fn read_aloud(ui: &Ui) -> bool {
+    ui.ctx().accesskit_node_builder(ui.scope_id(), |_| ()).is_some()
+}
+
+/// Gives a name to something drawn by hand, which the mouse reaches through what is around it.
+/// True when a screen reader asks to select it.
+pub fn drawn_item(ui: &Ui, id: egui::Id, rect: Rect, name: String, selected: bool) -> bool {
+    use egui::accesskit::{Action, Role};
+    let r = ui.interact(rect, id, Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::labeled(Role::ListBoxOption, true, &name));
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_selected(selected);
+        n.add_action(Action::Click);
+    });
+    ui.input(|i| i.has_accesskit_action_request(id, Action::Click))
 }
