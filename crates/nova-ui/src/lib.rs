@@ -19,6 +19,7 @@ pub mod drops;
 pub mod export;
 pub mod files;
 pub mod grid;
+pub mod grooves;
 pub mod info;
 pub mod keymap;
 pub mod live;

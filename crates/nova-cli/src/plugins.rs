@@ -245,6 +245,7 @@ impl Feed {
             let block = Block {
                 sound: None,
                 scale: Default::default(),
+                groove: 1.0,
                 side: None,
                 transport,
                 events: &notes,

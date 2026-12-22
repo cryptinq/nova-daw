@@ -707,6 +707,7 @@ pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: T
         envelopes: Default::default(),
         frozen: None,
         rendered: None,
+        groove: None,
     };
     Some(Placement { id: PlacementId(0), start, len: end - start, clip: Arc::new(clip) })
 }

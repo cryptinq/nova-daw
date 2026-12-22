@@ -606,6 +606,8 @@ pub struct Block<'a> {
     pub transport: Transport,
     /// Scale of the clip that plays, or else of the set.
     pub scale: nova_core::scale::Scale,
+    /// Global amount of the grooves.
+    pub groove: f64,
     /// Notes and controllers for this block, in order.
     pub events: &'a [MidiEvent],
     /// The device was off until now: notes it may still hold must end.

@@ -41,10 +41,20 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     if let Some(id) = nova.browser.swap {
         swap_line(nova, ui, id);
     }
+    if nova.grooves.swap.is_some() {
+        groove_swap_line(nova, ui);
+    }
     if nova.browser.filters {
         filters(nova, ui);
     }
-    let left = ui.available_rect_before_wrap();
+    let mut left = ui.available_rect_before_wrap();
+    nova.grooves.area = None;
+    if nova.grooves.open {
+        let height = crate::grooves::height(nova).min(left.height() / 2.0);
+        let pool = Rect::from_min_max(pos2(left.left(), left.bottom() - height), left.max);
+        ui.scope_builder(UiBuilder::new().max_rect(pool), |ui| crate::grooves::pool(nova, ui));
+        left.max.y = pool.top() - theme::GRID;
+    }
     let foot = theme::CONTROL_HEIGHT + WAVE + 2.0 * theme::GRID;
     let foot = Rect::from_min_max(pos2(left.left(), left.bottom() - foot), left.max);
     let middle = Rect::from_min_max(left.min, pos2(left.right(), foot.top() - GAP));
@@ -167,6 +177,18 @@ fn swap_line(nova: &mut Nova, ui: &mut Ui, id: nova_core::arrangement::DeviceId)
     });
 }
 
+fn groove_swap_line(nova: &mut Nova, ui: &mut Ui) {
+    let th = Theme::current(ui.ctx());
+    ui.horizontal(|ui| {
+        if widgets::icon_button(ui, icon::X, s::STOP_SWAPPING, None, s::STOP_SWAPPING).clicked() {
+            nova.grooves.swap = None;
+        }
+        let id = nova.grooves.swap.as_ref().and_then(|w| w.groove);
+        let now = id.and_then(|g| nova_core::groove::find(nova.project(), g)).map_or(s::GROOVE, |g| &g.name);
+        ui.add(egui::Label::new(egui::RichText::new(s::swapping(now)).color(th.accent)).truncate());
+    });
+}
+
 /// A tag that is turned on and off.
 fn chip(ui: &mut Ui, on: bool, tag: &str, what: &str) -> bool {
     let name = tag.split_once('/').map_or(tag, |t| t.1);
@@ -262,6 +284,7 @@ fn kind_icon(k: Kind) -> &'static str {
         Kind::Sample => icon::WAVEFORM,
         Kind::Midi => icon::MUSIC_NOTE,
         Kind::Project => icon::STACK,
+        Kind::Groove => icon::METRONOME,
     }
 }
 
@@ -690,6 +713,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
     let title = match &what {
         Naming::Preset(..) => s::SAVE_PRESET_AS,
         Naming::Clip(..) => s::SAVE_CLIP_AS,
+        Naming::Groove(..) => s::SAVE_GROOVE_AS,
         Naming::Label(_) => s::ADD_LABEL,
         Naming::Color(..) => s::RENAME_COLLECTION,
     };
@@ -699,7 +723,11 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         let first = egui::Id::unique("browser-name-asked");
         let any = matches!(what, Naming::Color(..));
         let name = match &mut what {
-            Naming::Preset(_, n) | Naming::Clip(_, n) | Naming::Label(n) | Naming::Color(_, n) => n,
+            Naming::Preset(_, n)
+            | Naming::Clip(_, n)
+            | Naming::Groove(_, n)
+            | Naming::Label(n)
+            | Naming::Color(_, n) => n,
         };
         let field = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY)).labelled_by(label);
         if ui.data_mut(|d| !std::mem::replace(d.get_temp_mut_or_default::<bool>(first), true)) {

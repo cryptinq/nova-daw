@@ -101,6 +101,7 @@ fn sound(name: String, color: u8, active: bool, content: ClipContent) -> Clip {
         envelopes: Default::default(),
         frozen: None,
         rendered: None,
+        groove: None,
     }
 }
 

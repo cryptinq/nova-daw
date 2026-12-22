@@ -209,6 +209,7 @@ pub struct Nova {
     pub live: crate::live::Live,
     pub remote: crate::remote::RemoteUi,
     pub sync: crate::sync::SyncUi,
+    pub grooves: crate::grooves::GroovesUi,
     pub recorder: crate::record::Recorder,
     pub mixer: crate::strip::MixerView,
     pub device_view: crate::device_view::DeviceViewState,
@@ -259,6 +260,7 @@ impl Nova {
             live: Default::default(),
             remote: Default::default(),
             sync: Default::default(),
+            grooves: Default::default(),
             recorder: Default::default(),
             mixer: Default::default(),
             device_view: Default::default(),
@@ -445,6 +447,7 @@ impl Nova {
             Action::BrowserBack | Action::BrowserForward => self.browser.step(action == Action::BrowserBack),
             Action::MidiMap => crate::remote::toggle(self, crate::remote::Mode::Midi),
             Action::KeyMap => crate::remote::toggle(self, crate::remote::Mode::Keys),
+            Action::GroovePool => crate::grooves::toggle(self),
             Action::InfoView => self.view.info = !self.view.info,
             Action::CommandPalette => self.view.palette = Some(Default::default()),
             Action::FullClipView => {

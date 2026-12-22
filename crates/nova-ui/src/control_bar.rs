@@ -66,6 +66,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
             separator(ui);
             metronome(nova, ui);
             quantization(nova, ui);
+            crate::grooves::control(nova, ui);
             separator(ui);
             transport(nova, ui);
             separator(ui);

@@ -7,6 +7,7 @@ use egui::{Color32, Mesh, Rect, pos2, vec2};
 use nova_core::arrangement::{Placement, PlacementId, TrackId, TrackKind};
 use nova_core::clip_envelope::joined;
 use nova_core::edit;
+use nova_core::groove;
 use nova_core::notes::Midi;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::Ticks;
@@ -116,8 +117,10 @@ fn free_bar(p: &Project, track: TrackId, at: Ticks) -> TickRange {
 
 /// Joins the clips of a MIDI track inside `range` into one, loops written out.
 pub fn consolidate(p: &mut Project, track: TrackId, range: TickRange) -> Option<PlacementId> {
-    // The parts inside the range, cut like any other edit cuts them.
+    // The parts inside the range, cut like any other edit cuts them, as they are heard.
     let mut cut = p.clone();
+    let all: Vec<PlacementId> = cut.lane(track)?.1.iter().map(|c| c.id).collect();
+    all.into_iter().for_each(|id| groove::commit(&mut cut, id, &[]));
     edit::split_range(&mut cut, &[track], range);
     let parts: Vec<Placement> = cut
         .lane(track)?

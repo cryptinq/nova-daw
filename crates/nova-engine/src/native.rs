@@ -326,6 +326,7 @@ pub(crate) mod tests {
             };
             let block = Block {
                 scale: Default::default(),
+                groove: 1.0,
                 sound: None,
                 side: s.as_ref().map(|s| [&s[..], &s[..]]),
                 transport,
@@ -794,6 +795,7 @@ mod instrument_tests {
             let source = Source { left: file, right: file };
             let block = Block {
                 scale: Default::default(),
+                groove: 1.0,
                 side: None,
                 sound: (!file.is_empty()).then_some(Sound { source, from: 0, to: file.len() as i64, slices }),
                 transport,

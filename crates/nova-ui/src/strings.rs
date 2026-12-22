@@ -1458,6 +1458,7 @@ pub fn action(a: crate::keymap::Action) -> String {
         A::MidiMap => MIDI_MAP_MODE.to_owned(),
         A::KeyMap => KEY_MAP_MODE.to_owned(),
         A::ApplyTool => "Apply MIDI Tool".to_owned(),
+        A::GroovePool => "Show / Hide Groove Pool".to_owned(),
         A::InfoView => "Show / Hide Info View".to_owned(),
         A::PlayStop => "Play / Stop".to_owned(),
         A::Continue => "Continue from Stop Point".to_owned(),
@@ -1748,6 +1749,43 @@ pub fn midi_tool(t: nova_core::note_gen::Tool) -> &'static str {
         T::Stacks => "Stacks",
         T::Euclidean => "Euclidean",
     }
+}
+
+pub const GROOVE: &str = "Groove";
+pub const GROOVES: &str = "Grooves";
+pub const CLIP_GROOVE: &str = "Clip Groove";
+pub const GROOVE_POOL: &str = "Groove Pool";
+pub const OPEN_GROOVE_POOL: &str = "Open Groove Pool";
+pub const CLOSE_GROOVE_POOL: &str = "Close Groove Pool";
+pub const GROOVE_POOL_EMPTY: &str = "Load grooves from the browser, or drop clips here to take theirs.";
+pub const GROOVE_AMOUNT: &str = "Global Groove Amount";
+pub const GROOVE_AMOUNT_BAR: &str = "Groove Amount";
+pub const HOT_SWAP_GROOVE: &str = "Hot-Swap Groove";
+pub const COMMIT: &str = "Commit";
+pub const COMMIT_TIP: &str = "Write what the groove does in the clip, which then has none";
+pub const SAVE_GROOVE: &str = "Save";
+pub const SAVE_GROOVE_AS: &str = "Save groove as";
+pub const GROOVE_TIP: &str = "Drag it to a clip, or to a MIDI track to see it as notes";
+pub const UNUSED_GROOVE_TIP: &str = "No clip has this groove. Drag it to a clip, or to a MIDI track to see it as notes";
+pub const GROOVE_NEEDS_WARP: &str = "Grooves work on audio clips that are warped";
+pub const EXTRACT_GROOVE: &str = "Extract Groove";
+pub const NOTHING_TO_EXTRACT: &str = "No notes or sounds to take a groove from";
+pub const SEVERAL: &str = "Several";
+pub const STRAIGHT: &str = "Straight";
+pub const BASE: &str = "Base";
+pub const GROOVE_QUANTIZE: &str = "Quantize";
+pub const TIMING: &str = "Timing";
+pub const GROOVE_RANDOM: &str = "Random";
+pub const GROOVE_VELOCITY: &str = "Velocity";
+pub const UNDO_GROOVE: &str = "Groove";
+pub const UNDO_ADD_GROOVE: &str = "Load Groove";
+pub const UNDO_SWAP_GROOVE: &str = "Hot-Swap Groove";
+pub const UNDO_APPLY_GROOVE: &str = "Clip Groove";
+pub const UNDO_COMMIT_GROOVE: &str = "Commit Groove";
+pub const UNDO_DELETE_GROOVE: &str = "Delete Groove";
+
+pub fn swing(grid: &str, percent: u8) -> String {
+    format!("Swing {grid} {percent} %")
 }
 
 pub const INFO_VIEW: &str = "Info";

@@ -19,10 +19,11 @@ pub enum Kind {
     Sample,
     Midi,
     Project,
+    Groove,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 13] = [
         Kind::Sound,
         Kind::Drum,
         Kind::Instrument,
@@ -35,6 +36,7 @@ impl Kind {
         Kind::Sample,
         Kind::Midi,
         Kind::Project,
+        Kind::Groove,
     ];
 
     pub(crate) fn number(self) -> i64 {

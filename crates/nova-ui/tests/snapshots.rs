@@ -4014,3 +4014,82 @@ fn midi_tools_change_and_make_notes() {
     drop(h);
     results.unwrap();
 }
+
+#[test]
+fn grooves_come_from_the_browser_and_from_clips() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, lib) = browser_harness("grooves");
+    let q = Ticks::quarters;
+    h.state_mut().history.edit("setup", |p| {
+        use nova_core::arrangement::TrackKind;
+        let t = nova_core::edit::add_track(p, TrackKind::Midi, None);
+        let range = nova_core::project::TickRange { start: q(0), len: q(4) };
+        let c = nova_core::edit::add_midi_clip(p, t, range).unwrap();
+        nova_core::edit::update_clips(p, &[c], |c, _| c.name = "Hats".into());
+        nova_core::edit::edit_midi(p, c, |m| {
+            let s = Ticks::beat(16);
+            m.put((0..16).map(|i| nova_core::notes::Note::new(42, Ticks(s.0 * i), s, 90 + (i % 2) as u8 * 20)));
+        });
+    });
+    let track = h.state().project().tracks.last().unwrap().id;
+    let clip = |h: &Harness<'static, Nova>| h.state().project().track(track).unwrap().clips[0].clone();
+    let id = clip(&h).id;
+    finish(&mut h);
+    type_key(&mut h, egui::Key::Num6, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
+    assert!(h.state().grooves.open);
+    click_on(&mut h, "Browse Grooves");
+    finish(&mut h);
+    double_row(&mut h, "Swing 1/16 58 %");
+    finish(&mut h);
+    assert_eq!(h.state().project().grooves.len(), 1, "in the pool");
+    assert!(clip(&h).clip.groove.is_none(), "and on no clip");
+    // Dragged onto the clip.
+    let lane = nova_ui::arrange::lane_rect(h.state(), track).unwrap();
+    let on_clip = egui::pos2(lane.left() + 20.0, lane.center().y);
+    let from = row_center(&h, "Swing 1/16 66 %");
+    drag_from(&mut h, from, on_clip);
+    finish(&mut h);
+    let given = clip(&h).clip.groove.expect("on the clip");
+    assert_eq!(h.state().project().grooves[1].id, given);
+    // Its settings, and those of all.
+    click_on(&mut h, "Velocity of Swing 1/16 66 %");
+    type_key(&mut h, egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(h.state().project().grooves[1].velocity, 1);
+    click_on(&mut h, "Global Groove Amount");
+    type_key(&mut h, egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(h.state().project().groove_amount, 101);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Clips(vec![id]);
+    h.state_mut().clip_view.open = true;
+    h.state_mut().device_view.open = false;
+    finish(&mut h);
+    assert_named(&h);
+    results.add(h.try_snapshot("groove_pool"));
+    // Another one takes its place, in the pool and on the clip.
+    click_on(&mut h, "Hot-Swap Groove");
+    finish(&mut h);
+    double_row(&mut h, "Swing 1/8 62 %");
+    finish(&mut h);
+    let g = nova_core::groove::find(h.state().project(), given).unwrap();
+    assert_eq!((g.name.as_str(), clip(&h).clip.groove), ("Swing 1/8 62 %", Some(given)));
+    // Written in the clip.
+    let before = clip(&h).clip.midi().unwrap().notes[1].start;
+    click_on(&mut h, "Commit");
+    let c = clip(&h).clip;
+    assert!(c.groove.is_none() && c.midi().unwrap().notes[1].start > before);
+    // The clip dropped on the pool gives its own, and stays there.
+    let title = egui::pos2(lane.left() + 40.0, lane.top() + 6.0);
+    let pool = h.state().grooves.area.unwrap().center();
+    drag_from(&mut h, title, pool);
+    finish(&mut h);
+    let p = h.state().project();
+    assert_eq!((p.grooves.last().unwrap().name.as_str(), p.grooves.len()), ("Hats", 3));
+    assert_eq!(clip(&h).start, q(0));
+    // Kept in the library.
+    click_on(&mut h, "Save of Hats");
+    click_on(&mut h, "Save");
+    finish(&mut h);
+    let kept = nova_project::load(&lib.join("Grooves/Hats.novagroove")).unwrap();
+    assert_eq!(kept.grooves[0].hits.len(), 16);
+    drop(h);
+    results.unwrap();
+}

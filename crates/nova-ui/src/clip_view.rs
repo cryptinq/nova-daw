@@ -348,8 +348,10 @@ fn properties(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement]) {
         if clips.len() == 1 {
             window_rows(nova, ui, p, first, m.window, None);
         }
+        crate::grooves::clip_row(nova, ui, clips);
         return;
     }
+    crate::grooves::clip_row(nova, ui, clips);
     let Some(a) = first.clip.audio().and_then(|(a, _)| p.assets.get(&a)).filter(|_| clips.len() == 1) else { return };
     match &first.clip.warp {
         Some(w) => {

@@ -20,6 +20,7 @@ use crate::strings as s;
 
 pub const PRESET: &str = "novapreset";
 pub const CLIP: &str = "novaclip";
+pub const GROOVE: &str = "novagroove";
 pub const PLUGIN_PRESET: &str = "vstpreset";
 
 /// Something of the browser, ready to be put in the song.
@@ -33,6 +34,7 @@ pub enum Load {
     Clip(PathBuf, Option<PlacementId>),
     /// All of them when none is told.
     Tracks(PathBuf, Vec<TrackId>),
+    Groove(Box<nova_core::groove::Groove>),
 }
 
 /// Plays with the settings kept beside a sound ("Save Default Clip").
@@ -201,7 +203,7 @@ fn place(nova: &mut Nova, what: &Load, lane: Option<TrackId>, at: Ticks) -> Resu
             nova.arrange.selection = Selection::Tracks(new);
             crate::missing::check(nova);
         }
-        Load::Device(_) | Load::Preset(_) | Load::PluginPreset(_) => {}
+        Load::Device(_) | Load::Preset(_) | Load::PluginPreset(_) | Load::Groove(_) => {}
     }
     Ok(())
 }
@@ -242,6 +244,9 @@ pub fn drop(nova: &mut Nova, ui: &Ui, what: &Load, pos: Pos2, released: bool) {
 }
 
 fn try_drop(nova: &mut Nova, ui: &Ui, what: &Load, pos: Pos2, released: bool) -> Result<(), String> {
+    if let Load::Groove(g) = what {
+        return crate::grooves::drop(nova, ui, g, pos, released);
+    }
     let place_at = crate::arrange::spot_at(nova, pos);
     if matches!(what, Load::Device(_) | Load::Preset(_) | Load::PluginPreset(_)) {
         let spot = device_view::spot_at(nova, ui, pos).or_else(|| {

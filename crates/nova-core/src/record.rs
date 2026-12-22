@@ -377,6 +377,7 @@ pub(crate) fn midi_clip(color: u8, midi: Midi, name: String) -> Arc<Clip> {
         envelopes: Default::default(),
         frozen: None,
         rendered: None,
+        groove: None,
     })
 }
 

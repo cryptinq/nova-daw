@@ -59,6 +59,7 @@ pub enum Action {
     Solo,
     Arm,
     ToggleBrowser,
+    GroovePool,
     /// Gives it the keyboard.
     FocusBrowser,
     SearchBrowser,
@@ -321,6 +322,7 @@ pub fn default_table() -> Vec<Binding> {
         Binding { by: Match::Physical, ..bind(Action::ToggleClipView, CMD_ALT, Key::Num3) },
         Binding { by: Match::Physical, ..bind(Action::ToggleDeviceView, CMD_ALT, Key::Num4) },
         bind(Action::ToggleBrowser, CMD_ALT, Key::B),
+        bind(Action::GroovePool, CMD_ALT, Key::Num6),
         Binding { by: Match::Physical, ..bind(Action::FocusBrowser, ALT, Key::Num5) },
         bind(Action::SearchBrowser, CMD, Key::F),
         bind(Action::BrowserBack, CMD, Key::OpenBracket),

@@ -30,6 +30,8 @@ struct Now {
     pace: f64,
     /// Scale of the clip that plays, or of the set.
     scale: Scale,
+    /// Global amount of the grooves.
+    groove: f64,
 }
 
 impl Now {
@@ -87,6 +89,7 @@ impl Processor for Runner {
             position: t.position,
             pace: t.bpm / 60.0 / t.rate,
             scale: block.scale,
+            groove: block.groove,
         };
         if block.fresh {
             self.effect.forget();
@@ -776,15 +779,30 @@ impl NoteEffect for Arpeggiator {
             (false, _) => (1.0, self.own),
         };
         let length = if sync { QUARTERS[v[DIVISION] as usize] } else { now.ms(v[RATE]) };
+        // Every other line of the groove is late, up to a triplet.
+        let groove = v[GROOVE] as usize;
+        let swing = if sync && groove > 0 { 0.5f64.powi(groove as i32) } else { 0.0 };
+        let late = now.groove / 3.0;
+        let place = |line: i64| {
+            let at = line as f64 * length;
+            if swing == 0.0 {
+                return at;
+            }
+            let x = (at / swing).rem_euclid(2.0);
+            at + swing * late * if x < 1.0 { x } else { 2.0 - x }
+        };
         let jumped = self.next.is_nan() || (start - self.next).abs() >= 16.0 * pace;
         if jumped || length != self.length {
             // A line that falls on the first sample is still to come.
             self.line = ((start - 0.5 * pace) / length).ceil() as i64 - 1;
+            while place(self.line) >= start - 0.5 * pace {
+                self.line -= 1;
+            }
             self.length = length;
         }
         let end = start + range.len() as f64 * pace;
         loop {
-            let line = (self.line + 1) as f64 * length;
+            let line = place(self.line + 1);
             if line >= end - 0.5 * pace {
                 break;
             }
@@ -880,6 +898,7 @@ mod tests {
                 sound: None,
                 transport,
                 scale: C_MAJOR,
+                groove: 1.0,
                 events: &events,
                 fresh: at == 0,
                 params: &[],
@@ -970,6 +989,18 @@ mod tests {
         assert!(with(&[(CHANCE, 100.0), (CHOICES, 5.0), (SIGN, 1.0)]).iter().all(|k| (55..60).contains(k)));
         let v = with(&[(CHANCE, 100.0), (CHOICES, 5.0), (SIGN, 2.0)]);
         assert!(v.contains(&55) && v.contains(&65) && !v.contains(&60));
+    }
+
+    #[test]
+    fn the_arpeggiator_swings() {
+        use arpeggiator::*;
+        // Sixteenths, every other one a third late.
+        let sixteenth = QUARTERS.iter().position(|q| *q == 0.25).unwrap();
+        let set = [(DIVISION, sixteenth as f64), (GROOVE, 2.0)];
+        let out = run(Model::Arpeggiator, &set, &play(&[(0, 60, 8 * S)]), 8 * S);
+        let at: Vec<i64> = out.iter().filter(|e| matches!(e.1, Message::On { .. })).map(|e| e.0).collect();
+        let due: Vec<i64> = (0..8).map(|i| i * S + if i % 2 == 1 { S / 3 } else { 0 }).collect();
+        assert_eq!(at, due);
     }
 
     #[test]

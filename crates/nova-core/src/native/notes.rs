@@ -6,7 +6,7 @@ use crate::scale::{SCALES, Scale};
 
 ids! {
     arpeggiator: STYLE SYNC RATE DIVISION GATE HOLD OFFSET DISTANCE STEPS SCALE_ON ROOT SCALE USE_SCALE RETRIGGER INTERVAL
-        REPEATS VELOCITY DECAY TARGET VEL_RETRIGGER;
+        REPEATS VELOCITY DECAY TARGET VEL_RETRIGGER GROOVE;
     chord: SHIFT_1 SHIFT_2 SHIFT_3 SHIFT_4 SHIFT_5 SHIFT_6 VEL_1 VEL_2 VEL_3 VEL_4 VEL_5 VEL_6 CHANCE_1 CHANCE_2
         CHANCE_3 CHANCE_4 CHANCE_5 CHANCE_6 STRUM TENSION CRESCENDO DUPLICATES USE_SCALE;
     note_length: TRIGGER LATCH SYNC LENGTH DIVISION GATE RELEASE DECAY KEY_SCALE;
@@ -88,6 +88,7 @@ pub const ARPEGGIATOR: &[Spec] = &[
     log("Decay", 10.0, 60_000.0, Unit::Ms, 1_000.0),
     whole("Target", 0.0, 127.0, Unit::None, 64.0),
     switch("Velocity Retrigger", false),
+    choice("Groove", &["Straight", "Swing 8", "Swing 16", "Swing 32"], 0),
 ];
 
 const fn shift(name: &'static str) -> Spec {

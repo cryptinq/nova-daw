@@ -206,9 +206,19 @@ pub struct Project {
     /// Controls moved by MIDI and by keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote: Vec<crate::remote::Mapping>,
+    /// The groove pool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grooves: Vec<crate::groove::Groove>,
+    /// Scales what grooves do, in percent, up to 130.
+    #[serde(default = "full_amount")]
+    pub groove_amount: u8,
     /// Next free id for tracks, placements and assets.
     #[serde(default)]
     pub next_id: u64,
+}
+
+fn full_amount() -> u8 {
+    100
 }
 
 impl Project {
@@ -308,6 +318,8 @@ impl Default for Project {
             record_quantization: RecordQuantization::None,
             lock_envelopes: false,
             remote: Vec::new(),
+            grooves: Vec::new(),
+            groove_amount: full_amount(),
             tempo_range: default_tempo_range(),
             next_id: 0,
         }

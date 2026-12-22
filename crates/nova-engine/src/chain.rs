@@ -765,6 +765,7 @@ impl Pass<'_> {
                     moving: &dp.params,
                     side: fed.then_some([&shared.side[0][..n], &shared.side[1][..n]]),
                     scale: self.np.notes.scale(self.chunk.behind(0, dp.at)).unwrap_or(self.render.scale),
+                    groove: self.render.groove,
                     transport: self.render.transport(self.chunk, if audio { dp.at } else { 0 }),
                     events,
                     sound: dp.sample.as_ref().map(SamplePlan::sound),
@@ -1186,6 +1187,7 @@ mod tests {
                 r.fill(x[1]);
                 let block = Block {
                     scale: Default::default(),
+                    groove: 1.0,
                     side: None,
                     sound: None,
                     transport,

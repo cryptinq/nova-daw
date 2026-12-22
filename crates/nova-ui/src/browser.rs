@@ -124,6 +124,7 @@ pub struct Row {
 pub enum Naming {
     Preset(DeviceId, String),
     Clip(PlacementId, String),
+    Groove(nova_core::groove::GrooveId, String),
     /// A search, kept.
     Label(String),
     Color(u8, String),
@@ -228,7 +229,7 @@ pub const INSTRUMENTS: [Kind; 1] = [Kind::Instrument];
 pub const PLUGINS: [Kind; 3] = [Kind::PluginInstrument, Kind::PluginEffect, Kind::PluginPreset];
 
 /// Categories, in the order they are shown.
-pub fn categories() -> [(&'static str, Vec<Kind>); 8] {
+pub fn categories() -> [(&'static str, Vec<Kind>); 9] {
     [
         (s::SOUNDS, vec![Kind::Sound]),
         (s::DRUMS, vec![Kind::Drum]),
@@ -238,6 +239,7 @@ pub fn categories() -> [(&'static str, Vec<Kind>); 8] {
         (s::PLUGINS, PLUGINS.to_vec()),
         (s::CLIPS, vec![Kind::Clip, Kind::Midi]),
         (s::SAMPLE_FILES, vec![Kind::Sample]),
+        (s::GROOVES, vec![Kind::Groove]),
     ]
 }
 
@@ -253,6 +255,7 @@ pub fn classify(path: &Path) -> Option<(Kind, String, Vec<String>)> {
     }
     match ext.as_str() {
         nova_project::EXTENSION => plain(Kind::Project),
+        load::GROOVE => plain(Kind::Groove),
         load::PRESET => {
             let p = nova_project::load(path).ok()?;
             let d = p.tracks.first()?.chain.first()?;
@@ -454,7 +457,8 @@ fn own_items(nova: &Nova) -> Vec<Arc<Item>> {
         i.tags.extend(e.categories.iter().filter(says).map(|c| s::plugin_tag(c)));
         i
     });
-    let mut all: Vec<Arc<Item>> = natives.chain(racks).chain(plugins).map(done).collect();
+    let grooves = crate::grooves::own().into_iter().map(|(key, g)| Item::new(key, g.name, Kind::Groove));
+    let mut all: Vec<Arc<Item>> = natives.chain(racks).chain(plugins).chain(grooves).map(done).collect();
     all.sort_by_cached_key(|i| i.name.to_lowercase());
     all
 }
@@ -478,9 +482,17 @@ pub fn load_of(nova: &Nova, n: &Node) -> Option<Load> {
             Kind::Sample | Kind::Midi => Load::Files(vec![path]),
             Kind::Project => Load::Tracks(path, Vec::new()),
             Kind::Clip => Load::Clip(path, None),
+            Kind::Groove => {
+                let mut p = nova_project::load(&path).ok()?;
+                Load::Groove(Box::new((!p.grooves.is_empty()).then(|| p.grooves.remove(0))?))
+            }
             Kind::PluginPreset => Load::PluginPreset(path),
             _ => Load::Preset(path),
         });
+    }
+    if i.kind == Kind::Groove {
+        let own = crate::grooves::own().into_iter().find(|(key, _)| *key == i.key);
+        return own.map(|(_, g)| Load::Groove(Box::new(g)));
     }
     let native = Model::ALL.into_iter().find(|m| i.key.strip_prefix("native:") == Some(m.name()));
     let rack = RACKS.into_iter().find(|k| i.key.strip_prefix("rack:") == Some(crate::params::rack_kind(*k)));
@@ -622,6 +634,9 @@ pub fn load_selected(nova: &mut Nova) {
         return crate::files::open_asking(nova, &path);
     }
     preview::stop(nova);
+    if let Load::Groove(g) = &what {
+        return crate::grooves::load(nova, g);
+    }
     load::selected(nova, &what);
 }
 
@@ -672,6 +687,7 @@ pub fn hot_swap(nova: &mut Nova, id: DeviceId) {
     let b = &mut nova.browser;
     b.open = true;
     b.swap = Some(id);
+    nova.grooves.swap = None;
     b.go(Place::Kinds(place));
     // What it is now is shown, with its presets.
     if let Some(p) = plugin {
@@ -748,6 +764,7 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
         }
         Action::HotSwap | Action::BrowserEscape => {
             b.swap = None;
+            nova.grooves.swap = None;
             preview::stop(nova);
         }
         _ => return false,
@@ -958,6 +975,11 @@ pub fn keep(nova: &mut Nova, what: &Naming) {
             nova_core::import::preset(&p, *id)
         }
         Naming::Clip(id, _) => nova_core::import::saved_clip(nova.project(), *id),
+        Naming::Groove(id, name) => {
+            let g = nova_core::groove::find(nova.project(), *id).cloned();
+            let named = |g| nova_core::groove::Groove { name: name.trim().to_owned(), ..g };
+            g.map(|g| Project { grooves: vec![named(g)], ..Project::default() })
+        }
     };
     let (Some(p), Some(path)) = (done, keep_path(nova, what)) else { return };
     nova.view.message = match write(&p, &path) {
@@ -983,6 +1005,7 @@ pub fn keep_path(nova: &Nova, what: &Naming) -> Option<PathBuf> {
             Some(dir.join(named(name, load::PRESET)))
         }
         Naming::Clip(_, name) => Some(library.join("Clips").join(named(name, load::CLIP))),
+        Naming::Groove(_, name) => Some(library.join("Grooves").join(named(name, load::GROOVE))),
         Naming::Label(_) | Naming::Color(..) => None,
     }
 }

@@ -436,6 +436,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_groove_moves_sounds_and_committing_it_changes_nothing() {
+        use nova_core::groove::{self, Groove};
+        for mode in [WarpMode::Beats, WarpMode::RePitch, WarpMode::Complex] {
+            // Eighths at 120, every other one late by a tenth of a quarter note.
+            let (mut p, lib) = warped_as(hits(16), 120.0, mode);
+            let id = groove::add(&mut p, &Groove { velocity: 50, ..Groove::swing("s", 1, 60.0) });
+            let c = p.tracks[0].clips[0].id;
+            nova_core::edit::update_clips(&mut p, &[c], |c, _| c.groove = Some(id));
+            let out = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 192_000);
+            for i in 1..15 {
+                let due = i * 12_000 + if i % 2 == 1 { 2_400 } else { 0 };
+                let at = start_near(&left(&out), due);
+                let most = if mode == WarpMode::Complex { 480 } else { 96 };
+                assert!((at - due).abs() <= most, "{mode:?}, sound {i}: {at} for {due}");
+            }
+            let sounds = lib.analysis.values().next().unwrap().transients.clone();
+            groove::commit(&mut p, c, &sounds);
+            assert!(p.tracks[0].clips[0].clip.groove.is_none());
+            assert_eq!(render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 192_000), out, "{mode:?}");
+        }
+    }
+
     fn edit_warp(p: &mut Project, f: impl Fn(&mut nova_core::warp::Warp)) {
         let ids: Vec<_> = p.tracks[0].clips.iter().map(|c| c.id).collect();
         nova_core::edit::update_clips(p, &ids, |c, _| f(c.warp.as_mut().unwrap()));

@@ -232,6 +232,12 @@ pub struct ArrangeState {
     under: HashMap<TrackId, f32>,
 }
 
+impl ArrangeState {
+    pub fn is_moving_clips(&self) -> bool {
+        matches!(self.drag, Some(Drag::Move { .. }))
+    }
+}
+
 impl Default for ArrangeState {
     fn default() -> Self {
         ArrangeState {
@@ -1381,7 +1387,19 @@ fn lane_input(
                     | Drag::Comp { .. }
             )
         ) {
+            // On the groove pool, a clip gives its groove and stays where it was.
+            let pos = ui.input(|i| i.pointer.latest_pos());
+            let pool = nova.grooves.area.zip(pos).is_some_and(|(r, p)| r.contains(p));
+            let given = match nova.arrange.drag.take() {
+                Some(Drag::Move { base, ids, .. }) if pool => {
+                    nova.history.edit(s::UNDO_MOVE_CLIPS, |p| *p = (*base).clone());
+                    nova.arrange.selection = Selection::Clips(ids.clone());
+                    ids
+                }
+                _ => Vec::new(),
+            };
             nova.history.end_gesture();
+            given.into_iter().for_each(|id| crate::grooves::extract(nova, id));
         }
         nova.arrange.drag = None;
     }
@@ -1538,6 +1556,10 @@ fn clip_menu(nova: &mut Nova, resp: &egui::Response) {
         {
             let (audio, name) = (c.clip.audio().is_some(), c.clip.name.clone());
             ui.separator();
+            if ui.button(s::EXTRACT_GROOVE).clicked() {
+                crate::grooves::extract(nova, id);
+                ui.close();
+            }
             if nova.places.library.is_some() && ui.button(s::SAVE_TO_LIBRARY).clicked() {
                 nova.browser.naming = Some(crate::browser::Naming::Clip(id, name));
                 ui.close();

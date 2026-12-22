@@ -8,6 +8,7 @@ use crate::arrangement::{
     AssetId, Clip, ClipContent, Device, DeviceId, DeviceKind, Placement, PlacementId, Track, TrackId, TrackKind,
 };
 use crate::edit::{self, Home};
+use crate::groove;
 use crate::project::Project;
 use crate::rack;
 use crate::time::Ticks;
@@ -15,6 +16,11 @@ use crate::time::Ticks;
 /// The files of another project, as this one knows them.
 fn adopt(p: &mut Project, from: &Project) -> BTreeMap<AssetId, AssetId> {
     from.assets.iter().map(|(id, a)| (*id, edit::add_asset(p, a.clone()))).collect()
+}
+
+/// The grooves its clips have, as this one knows them.
+fn with_groove(p: &mut Project, from: &Project, clip: &mut Clip) {
+    clip.groove = clip.groove.and_then(|g| groove::find(from, g)).map(|g| groove::add(p, g));
 }
 
 fn with_assets(clip: &mut Clip, new: &BTreeMap<AssetId, AssetId>) {
@@ -77,6 +83,9 @@ pub fn tracks(p: &mut Project, from: &Project, ids: &[TrackId], index: Option<us
             if c.clip.audio().is_some() || c.clip.frozen.is_some() {
                 with_assets(Arc::make_mut(&mut c.clip), &assets);
             }
+            if c.clip.groove.is_some() {
+                with_groove(p, &from, Arc::make_mut(&mut c.clip));
+            }
         }
         if let Some(f) = &mut t.frozen {
             f.asset = assets.get(&f.asset).copied().unwrap_or(f.asset);
@@ -99,6 +108,7 @@ pub fn clip(p: &mut Project, from: &Project, id: PlacementId, lane: TrackId, at:
     }
     let clip = Arc::make_mut(&mut c.clip);
     clip.frozen = None;
+    with_groove(p, from, clip);
     // It cannot modulate devices that are not there.
     clip.envelopes.all.retain(|k, _| k.target().is_none_or(|t| t.device().is_none()));
     clip.envelopes.all.retain(|k, _| !matches!(k.target(), Some(crate::automation::ParamId::Send(_))));
@@ -123,6 +133,7 @@ pub fn as_saved(p: &mut Project, id: PlacementId, saved: &Project) {
     if let ClipContent::Audio { asset: a, .. } = &mut clip.content {
         *a = asset;
     }
+    with_groove(p, saved, clip);
     if let Some(next) = next {
         c.len = c.len.min(next - c.start);
     }
@@ -166,7 +177,9 @@ pub fn saved_clip(p: &Project, id: PlacementId) -> Option<Project> {
     let t = edit::add_track(&mut out, kind, None);
     let mut c = c.clone();
     (c.id, c.start) = (PlacementId(0), Ticks::ZERO);
-    Arc::make_mut(&mut c.clip).frozen = None;
+    let clip = Arc::make_mut(&mut c.clip);
+    clip.frozen = None;
+    with_groove(&mut out, p, clip);
     edit::place(&mut out, t, c);
     Some(out)
 }

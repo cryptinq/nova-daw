@@ -8,6 +8,7 @@ use nova_core::arrangement::{AssetId, Clip, EDGE_FADE_SECONDS, Fades, Placement,
 use nova_core::automation::{Envelope, ParamId};
 use nova_core::clip_envelope::{self, ClipParam, Written};
 use nova_core::freeze;
+use nova_core::groove;
 use nova_core::native::instruments::SLICING;
 use nova_core::native::{Native, sampler};
 use nova_core::project::{ClickDivision, Project};
@@ -54,6 +55,8 @@ pub struct RenderPlan {
     pub loop_samples: Option<(i64, i64)>,
     /// Of the set.
     pub scale: nova_core::scale::Scale,
+    /// Global amount of the grooves.
+    pub groove: f64,
     pub click: ClickPlan,
     pub graph: GraphPlan,
     /// Recording adds to the clips instead of replacing them.
@@ -512,6 +515,11 @@ impl RenderPlan {
         // Frozen tracks play their files.
         let playing = freeze::playing(project);
         let project = playing.as_ref().unwrap_or(project);
+        let grooved = groove::playing(project, |c| {
+            let found = c.clip.audio().and_then(|(a, _)| library.analysis.get(&a));
+            found.map_or(&[][..], |a| &a.transients)
+        });
+        let project = grooved.as_ref().unwrap_or(project);
         let tempo = project.tempo.clone();
         let loop_samples = project.loop_on.then(|| {
             (tempo.sample_at(project.loop_brace.start, rate), tempo.sample_at(project.loop_brace.end(), rate))
@@ -542,6 +550,7 @@ impl RenderPlan {
             meter,
             loop_samples,
             scale: project.scale,
+            groove: f64::from(project.groove_amount) / 100.0,
             click,
             graph,
             overdub: project.overdub,

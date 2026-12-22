@@ -278,7 +278,7 @@ fn acts(m: Model, v: &[f64], k: usize, keyed: bool) -> bool {
             use nova_core::native::notes::arpeggiator::*;
             match k {
                 RATE => !on(SYNC),
-                DIVISION => on(SYNC),
+                DIVISION | GROOVE => on(SYNC),
                 DISTANCE => v[STEPS] > 0.0,
                 SCALE_ON => !on(USE_SCALE),
                 ROOT | SCALE => on(SCALE_ON) && !on(USE_SCALE),

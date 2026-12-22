@@ -356,6 +356,9 @@ pub struct Clip {
     /// there, nor where it goes on in its neighbour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<(i64, i64)>,
+    /// Taken from the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groove: Option<crate::groove::GrooveId>,
 }
 
 impl TrackKind {
