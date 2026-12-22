@@ -166,6 +166,98 @@ pub fn signature_change(text: &str) -> String {
     format!("Time signature {text}")
 }
 
+// Mixer and routing.
+pub const MIXER: &str = "Mixer";
+pub const MIXER_TIP: &str = "Show or hide the Mixer";
+pub const MINUS_INF: &str = "-inf";
+pub const VOLUME: &str = "Volume";
+pub const FADER: &str = "Fader";
+pub const PAN: &str = "Pan";
+pub const PAN_LEFT: &str = "Pan of the left channel";
+pub const PAN_RIGHT: &str = "Pan of the right channel";
+pub const PAN_MODE: &str = "Change Pan Mode";
+pub const PAN_STEREO: &str = "Stereo Pan Mode";
+pub const PAN_SPLIT: &str = "Split Stereo Pan Mode";
+pub const SEND: &str = "Change Send";
+pub const SEND_LOOPS: &str = "not possible, the signal would loop";
+pub const SEND_DISABLED: &str = "disabled, right-click to enable";
+pub const ENABLE_SEND: &str = "Enable Send";
+pub const ENABLE_ALL_SENDS: &str = "Enable All Sends";
+pub const DISABLE_SEND: &str = "Disable Send";
+pub const PRE_SEND: &str = "Pre/Post Send";
+pub const PRE_SEND_TIP: &str = "Sends to this return: Pre ignores volume, pan and activator";
+pub const PRE: &str = "Pre";
+pub const POST: &str = "Post";
+pub const SOLO: &str = "Solo";
+pub const ARM: &str = "Arm";
+pub const INPUT: &str = "Input";
+pub const OUTPUT: &str = "Output";
+pub const NO_INPUT: &str = "No Input";
+pub const SENDS_ONLY: &str = "Sends Only";
+pub const PRE_FX: &str = "Pre FX";
+pub const POST_FX: &str = "Post FX";
+pub const POST_MIXER: &str = "Post Mixer";
+pub const MONITOR_IN: &str = "In";
+pub const MONITOR_AUTO: &str = "Auto";
+pub const MONITOR_OFF: &str = "Off";
+pub const ROUTE_LOOPS: &str = "Not possible: the signal would loop";
+pub const TRACK_DELAY: &str = "Track Delay";
+pub const DELAY_UNIT: &str = "Milliseconds or samples";
+pub const SAMPLES_SHORT: &str = "smp";
+pub const TRACK_LOAD: &str = "CPU load";
+pub const PEAK: &str = "Peak level";
+pub const PEAK_TIP: &str = "Highest level in dB, click to reset";
+pub const SHOW_IO: &str = "Show inputs and outputs";
+pub const SHOW_SENDS: &str = "Show sends";
+pub const SHOW_RETURNS: &str = "Show return tracks";
+pub const SHOW_DELAY: &str = "Show track delays";
+pub const SHOW_LOAD: &str = "Show CPU load";
+pub const FOLD_GROUP: &str = "Show or hide the tracks of the group";
+pub const INSERT_AUDIO_TRACK: &str = "Insert Audio Track";
+pub const INSERT_RETURN: &str = "Insert Return Track";
+pub const GROUP_TRACKS: &str = "Group Tracks";
+pub const UNGROUP_TRACKS: &str = "Ungroup Tracks";
+pub const TOO_MANY_RETURNS: &str = "A project holds twelve return tracks at most";
+pub const EXCLUSIVE_SOLO: &str = "Exclusive Solo";
+pub const EXCLUSIVE_ARM: &str = "Exclusive Arm";
+pub const SOLO_IN_PLACE: &str = "Solo in Place";
+pub const DELAY_COMPENSATION: &str = "Delay Compensation";
+pub const CLIP_EDGE_FADES: &str = "Create Fades on Clip Edges";
+pub const UNDO_NEW_RETURN: &str = "Insert Return Track";
+pub const UNDO_MOVE_TRACKS: &str = "Move Tracks";
+pub const UNDO_INPUT: &str = "Change Input";
+pub const UNDO_OUTPUT: &str = "Change Output";
+pub const UNDO_MONITOR: &str = "Change Monitoring";
+
+/// Name of a control of a track.
+pub fn of(control: &str, track: &str) -> String {
+    format!("{control} of {track}")
+}
+
+pub fn return_letter(i: usize) -> String {
+    char::from(b'A' + (i % 26) as u8).to_string()
+}
+
+pub fn send(letter: &str) -> String {
+    format!("Send {letter}")
+}
+
+pub fn monitor(mode: &str) -> String {
+    format!("Monitor {mode}")
+}
+
+pub fn track_in(name: &str) -> String {
+    format!("{name} · Track In")
+}
+
+pub fn external_pair(first: u16) -> String {
+    format!("Ext. Out {first}/{}", first + 1)
+}
+
+pub fn external_mono(channel: u16) -> String {
+    format!("Ext. Out {channel}")
+}
+
 // Clip View.
 pub const CLIP_VIEW: &str = "Clip";
 pub const CLIP_VIEW_TIP: &str = "Show or hide the Clip View";

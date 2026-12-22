@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nova_core::arrangement::{Asset, ClipContent, PlacementId, TrackId, TrackKind};
+use nova_core::arrangement::{Asset, ClipContent, PlacementId, Track, TrackId, TrackKind};
 use nova_core::edit;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::Ticks;
@@ -155,7 +155,7 @@ pub fn run(nova: &mut Nova, action: Action) {
             } else if let Selection::Tracks(ts) = &nova.arrange.selection {
                 let ts = ts.clone();
                 nova.history.edit(s::UNDO_TRACK_ACTIVATOR, |p| {
-                    for t in p.tracks.iter_mut().filter(|t| ts.contains(&t.id)) {
+                    for t in p.all_tracks_mut().filter(|t| ts.contains(&t.id) && t.kind != TrackKind::Main) {
                         Arc::make_mut(t).active = !t.active;
                     }
                 });
@@ -195,6 +195,41 @@ pub fn run(nova: &mut Nova, action: Action) {
             nova.history.edit(s::UNDO_NEW_TRACK, |p| id = edit::add_track(p, TrackKind::Audio, after.map(|i| i + 1)));
             nova.arrange.selection = Selection::Tracks(vec![id]);
         }
+        Action::NewReturn => {
+            let mut id = None;
+            nova.history.edit(s::UNDO_NEW_RETURN, |p| id = edit::add_return(p));
+            match id {
+                Some(id) => nova.arrange.selection = Selection::Tracks(vec![id]),
+                None => nova.view.message = s::TOO_MANY_RETURNS.to_owned(),
+            }
+        }
+        Action::GroupTracks => {
+            let ids = nova.arrange.selection.tracks(&p);
+            let mut group = None;
+            nova.history.edit(s::GROUP_TRACKS, |p| group = edit::group_tracks(p, &ids));
+            if let Some(g) = group {
+                nova.arrange.selection = Selection::Tracks(vec![g]);
+            }
+        }
+        Action::UngroupTracks => {
+            let ids = nova.arrange.selection.tracks(&p);
+            let inside = |t: &&Arc<Track>| t.parent.is_some_and(|g| ids.contains(&g));
+            let left: Vec<TrackId> = p.tracks.iter().filter(inside).map(|t| t.id).collect();
+            if !left.is_empty() {
+                nova.history.edit(s::UNGROUP_TRACKS, |p| ids.iter().for_each(|id| edit::ungroup(p, *id)));
+                nova.arrange.selection = Selection::Tracks(left);
+            }
+        }
+        Action::Solo | Action::Arm => {
+            let ids = nova.arrange.selection.tracks(&p);
+            let is_on = |t: &Arc<Track>| if action == Action::Solo { t.mixer.solo } else { t.mixer.arm };
+            // All on if any is off, otherwise all off.
+            let on = ids.iter().filter_map(|id| p.track(*id)).any(|t| !is_on(t));
+            match action {
+                Action::Solo => crate::strip::solo(nova, &ids, on, false),
+                _ => crate::strip::arm(nova, &ids, on, false),
+            }
+        }
         Action::Rename => {
             if let Some(t) = nova.arrange.selection.tracks(&p).first().and_then(|id| p.track(*id)) {
                 nova.arrange.renaming = Some((t.id, t.name.clone()));
@@ -221,8 +256,8 @@ pub fn run(nova: &mut Nova, action: Action) {
             nova.arrange.scroll_y = 0.0;
         }
         Action::Unfold => {
-            for t in nova.arrange.selection.tracks(&p) {
-                nova.arrange.toggle_fold(t);
+            for t in nova.arrange.selection.tracks(&p).iter().filter_map(|t| p.track(*t)) {
+                nova.arrange.toggle_open(t);
             }
         }
         Action::UnfoldAll => {
@@ -544,7 +579,7 @@ pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<usize>, at
         nova.history.edit(s::UNDO_IMPORT, |p| {
             let mut idx = first;
             for (asset, name) in assets {
-                let tid = match idx.and_then(|i| p.tracks.get(i)).map(|t| t.id) {
+                let tid = match idx.and_then(|i| p.tracks.get(i)).filter(|t| t.kind == TrackKind::Audio).map(|t| t.id) {
                     Some(t) => t,
                     None => edit::add_track(p, TrackKind::Audio, None),
                 };

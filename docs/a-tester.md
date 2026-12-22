@@ -42,3 +42,15 @@ Lancement : `pw-jack cargo run --release -p nova-app`, puis dépose quelques fic
 - [ ] **Re-Pitch à l'oreille.** Double-clic sur le titre d'un clip, « Warp », règle son BPM. Change le tempo du morceau pendant la lecture : la hauteur suit, sans clic ni souffle. `Shift+glisser` un bord étire le clip.
 - [ ] **Vue Clip.** Inverser, rogner et remplacer un fichier. L'original sur le disque ne change pas.
 - [ ] **Sauvegarde.** Enregistre, ferme, rouvre : même projet, même zoom, mêmes hauteurs de pistes.
+
+## Phase 3 : mixer et routing
+
+Lancement : `pw-jack cargo run --release -p nova-app`, avec quelques fichiers audio sur trois ou quatre pistes.
+
+- [ ] **Mixer.** `Ctrl+Alt+M` l'ouvre. Bouge un fader, un pan et un send pendant la lecture : aucun clic ni palier. `Shift` rend le geste plus fin, le double-clic ramène la valeur par défaut, un seul `Ctrl+Z` annule un geste.
+- [ ] **Sélection multiple.** Sélectionne trois pistes avec `Ctrl`, bouge un fader : les trois bougent du même écart.
+- [ ] **Solo.** `S` sur une piste, puis `Ctrl+clic` sur le solo d'une autre. Clic droit sur Solo, « Solo in Place » : les returns restent audibles.
+- [ ] **Groupes.** `Ctrl+G`, replie le groupe (le résumé des clips s'affiche), baisse son fader, puis `Ctrl+Shift+G`. Fais glisser un en-tête au milieu d'un groupe pour l'y mettre, puis au-dehors.
+- [ ] **Returns.** `Ctrl+Alt+T` en crée un. Envoie une piste dedans, passe le return en « Pre », coupe la piste : le send s'entend toujours.
+- [ ] **Vumètres.** Pousse une piste au-dessus de 0 dB : son vumètre ne passe pas au rouge, celui de Main oui. Un clic sur la crête chiffrée la remet à zéro.
+- [ ] **Retard de piste.** Section « D » du mixer : +20 ms puis −20 ms sur une piste rythmique, le décalage s'entend dans les deux sens.

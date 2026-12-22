@@ -149,6 +149,16 @@ fn shown_region(p: &Project, c: &Placement, range: Option<TickRange>) -> (f64, f
     (a as f64, b as f64)
 }
 
+/// The top edge of a bottom panel resizes it.
+pub fn resize_edge(ui: &mut Ui, rect: Rect, height: &mut f32, (min, max): (f32, f32)) {
+    let grip = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + theme::GRID));
+    let g = ui.interact(grip, ui.scope_id().with("panel-grip"), Sense::drag());
+    let g = g.on_hover_cursor(CursorIcon::ResizeVertical);
+    if g.dragged() {
+        *height = (*height - g.drag_delta().y).clamp(min, max);
+    }
+}
+
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
@@ -156,13 +166,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         nova.view.focus = Context::Clip;
     }
     ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));
-    // The top edge resizes the view.
-    let grip = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + theme::GRID));
-    let g = ui.interact(grip, ui.scope_id().with("clip-view-grip"), Sense::drag());
-    let g = g.on_hover_cursor(CursorIcon::ResizeVertical);
-    if g.dragged() {
-        nova.clip_view.height = (nova.clip_view.height - g.drag_delta().y).clamp(MIN_HEIGHT, MAX_HEIGHT);
-    }
+    resize_edge(ui, rect, &mut nova.clip_view.height, (MIN_HEIGHT, MAX_HEIGHT));
 
     let p = nova.project().clone();
     let ids = commands::clips_in_selection(nova);

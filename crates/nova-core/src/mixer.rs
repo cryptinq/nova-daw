@@ -238,6 +238,23 @@ pub fn has_cycle(p: &Project) -> bool {
     }
 }
 
+/// Tracks a signal leaving `from` can reach.
+pub fn downstream(edges: &[Edge], from: TrackId) -> Vec<TrackId> {
+    let mut out: Vec<TrackId> = Vec::new();
+    let mut i = 0;
+    let mut next = Some(from);
+    while let Some(n) = next {
+        for e in edges.iter().filter(|e| e.from == n) {
+            if !out.contains(&e.to) {
+                out.push(e.to);
+            }
+        }
+        next = out.get(i).copied();
+        i += 1;
+    }
+    out
+}
+
 /// Applies `f` unless it would close a loop. Returns whether it was applied.
 pub fn try_edit(p: &mut Project, f: impl FnOnce(&mut Project)) -> bool {
     let mut q = p.clone();

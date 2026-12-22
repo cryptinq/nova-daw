@@ -16,6 +16,7 @@ use crate::strings as s;
 
 fn view_json(nova: &Nova) -> Value {
     let a = &nova.arrange;
+    let m = &nova.mixer;
     let heights: HashMap<String, f32> = a.heights.iter().map(|(k, v)| (k.0.to_string(), *v)).collect();
     let folded: Vec<u64> = a.folded.iter().map(|t| t.0).collect();
     json!({
@@ -25,6 +26,13 @@ fn view_json(nova: &Nova) -> Value {
         "folded": folded,
         "insert": nova.view.insert.0,
         "clip_view": { "open": nova.clip_view.open, "height": nova.clip_view.height },
+        "closed": a.closed.iter().map(|t| t.0).collect::<Vec<u64>>(),
+        "mixer": {
+            "open": m.open, "height": m.height, "io": m.io, "sends": m.sends, "returns": m.returns,
+            "delay": m.delay, "load": m.load,
+            "exclusive_solo": m.exclusive_solo, "exclusive_arm": m.exclusive_arm,
+            "solo_in_place": nova.view.solo_in_place, "compensation": nova.view.compensation,
+        },
         "follow": a.follow.on,
         "wave_zoom": a.wave_zoom,
         "grid": { "adaptive": a.grid.adaptive, "level": a.grid.level, "triplet": a.grid.triplet, "snap": a.grid.snap },
@@ -45,6 +53,27 @@ fn apply_view(nova: &mut Nova, v: &Value) {
     if let Some(f) = v["folded"].as_array() {
         a.folded = f.iter().filter_map(|x| x.as_u64().map(TrackId)).collect::<HashSet<_>>();
     }
+    if let Some(f) = v["closed"].as_array() {
+        a.closed = f.iter().filter_map(|x| x.as_u64().map(TrackId)).collect::<HashSet<_>>();
+    }
+    let m = &v["mixer"];
+    let flag = |name: &str, default: bool| m[name].as_bool().unwrap_or(default);
+    let (lo, hi) = (crate::mixer_view::MIN_HEIGHT, crate::mixer_view::MAX_HEIGHT);
+    let height = m["height"].as_f64().map_or(crate::mixer_view::DEFAULT_HEIGHT, |h| h as f32).clamp(lo, hi);
+    nova.mixer = crate::strip::MixerView {
+        open: flag("open", false),
+        height,
+        io: flag("io", true),
+        sends: flag("sends", true),
+        returns: flag("returns", true),
+        delay: flag("delay", false),
+        load: flag("load", false),
+        exclusive_solo: flag("exclusive_solo", true),
+        exclusive_arm: flag("exclusive_arm", true),
+        ..Default::default()
+    };
+    nova.view.solo_in_place = flag("solo_in_place", false);
+    nova.view.compensation = flag("compensation", true);
     a.follow.on = v["follow"].as_bool().unwrap_or(true);
     a.wave_zoom = v["wave_zoom"].as_f64().map_or(1.0, |z| z as f32).clamp(1.0, 32.0);
     let g = &v["grid"];

@@ -128,7 +128,7 @@ fn settings_window() {
     let mut results = egui_kittest::SnapshotResults::new();
     for scale in [1.0, 2.0] {
         let mut h = harness(scale, |n| n.view.settings_open = true);
-        h.set_size(egui::vec2(1440.0, 480.0));
+        h.set_size(egui::vec2(1440.0, 560.0));
         h.run_steps(3);
         assert_named(&h);
         h.snapshot(format!("settings_audio_x{scale}"));
@@ -494,4 +494,157 @@ fn shift_dragging_an_edge_stretches_a_warped_clip() {
     let after = clip(&h);
     assert_eq!((after.start, after.len), (before.start, before.len + Ticks::quarters(2)));
     assert_eq!(nova_core::edit::source_region(h.state().project(), &after), region);
+}
+
+/// Two audio tracks in a group, a third one, two returns, and the Mixer open.
+fn mixer_harness(scale: f32) -> Harness<'static, Nova> {
+    use nova_core::arrangement::TrackKind;
+    use nova_core::edit;
+    use nova_core::mixer::Pan;
+    let mut h = arrangement_harness(scale);
+    h.set_size(egui::vec2(1440.0, 900.0));
+    let n = h.state_mut();
+    n.history.edit("setup", |p| {
+        let ids: Vec<_> = p.tracks.iter().map(|t| t.id).collect();
+        edit::group_tracks(p, &ids);
+        edit::add_track(p, TrackKind::Audio, None);
+        let a = edit::add_return(p).unwrap();
+        edit::add_return(p).unwrap();
+        let t = edit::track_mut(p, ids[0]).unwrap();
+        t.mixer.volume_db = -6.0;
+        t.mixer.pan = Pan::Stereo(-0.4);
+        t.mixer.sends.insert(a, -9.0);
+        edit::track_mut(p, ids[1]).unwrap().mixer.pan = Pan::SPLIT;
+        edit::track_mut(p, a).unwrap().pre_send = true;
+    });
+    let ids: Vec<_> = n.project().tracks.iter().map(|t| t.id).collect();
+    n.arrange.heights.insert(ids[1], 130.0);
+    n.arrange.selection = nova_ui::arrange::Selection::Tracks(vec![ids[1]]);
+    n.mixer.open = true;
+    n.mixer.delay = true;
+    h.run_steps(3);
+    h
+}
+
+fn drag(h: &mut Harness<'static, Nova>, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(button(from, true));
+    h.run_steps(1);
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0)));
+        h.run_steps(1);
+    }
+    h.event(button(to, false));
+    h.run_steps(2);
+}
+
+#[test]
+fn mixer() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = mixer_harness(scale);
+        h.state_mut().mixer.load = true;
+        h.run_steps(2);
+        assert_named(&h);
+        // Faders line up whatever the kind of track.
+        let tops: Vec<f32> = h
+            .get_all_by_role(Role::Slider)
+            .filter(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Fader")))
+            .map(|n| n.rect().top())
+            .collect();
+        assert!(tops.len() == 7 && tops.iter().all(|t| (t - tops[0]).abs() < 0.5), "{tops:?}");
+        // The measured load differs from one run to the next: not in the picture.
+        h.state_mut().mixer.load = false;
+        h.run_steps(2);
+        h.snapshot(format!("mixer_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn a_fader_drag_moves_the_selection_by_the_same_amount_in_one_undo_step() {
+    let mut h = mixer_harness(1.0);
+    let ids: Vec<_> = h.state().project().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![ids[1], ids[2]]);
+    h.run_steps(1);
+    let volumes =
+        |h: &Harness<'static, Nova>| [1, 2].map(|i: usize| h.state().project().track(ids[i]).unwrap().mixer.volume_db);
+    let before = volumes(&h);
+    let name = format!("Fader of {}", h.state().project().tracks[1].name);
+    let at = h.get_by_label(&name).rect().center();
+    drag(&mut h, at, at + egui::vec2(0.0, 30.0));
+    let after = volumes(&h);
+    assert!(after[0] < before[0] - 1.0, "{before:?} {after:?}");
+    assert!(((after[0] - before[0]) - (after[1] - before[1])).abs() < 1e-3, "{before:?} {after:?}");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(volumes(&h), before);
+}
+
+#[test]
+fn solo_is_exclusive_unless_ctrl_is_held() {
+    let mut h = mixer_harness(1.0);
+    // The headers and the strips carry the same controls: hide the Mixer.
+    h.state_mut().mixer.open = false;
+    h.run_steps(2);
+    let names: Vec<String> = h.state().project().tracks.iter().map(|t| format!("Solo of {}", t.name)).collect();
+    let solo =
+        |h: &Harness<'static, Nova>| -> Vec<bool> { h.state().project().tracks.iter().map(|t| t.mixer.solo).collect() };
+    h.get_by_label(&names[1]).click();
+    h.run_steps(2);
+    h.get_by_label(&names[3]).click();
+    h.run_steps(2);
+    assert_eq!(solo(&h), [false, false, false, true]);
+    h.get_by_label(&names[2]).click_modifiers(egui::Modifiers::COMMAND);
+    h.run_steps(2);
+    assert_eq!(solo(&h), [false, false, true, true]);
+}
+
+#[test]
+fn tracks_are_grouped_and_reordered() {
+    let mut h = arrangement_harness(1.0);
+    let ids: Vec<_> = h.state().project().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(ids.clone());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::G);
+    h.run_steps(2);
+    let p = h.state().project();
+    let group = p.tracks[0].id;
+    assert!(p.tracks[1..].iter().all(|t| t.parent == Some(group)));
+    // The first track, dragged by its header below the other one, stays in the group.
+    let lanes = h.state().arrange.lanes();
+    let (x, h0) = (lanes.right() + 100.0, nova_ui::arrange::DEFAULT_TRACK_HEIGHT);
+    let y = |row: f32| lanes.top() + row * h0;
+    drag(&mut h, egui::pos2(x, y(1.95) - 6.0), egui::pos2(x, y(2.9)));
+    let p = h.state().project();
+    assert_eq!(p.tracks.iter().map(|t| t.id).collect::<Vec<_>>(), [group, ids[1], ids[0]]);
+    assert!(p.tracks[1..].iter().all(|t| t.parent == Some(group)));
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![group]);
+    let mods = egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND };
+    h.key_press_modifiers(mods, egui::Key::G);
+    h.run_steps(2);
+    assert_eq!(h.state().project().tracks.iter().map(|t| t.id).collect::<Vec<_>>(), [ids[1], ids[0]]);
+}
+
+#[test]
+fn a_route_that_loops_cannot_be_chosen() {
+    let mut h = mixer_harness(1.0);
+    h.state_mut().mixer.open = false;
+    let (inner, outer) = (h.state().project().tracks[1].clone(), h.state().project().tracks[0].clone());
+    h.run_steps(2);
+    // A track inside the group cannot listen to the group.
+    h.get_by_label(&format!("Input of {}", inner.name)).click();
+    h.run_steps(3);
+    let entry = h.get_all_by_label(&outer.name).last().unwrap().rect().center();
+    h.event(egui::Event::PointerMoved(entry));
+    h.run_steps(20);
+    for tap in ["Pre FX", "Post FX", "Post Mixer"] {
+        assert!(h.get_by_label(tap).accesskit_node().is_disabled(), "{tap}");
+    }
 }

@@ -7,7 +7,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 0 | Socle et preuves de risque | fait |
 | 1 | Moteur, transport, rendu hors ligne | fait |
 | 2 | Arrangement et clips audio | fait |
-| 3 | Mixer, routing, compensation de latence | à faire |
+| 3 | Mixer, routing, compensation de latence | fait |
 | 4 | Plugins VST3 et VST2 | à faire |
 | 5 | MIDI | à faire |
 | 6 | Automation | à faire |
@@ -98,6 +98,15 @@ Critères :
 - Deux pistes identiques, l'une en polarité inversée et passant par un device de test qui retarde de 480 échantillons et déclare cette latence : la somme est sous −120 dBFS. Même résultat à travers un return et un groupe. Le signal d'un side-chain arrive aligné à l'échantillon près.
 - Les règles de solo, de send pré et post et de sommation mono sont couvertes par des tests.
 - Un cycle de routing est refusé dans l'interface, jamais découvert par le moteur.
+
+État au 22/12/2026 :
+
+- Compensation (`nova-engine`, `offline::tests`) : pistes opposées avec 480 échantillons de latence sous −120 dBFS, directement, par un groupe et par un return ; side-chain aligné dans les deux sens. Solo, sends pré et post et somme mono couverts par des tests.
+- Parallélisme (`decisions/0010`) : résultat identique au bit près avec 1, 3 et 7 threads ; 128 pistes à 128 échantillons, 36,9 % de charge sur un seul thread et 9,5 % avec les threads d'aide.
+- Interface : mixer, en-têtes, groupes, returns et Main. Une route qui boucle est grisée (test `a_route_that_loops_cannot_be_chosen`). Capture `mixer`, décision `0009`.
+- Budget d'image (`zoom_bench`) : p95 5,30 ms pour 6 ms. La marge se réduit : à reprendre en phase 5, avant d'ajouter les clips MIDI.
+- Reporté, absent de l'interface : entrées externes et Resampling (phase 7) ; entrées et sorties MIDI (phase 5) ; prise dans une chaîne de rack (phase 9) ; envoi vers un side-chain de device et sorties multiples (phase 4).
+- À élucider : `audio-stress` a affiché une fois « DEVICE ERROR » sous ALSA à 256 échantillons, sans plantage.
 
 ## Phase 4 : plugins VST3 et VST2
 

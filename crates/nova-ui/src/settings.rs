@@ -145,6 +145,14 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
             ui.add_space(theme::GRID * 2.0);
             ui.colored_label(th.rec, e);
         }
+        ui.add_space(theme::GRID * 4.0);
+        ui.label(egui::RichText::new(s::MIXER).font(theme::body(theme::SIZE_LARGE)).color(th.text));
+        ui.add_space(theme::GRID * 2.0);
+        ui.checkbox(&mut nova.mixer.exclusive_solo, s::EXCLUSIVE_SOLO);
+        ui.checkbox(&mut nova.mixer.exclusive_arm, s::EXCLUSIVE_ARM);
+        ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
+        ui.checkbox(&mut nova.view.compensation, s::DELAY_COMPENSATION);
+        ui.checkbox(&mut nova.view.edge_fades, s::CLIP_EDGE_FADES);
     });
     if let Some(c) = apply {
         let project = nova.project().clone();

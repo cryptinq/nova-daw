@@ -239,6 +239,26 @@ pub fn toggle(ui: &mut Ui, on: bool, glyph: &str, name: &str, on_color: egui::Co
     r.on_hover_text(tip)
 }
 
+/// A narrow toggle with a short text, for dense strips.
+pub fn small_toggle(ui: &mut Ui, on: bool, text: &str, name: &str, on_color: egui::Color32, tip: &str) -> Response {
+    let th = Theme::current(ui.ctx());
+    let font = theme::body(theme::SIZE_SMALL);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, if on { th.on_accent } else { th.text2 });
+    let size = vec2(galley.size().x + 2.0 * theme::GRID, theme::CONTROL_HEIGHT - theme::GRID);
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
+    let fill = if on {
+        on_color
+    } else if r.hovered() {
+        th.raised.gamma_multiply(1.25)
+    } else {
+        th.raised
+    };
+    ui.painter().rect(rect, theme::RADIUS, fill, Stroke::new(1.0, th.line), StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, th.text);
+    r.on_hover_text(tip)
+}
+
 /// A momentary button showing an icon.
 pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str, lit: Option<egui::Color32>, tip: &str) -> Response {
     let th = Theme::current(ui.ctx());
@@ -296,4 +316,195 @@ pub fn stereo_meter(ui: &mut Ui, peak: [f32; 2], name: &str, width: f32) -> Resp
     }
     p.line_segment([pos2(zero, rect.top()), pos2(zero, rect.bottom())], Stroke::new(1.0, th.text3));
     r.on_hover_text(text)
+}
+
+/// A control set by dragging vertically over its whole range: knob or fader. Positions run
+/// from 0 to 1.
+#[derive(Debug, Clone)]
+pub struct Slide<'a> {
+    pub label: &'a str,
+    pub pos: f32,
+    pub default: f32,
+    /// Value as text, for the tooltip and assistive technology.
+    pub text: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug)]
+pub struct SlideOutput {
+    pub response: Response,
+    pub pos: Option<f32>,
+    pub began: bool,
+    pub ended: bool,
+}
+
+/// Points of drag for the whole range of a knob.
+const KNOB_TRAVEL: f32 = 40.0 * theme::GRID;
+
+impl Slide<'_> {
+    fn interact(&self, ui: &mut Ui, size: Vec2, travel: f32) -> (egui::Rect, SlideOutput) {
+        let sense = if self.enabled { Sense::click_and_drag() } else { Sense::click() };
+        let (rect, r) = ui.allocate_exact_size(size, sense);
+        let mut out = SlideOutput { pos: None, began: false, ended: false, response: r };
+        let r = &out.response;
+        r.widget_info(|| {
+            let mut w = WidgetInfo::labeled(Role::Slider, self.enabled, self.label);
+            w.current_text_value = Some(self.text.clone());
+            w.value = Some(self.pos as f64);
+            w
+        });
+        if !self.enabled {
+            return (rect, out);
+        }
+        let id = r.id.with("slide");
+        if r.drag_started() {
+            ui.data_mut(|d| d.insert_temp(id, self.pos));
+            out.began = true;
+        }
+        if r.dragged() {
+            let fine = if ui.input(|i| i.modifiers.shift) { FINE } else { 1.0 };
+            // Kept apart from the value, which may be rounded.
+            let at: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(self.pos) - r.drag_delta().y / travel / fine;
+            ui.data_mut(|d| d.insert_temp(id, at));
+            out.pos = Some(at.clamp(0.0, 1.0));
+        }
+        if r.drag_stopped() {
+            out.ended = true;
+        }
+        if r.double_clicked() {
+            out.pos = Some(self.default);
+        } else if r.clicked() {
+            r.request_focus();
+        }
+        if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(NUM_FOCUS), r.id));
+            let (up, down, del) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::Delete),
+                )
+            });
+            if up || down {
+                out.pos = Some((self.pos + if up { 0.02 } else { -0.02 }).clamp(0.0, 1.0));
+            } else if del {
+                out.pos = Some(self.default);
+            }
+        }
+        (rect, out)
+    }
+
+    /// A knob with an arc from the left end, or from the middle when `centred`.
+    pub fn knob(self, ui: &mut Ui, centred: bool, color: egui::Color32) -> SlideOutput {
+        let th = Theme::current(ui.ctx());
+        let side = theme::CONTROL_HEIGHT;
+        let (rect, mut out) = self.interact(ui, vec2(side, side), KNOB_TRAVEL);
+        let (centre, radius) = (rect.center(), side / 2.0 - theme::GRID / 2.0);
+        // From 7:30 to 4:30.
+        let angle = |p: f32| (0.75 + 1.5 * p) * std::f32::consts::PI;
+        let point = |p: f32, r: f32| centre + r * Vec2::angled(angle(p));
+        let arc = |a: f32, b: f32| -> Vec<egui::Pos2> {
+            (0..=24).map(|i| point(a + (b - a) * i as f32 / 24.0, radius)).collect()
+        };
+        let p = ui.painter();
+        p.add(egui::Shape::line(arc(0.0, 1.0), Stroke::new(theme::GRID / 2.0, th.line)));
+        let from = if centred { 0.5 } else { 0.0 };
+        let on = if self.enabled { color } else { th.text3 };
+        if self.pos != from {
+            p.add(egui::Shape::line(arc(from, self.pos), Stroke::new(theme::GRID / 2.0, on)));
+        }
+        let hand = if !self.enabled {
+            th.line
+        } else if out.response.has_focus() || out.response.dragged() {
+            th.accent
+        } else {
+            th.text
+        };
+        p.line_segment([point(self.pos, radius * 0.25), point(self.pos, radius * 0.8)], Stroke::new(1.5, hand));
+        out.response = out.response.on_hover_text(format!("{}: {}", self.label, self.text));
+        out
+    }
+
+    /// A vertical fader over its track's meter.
+    pub fn fader(self, ui: &mut Ui, size: Vec2, meter: &MeterView, clips: bool) -> SlideOutput {
+        let th = Theme::current(ui.ctx());
+        let cap = 3.0 * theme::GRID;
+        let (rect, mut out) = self.interact(ui, size, size.y - cap);
+        let y = |pos: f32| rect.bottom() - cap / 2.0 - pos * (rect.height() - cap);
+        let half = rect.width() / 2.0;
+        let bars = egui::Rect::from_min_max(pos2(rect.left() + half + theme::GRID, rect.top()), rect.max);
+        vertical_meter(ui, bars, meter, clips);
+        let p = ui.painter();
+        let x = rect.left() + half / 2.0;
+        p.line_segment([pos2(x, y(0.0)), pos2(x, y(1.0))], Stroke::new(theme::GRID / 2.0, th.lane));
+        // The default level.
+        let zero = y(self.default);
+        p.line_segment([pos2(rect.left(), zero), pos2(rect.left() + half, zero)], Stroke::new(1.0, th.text3));
+        let handle = egui::Rect::from_center_size(pos2(x, y(self.pos)), vec2(half, cap));
+        let edge = if out.response.has_focus() || out.response.dragged() {
+            th.accent
+        } else if out.response.hovered() {
+            th.text2
+        } else {
+            th.text3
+        };
+        p.rect(handle, theme::RADIUS, th.raised, Stroke::new(1.0, edge), StrokeKind::Inside);
+        p.line_segment([handle.left_center(), handle.right_center()], Stroke::new(1.0, th.text));
+        out.response = out.response.on_hover_text(format!("{}: {}", self.label, self.text));
+        out
+    }
+}
+
+/// Levels of a track as shown: peaks fall slowly, the highest one stays until clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MeterView {
+    pub peak: [f32; 2],
+    pub rms: [f32; 2],
+    pub highest: f32,
+    pub load: f32,
+}
+
+/// Peak and RMS, one bar per channel. Red above 0 dB only where the signal really clips.
+pub fn vertical_meter(ui: &Ui, rect: egui::Rect, m: &MeterView, clips: bool) {
+    let th = Theme::current(ui.ctx());
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, th.lane);
+    let gap = 1.0;
+    let w = (rect.width() - gap) / 2.0;
+    let y = |v: f32| rect.bottom() - rect.height() * meter_scale(v);
+    for c in 0..2 {
+        let x = rect.left() + c as f32 * (w + gap);
+        let bar = |v: f32| egui::Rect::from_min_max(pos2(x, y(v)), pos2(x + w, rect.bottom()));
+        let color = if m.peak[c] >= 1.0 && clips {
+            th.meter_clip
+        } else if m.peak[c] >= 0.5 {
+            th.meter_hot
+        } else {
+            th.meter
+        };
+        p.rect_filled(bar(m.peak[c]), 0.0, theme::mix(color, th.lane, 0.5));
+        p.rect_filled(bar(m.rms[c].min(m.peak[c].max(m.rms[c]))), 0.0, color);
+    }
+    p.line_segment([pos2(rect.left(), y(1.0)), pos2(rect.right(), y(1.0))], Stroke::new(1.0, th.text3));
+}
+
+/// A button that opens a menu; its text is cut to the width.
+pub fn menu_button(ui: &mut Ui, text: &str, name: &str, width: f32, menu: impl FnOnce(&mut Ui)) {
+    let label = egui::RichText::new(text).font(theme::body(theme::SIZE_SMALL));
+    let size = vec2(width, theme::CONTROL_HEIGHT - theme::GRID);
+    // The default padding would make the button taller than its line.
+    let r = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = vec2(theme::GRID, 0.0);
+            ui.spacing_mut().interact_size.y = size.y;
+            ui.add_sized(size, egui::Button::new(label).truncate())
+        })
+        .inner;
+    r.widget_info(|| {
+        let mut w = WidgetInfo::labeled(Role::Button, true, name);
+        w.current_text_value = Some(text.to_owned());
+        w
+    });
+    egui::Popup::menu(&r).show(menu);
+    r.on_hover_text(format!("{name}: {text}"));
 }

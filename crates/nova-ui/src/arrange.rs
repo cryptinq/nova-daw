@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use nova_core::arrangement::{ClipContent, Placement, PlacementId, TrackId};
+use nova_core::arrangement::{ClipContent, Placement, PlacementId, Track, TrackId, TrackKind};
 use nova_core::edit::{self, Clipboard, Edge};
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{PPQ, Ticks};
@@ -16,7 +16,10 @@ use crate::nav;
 use crate::strings as s;
 use crate::theme::{self, Theme};
 
-pub const HEADER_WIDTH: f32 = 50.0 * theme::GRID;
+pub const HEADER_WIDTH: f32 = 58.0 * theme::GRID;
+/// Shift of a header per group around it.
+const INDENT: f32 = 2.0 * theme::GRID;
+const HEADER_METER: f32 = 2.0 * theme::GRID;
 pub const RULER_HEIGHT: f32 = 7.0 * theme::GRID;
 const BRACE_HEIGHT: f32 = 1.5 * theme::GRID;
 pub const SCRUB_HEIGHT: f32 = 4.0 * theme::GRID;
@@ -126,6 +129,8 @@ enum Drag {
     },
     /// `Ctrl+Alt+drag`: moves the view.
     Pan,
+    /// Track headers moved to another place in the list.
+    Header(TrackId),
     TrackHeight {
         track: TrackId,
         h0: f32,
@@ -149,6 +154,8 @@ pub struct ArrangeState {
     pub scroll_y: f32,
     pub heights: HashMap<TrackId, f32>,
     pub folded: HashSet<TrackId>,
+    /// Groups that hide their tracks.
+    pub closed: HashSet<TrackId>,
     pub selection: Selection,
     pub grid: Grid,
     pub clipboard: Option<Clipboard>,
@@ -177,6 +184,7 @@ impl Default for ArrangeState {
             scroll_y: 0.0,
             heights: HashMap::new(),
             folded: HashSet::new(),
+            closed: HashSet::new(),
             selection: Selection::None,
             grid: Grid::default(),
             clipboard: None,
@@ -214,6 +222,23 @@ impl ArrangeState {
 
     pub fn track_height(&self, id: TrackId) -> f32 {
         if self.folded.contains(&id) { FOLDED_HEIGHT } else { *self.heights.get(&id).unwrap_or(&DEFAULT_TRACK_HEIGHT) }
+    }
+
+    /// Returns and Main start low, at the bottom of the view.
+    pub fn pinned_height(&self, id: TrackId) -> f32 {
+        *self.heights.get(&id).unwrap_or(&FOLDED_HEIGHT)
+    }
+
+    /// In a closed group.
+    pub fn is_hidden(&self, p: &Project, t: &Track) -> bool {
+        let mut parent = t.parent;
+        while let Some(g) = parent {
+            if self.closed.contains(&g) {
+                return true;
+            }
+            parent = p.track(g).and_then(|t| t.parent);
+        }
+        false
     }
 
     pub(crate) fn x_of(&self, rect: Rect, t: Ticks) -> f32 {
@@ -274,6 +299,7 @@ fn rows(st: &ArrangeState, p: &Project, top: f32) -> Vec<(usize, f32, f32)> {
     p.tracks
         .iter()
         .enumerate()
+        .filter(|(_, t)| !st.is_hidden(p, t))
         .map(|(i, t)| {
             let h = st.track_height(t.id);
             let r = (i, y, h);
@@ -318,12 +344,18 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     let scrub = strip(signatures.bottom(), SCRUB_HEIGHT);
     let time_ruler =
         Rect::from_min_max(pos2(lanes_left, rect.bottom() - TIME_RULER_HEIGHT), pos2(lanes_right, rect.bottom()));
-    let lanes = Rect::from_min_max(pos2(lanes_left, scrub.bottom()), pos2(lanes_right, time_ruler.top()));
+    // Returns and Main stay at the bottom; the tracks keep at least half of the height.
+    let all = nova.project().returns.iter().chain([&nova.project().main]);
+    let pinned_h: f32 = all.map(|t| nova.arrange.pinned_height(t.id)).sum();
+    let pinned_h = pinned_h.min((time_ruler.top() - scrub.bottom()).max(0.0) / 2.0);
+    let split = time_ruler.top() - pinned_h;
+    let lanes = Rect::from_min_max(pos2(lanes_left, scrub.bottom()), pos2(lanes_right, split));
     let headers = Rect::from_min_max(pos2(lanes_right, lanes.top()), pos2(rect.right(), lanes.bottom()));
     let corner = Rect::from_min_max(pos2(lanes_right, rect.top()), pos2(rect.right(), lanes.top()));
-    let bottom_corner = Rect::from_min_max(pos2(lanes_right, lanes.bottom()), rect.max);
+    let bottom_corner = Rect::from_min_max(pos2(lanes_right, time_ruler.top()), rect.max);
     nova.arrange.lanes_rect = lanes;
     nav::follow(nova, lanes);
+    let pinned = Rect::from_min_max(pos2(lanes_left, split), pos2(rect.right(), time_ruler.top()));
     // A press in the lanes or headers takes the keyboard back from the ruler area.
     if ui.input(|i| {
         i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| lanes.contains(p) || headers.contains(p))
@@ -336,7 +368,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     painter.rect_filled(lanes, 0.0, th.lane);
 
     // Keep the vertical scroll inside the content.
-    let content_h: f32 = nova.project().tracks.iter().map(|t| nova.arrange.track_height(t.id)).sum();
+    let content_h: f32 = rows(&nova.arrange, nova.project(), 0.0).iter().map(|r| r.2).sum();
     let max_scroll = (content_h - lanes.height() + DEFAULT_TRACK_HEIGHT).max(0.0);
     nova.arrange.scroll_y = nova.arrange.scroll_y.clamp(0.0, max_scroll);
 
@@ -351,6 +383,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     nav::wave_zoom_ui(nova, ui, bottom_corner);
     time_ruler_ui(nova, ui, time_ruler);
     headers_ui(nova, ui, headers);
+    pinned_ui(nova, ui, pinned);
     drop_files(nova, ui, lanes);
 }
 
@@ -591,6 +624,10 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
             continue;
         }
         let track = &project.tracks[i];
+        if track.kind == TrackKind::Group {
+            group_summary(nova, &painter, &project, i, lanes, top, h);
+            continue;
+        }
         for c in &track.clips {
             let x0 = st.x_of(lanes, c.start);
             let x1 = st.x_of(lanes, c.end());
@@ -1176,120 +1213,12 @@ fn headers_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let painter = ui.painter_at(r);
     painter.rect_filled(r, 0.0, th.panel);
     painter.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, th.line));
-    let sel_tracks = nova.arrange.selection.tracks(&project);
     for &(i, top, h) in &rws {
         if top > r.bottom() || top + h < r.top() {
             continue;
         }
-        let t = &project.tracks[i];
         let row = Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), top + h));
-        let selected = sel_tracks.contains(&t.id);
-        let fill = if selected { th.raised } else { th.panel };
-        painter.rect_filled(row, 0.0, fill);
-        painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, th.line));
-        let color = theme::track_color(t.color);
-        painter.rect_filled(Rect::from_min_size(row.min, vec2(theme::GRID, h)), 0.0, color);
-
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    row.min + vec2(theme::GRID * 2.0, 0.0),
-                    pos2(row.right() - theme::GRID, top + FOLDED_HEIGHT),
-                ))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        child.set_clip_rect(row.intersect(r));
-        let folded = nova.arrange.folded.contains(&t.id);
-        let fold_glyph = if folded { egui_phosphor::regular::CARET_RIGHT } else { egui_phosphor::regular::CARET_DOWN };
-        let fold = child.add(egui::Button::new(egui::RichText::new(fold_glyph).font(theme::icons(14.0))).frame(false));
-        let fold = fold.on_hover_text(s::FOLD_TRACK);
-        if fold.clicked() {
-            nova.arrange.toggle_fold(t.id);
-        }
-        // Track activator: shows the track number, lit when the track plays.
-        let num = (i + 1).to_string();
-        let act = crate::widgets::toggle(&mut child, t.active, &num, s::TRACK_ACTIVATOR, th.accent, s::TRACK_ACTIVATOR);
-        if act.clicked() {
-            let id = t.id;
-            nova.history.edit(s::UNDO_TRACK_ACTIVATOR, |p| {
-                if let Some(t) = p.tracks.iter_mut().find(|t| t.id == id) {
-                    Arc::make_mut(t).active = !t.active;
-                }
-            });
-        }
-        match &mut nova.arrange.renaming {
-            Some((id, text)) if *id == t.id => {
-                let te = child.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
-                te.request_focus();
-                let (enter, esc) = child.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-                if te.lost_focus() || enter || esc {
-                    let (id, name) = (t.id, text.trim().to_owned());
-                    nova.arrange.renaming = None;
-                    if !esc && !name.is_empty() {
-                        nova.history.edit(s::UNDO_RENAME_TRACK, |p| {
-                            if let Some(t) = p.tracks.iter_mut().find(|t| t.id == id) {
-                                let t = Arc::make_mut(t);
-                                t.name = name;
-                                t.name_is_auto = false;
-                            }
-                        });
-                    }
-                }
-            }
-            _ => {
-                let name = child.add(
-                    egui::Label::new(egui::RichText::new(&t.name).color(th.text)).truncate().sense(Sense::click()),
-                );
-                if name.double_clicked() {
-                    nova.arrange.renaming = Some((t.id, t.name.clone()));
-                } else if name.clicked() {
-                    select_track(nova, t.id, ui.input(|i| i.modifiers));
-                }
-            }
-        }
-        let row_resp = ui.interact(row, ui.scope_id().with(("header", t.id)), Sense::click());
-        if row_resp.clicked() {
-            select_track(nova, t.id, ui.input(|i| i.modifiers));
-        }
-        row_resp.context_menu(|ui| {
-            if ui.button(s::RENAME).clicked() {
-                nova.arrange.renaming = Some((t.id, t.name.clone()));
-                ui.close();
-            }
-            if ui.button(s::DUPLICATE_TRACK).clicked() {
-                let id = t.id;
-                nova.history.edit(s::UNDO_DUPLICATE_TRACK, |p| {
-                    edit::duplicate_track(p, id);
-                });
-                ui.close();
-            }
-            if ui.button(s::DELETE_TRACK).clicked() {
-                let id = t.id;
-                nova.history.edit(s::UNDO_DELETE_TRACK, |p| edit::delete_tracks(p, &[id]));
-                nova.arrange.selection = Selection::None;
-                ui.close();
-            }
-        });
-        // Bottom edge of a header resizes the track.
-        let grip = Rect::from_min_max(pos2(row.left(), row.bottom() - theme::GRID), row.max);
-        let g = ui
-            .interact(grip, ui.scope_id().with(("grip", t.id)), Sense::drag())
-            .on_hover_cursor(CursorIcon::ResizeVertical);
-        if g.drag_started()
-            && let Some(p) = g.interact_pointer_pos()
-        {
-            nova.arrange.drag = Some(Drag::TrackHeight { track: t.id, h0: h, grab_y: p.y });
-        }
-        if g.dragged()
-            && let (Some(Drag::TrackHeight { track, h0, grab_y }), Some(p)) =
-                (nova.arrange.drag.clone(), g.interact_pointer_pos())
-        {
-            nova.arrange.folded.remove(&track);
-            nova.arrange.heights.insert(track, (h0 + p.y - grab_y).clamp(MIN_UNFOLDED_HEIGHT, MAX_TRACK_HEIGHT));
-        }
-        if g.drag_stopped() {
-            nova.arrange.drag = None;
-        }
+        header_row(nova, ui, &project, &project.tracks[i], row, r);
     }
     // Empty area below the tracks: double-click adds an audio track.
     let last = rws.last().map_or(r.top(), |(_, top, h)| top + h);
@@ -1299,19 +1228,302 @@ fn headers_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
         if e.double_clicked() {
             crate::commands::run(nova, crate::keymap::Action::NewAudioTrack);
         }
+        e.context_menu(|ui| insert_menu(nova, ui));
+    }
+    move_headers(nova, ui, &project, &rws, r);
+}
+
+/// Dragged headers: a line shows where they go; dropping on the middle of a group puts them
+/// in it.
+fn move_headers(nova: &mut Nova, ui: &mut Ui, p: &Project, rws: &[(usize, f32, f32)], r: Rect) {
+    let Some(Drag::Header(id)) = nova.arrange.drag else { return };
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else { return };
+    let th = Theme::current(ui.ctx());
+    let painter = ui.painter_at(r);
+    let after = |i: usize| p.tracks.get(i).map(|t| t.id);
+    let target = match row_at(rws, pos.y) {
+        Some(i) => {
+            let (_, top, h) = rws[rws.iter().position(|x| x.0 == i).unwrap_or(0)];
+            let t = &p.tracks[i];
+            let part = (pos.y - top) / h;
+            let open = !nova.arrange.closed.contains(&t.id);
+            if t.kind == TrackKind::Group && (0.25..0.75).contains(&part) {
+                let row = Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), top + h));
+                painter.rect_stroke(row, 0.0, Stroke::new(2.0, th.accent), StrokeKind::Inside);
+                (after(p.subtree_end(i)), Some(t.id))
+            } else {
+                let y = if part < 0.5 { top } else { top + h };
+                painter.line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(2.0, th.accent));
+                if part < 0.5 {
+                    (Some(t.id), t.parent)
+                } else if t.kind == TrackKind::Group && open {
+                    (after(i + 1), Some(t.id))
+                } else {
+                    (after(p.subtree_end(i)), t.parent)
+                }
+            }
+        }
+        None => (None, None),
+    };
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    if ui.input(|i| i.pointer.any_released()) {
+        nova.arrange.drag = None;
+        let ids = match &nova.arrange.selection {
+            Selection::Tracks(v) if v.contains(&id) => v.clone(),
+            _ => vec![id],
+        };
+        // In front of the first track that does not move.
+        let (mut before, parent) = target;
+        while let Some(b) = before.filter(|b| ids.contains(b)) {
+            before = p.track_index(b).and_then(|i| after(p.subtree_end(i)));
+        }
+        if p.tracks.iter().any(|t| ids.contains(&t.id)) {
+            nova.history.edit(s::UNDO_MOVE_TRACKS, |p| {
+                edit::move_tracks(p, &ids, before, parent);
+            });
+        }
     }
 }
 
-fn select_track(nova: &mut Nova, id: TrackId, mods: egui::Modifiers) {
+/// Returns and Main: header on the right, empty lane on the left.
+fn pinned_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
+    let th = Theme::current(ui.ctx());
+    let p = nova.project().clone();
+    ui.painter().rect_filled(r, 0.0, th.lane);
+    let headers = Rect::from_min_max(pos2(r.right() - HEADER_WIDTH, r.top()), r.max);
+    let mut top = r.top();
+    for t in p.returns.iter().chain([&p.main]) {
+        let h = nova.arrange.pinned_height(t.id);
+        if top < r.bottom() {
+            let row = Rect::from_min_max(pos2(headers.left(), top), pos2(headers.right(), top + h));
+            header_row(nova, ui, &p, t, row, headers);
+            let y = top + h;
+            ui.painter_at(r).line_segment([pos2(r.left(), y), pos2(headers.left(), y)], Stroke::new(1.0, th.line));
+        }
+        top += h;
+    }
+    ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, th.text3));
+}
+
+/// One track header. More controls appear as the track gets taller.
+fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, row: Rect, area: Rect) {
+    let th = Theme::current(ui.ctx());
+    let painter = ui.painter_at(area);
+    let pinned = matches!(t.kind, TrackKind::Return | TrackKind::Main);
+    let selected = nova.arrange.selection.tracks(project).contains(&t.id);
+    painter.rect_filled(row, 0.0, if selected { th.raised } else { th.panel });
+    painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, th.line));
+    let color = if t.kind == TrackKind::Main { th.text3 } else { theme::track_color(t.color) };
+    let left = row.left() + project.depth(t.id) as f32 * INDENT;
+    painter.rect_filled(Rect::from_min_size(pos2(left, row.top()), vec2(theme::GRID, row.height())), 0.0, color);
+    let bars = Rect::from_min_max(pos2(row.right() - HEADER_METER, row.top() + 1.0), row.max - vec2(0.0, 1.0));
+    crate::widgets::vertical_meter(ui, bars.intersect(area), &nova.mixer.meter(t.id), crate::strip::clips(t));
+
+    // Behind the controls: selection, menu, dragging.
+    let back = ui.interact(row.intersect(area), ui.scope_id().with(("header", t.id)), Sense::click_and_drag());
+    if back.clicked() {
+        select_track(nova, t.id, ui.input(|i| i.modifiers));
+    }
+    if back.drag_started_by(egui::PointerButton::Primary) && !pinned {
+        nova.arrange.drag = Some(Drag::Header(t.id));
+    }
+    track_menu(nova, &back, t);
+
+    let inner = Rect::from_min_max(pos2(left + 1.5 * theme::GRID, row.top()), pos2(bars.left() - 2.0, row.bottom()));
+    let line = |k: usize| {
+        Rect::from_min_size(inner.min + vec2(0.0, k as f32 * FOLDED_HEIGHT), vec2(inner.width(), FOLDED_HEIGHT))
+    };
+    let shown = |k: usize| row.height() >= (k + 1) as f32 * FOLDED_HEIGHT;
+    let begin = |ui: &mut Ui, k: usize| {
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(line(k)).layout(layout));
+        child.set_clip_rect(row.intersect(area));
+        child.spacing_mut().item_spacing.x = theme::GRID / 2.0;
+        child
+    };
+
+    let mut child = begin(ui, 0);
+    let (unfolded, tip) = match t.kind {
+        TrackKind::Group => (!nova.arrange.closed.contains(&t.id), s::FOLD_GROUP),
+        _ if pinned => (nova.arrange.heights.contains_key(&t.id), s::FOLD_TRACK),
+        _ => (!nova.arrange.folded.contains(&t.id), s::FOLD_TRACK),
+    };
+    let glyph = if unfolded { egui_phosphor::regular::CARET_DOWN } else { egui_phosphor::regular::CARET_RIGHT };
+    let fold = child.add(egui::Button::new(egui::RichText::new(glyph).font(theme::icons(12.0))).frame(false));
+    let name = s::of(tip, &t.name);
+    fold.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    if fold.on_hover_text(tip).clicked() {
+        nova.arrange.toggle_open(t);
+    }
+    let switches = match t.kind {
+        TrackKind::Main => 0.0,
+        TrackKind::Audio => 3.0,
+        _ => 2.0,
+    } * (theme::CONTROL_HEIGHT + theme::GRID + theme::GRID / 2.0);
+    let width = (child.available_width() - switches).max(0.0);
+    child.allocate_ui(vec2(width, FOLDED_HEIGHT), |ui| {
+        ui.set_min_width(width);
+        track_name(nova, ui, t);
+    });
+    crate::strip::switches(nova, &mut child, t);
+
+    if shown(1) {
+        let mut ui = begin(ui, 1);
+        crate::strip::volume_field(nova, &mut ui, t);
+        crate::strip::pan(nova, &mut ui, t);
+        if t.kind == TrackKind::Return {
+            crate::strip::pre_post(nova, &mut ui, t);
+        } else if t.kind == TrackKind::Audio {
+            ui.add_space(theme::GRID);
+            crate::strip::monitor(nova, &mut ui, t);
+        }
+    }
+    if shown(2) {
+        let mut ui = begin(ui, 2);
+        let w = ui.available_width();
+        if t.kind == TrackKind::Audio {
+            let half = (w - ui.spacing().item_spacing.x) / 2.0;
+            crate::strip::input_menu(nova, &mut ui, t, half);
+            crate::strip::output_menu(nova, &mut ui, t, half);
+        } else {
+            crate::strip::output_menu(nova, &mut ui, t, w);
+        }
+    }
+    if shown(3) && t.kind != TrackKind::Main {
+        let mut ui = begin(ui, 3);
+        for (k, ret) in project.returns.iter().enumerate() {
+            crate::strip::send(nova, &mut ui, t, k, ret);
+        }
+    }
+    if shown(4) {
+        crate::strip::delay(nova, &mut begin(ui, 4), t);
+    }
+
+    // Bottom edge of a header resizes the track.
+    let grip = Rect::from_min_max(pos2(row.left(), row.bottom() - theme::GRID), row.max).intersect(area);
+    let g = ui.interact(grip, ui.scope_id().with(("grip", t.id)), Sense::drag());
+    let g = g.on_hover_cursor(CursorIcon::ResizeVertical);
+    if g.drag_started()
+        && let Some(p) = g.interact_pointer_pos()
+    {
+        nova.arrange.drag = Some(Drag::TrackHeight { track: t.id, h0: row.height(), grab_y: p.y });
+    }
+    if g.dragged()
+        && let (Some(Drag::TrackHeight { track, h0, grab_y }), Some(p)) =
+            (nova.arrange.drag.clone(), g.interact_pointer_pos())
+    {
+        // Rows at the bottom of the view grow upwards.
+        let d = if pinned { grab_y - p.y } else { p.y - grab_y };
+        nova.arrange.folded.remove(&track);
+        nova.arrange.heights.insert(track, (h0 + d).clamp(MIN_UNFOLDED_HEIGHT, MAX_TRACK_HEIGHT));
+    }
+    if g.drag_stopped() {
+        nova.arrange.drag = None;
+    }
+}
+
+fn track_name(nova: &mut Nova, ui: &mut Ui, t: &Track) {
+    let th = Theme::current(ui.ctx());
+    match &mut nova.arrange.renaming {
+        Some((id, text)) if *id == t.id => {
+            let te = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+            te.request_focus();
+            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if te.lost_focus() || enter || esc {
+                let (id, name) = (t.id, text.trim().to_owned());
+                nova.arrange.renaming = None;
+                if !esc && !name.is_empty() {
+                    nova.history.edit(s::UNDO_RENAME_TRACK, |p| {
+                        if let Some(t) = edit::track_mut(p, id) {
+                            t.name = name;
+                            t.name_is_auto = false;
+                        }
+                    });
+                }
+            }
+        }
+        _ => {
+            let label = egui::Label::new(egui::RichText::new(&t.name).color(th.text)).truncate().sense(Sense::click());
+            let name = ui.add(label);
+            if name.double_clicked() {
+                nova.arrange.renaming = Some((t.id, t.name.clone()));
+            } else if name.clicked() {
+                select_track(nova, t.id, ui.input(|i| i.modifiers));
+            }
+        }
+    }
+}
+
+fn insert_menu(nova: &mut Nova, ui: &mut Ui) {
+    use crate::keymap::Action as A;
+    for (label, action) in [(s::INSERT_AUDIO_TRACK, A::NewAudioTrack), (s::INSERT_RETURN, A::NewReturn)] {
+        let shortcut = nova.keymap.shortcut(action).unwrap_or_default();
+        if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+            crate::commands::run(nova, action);
+            ui.close();
+        }
+    }
+}
+
+/// Context menu of a track, in its header and in the Mixer.
+pub fn track_menu(nova: &mut Nova, resp: &egui::Response, t: &Track) {
+    use crate::keymap::Action as A;
+    if resp.secondary_clicked() && !matches!(&nova.arrange.selection, Selection::Tracks(v) if v.contains(&t.id)) {
+        nova.arrange.selection = Selection::Tracks(vec![t.id]);
+    }
+    resp.context_menu(|ui| {
+        let mut items = vec![(s::RENAME, A::Rename)];
+        if matches!(t.kind, TrackKind::Audio | TrackKind::Group) {
+            items.push((s::DUPLICATE_TRACK, A::Duplicate));
+            items.push((s::GROUP_TRACKS, A::GroupTracks));
+        }
+        if t.kind == TrackKind::Group {
+            items.push((s::UNGROUP_TRACKS, A::UngroupTracks));
+        }
+        if t.kind != TrackKind::Main {
+            items.push((s::DELETE_TRACK, A::Delete));
+        }
+        for (label, action) in items {
+            let shortcut = nova.keymap.shortcut(action).unwrap_or_default();
+            if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+                crate::commands::run(nova, action);
+                ui.close();
+            }
+        }
+        ui.separator();
+        insert_menu(nova, ui);
+    });
+}
+
+/// The clips inside a group, in small on the group's row.
+fn group_summary(nova: &Nova, painter: &egui::Painter, p: &Project, i: usize, lanes: Rect, top: f32, h: f32) {
+    let th = Theme::current(painter.ctx());
+    let inside: Vec<_> = p.tracks[i + 1..p.subtree_end(i)].iter().filter(|t| t.kind == TrackKind::Audio).collect();
+    let step = (h - 2.0) / inside.len().max(1) as f32;
+    for (k, t) in inside.iter().enumerate() {
+        let y = top + 1.0 + k as f32 * step;
+        for c in &t.clips {
+            let (x0, x1) = (nova.arrange.x_of(lanes, c.start), nova.arrange.x_of(lanes, c.end()));
+            if x1 < lanes.left() || x0 > lanes.right() {
+                continue;
+            }
+            let (_, body, _) = clip_colors(&th, c.clip.color, t.active && c.clip.active, false);
+            let r = Rect::from_min_max(pos2(x0, y), pos2(x1.max(x0 + 1.0), y + (step - 1.0).max(1.0)));
+            painter.rect_filled(r, 0.0, body);
+        }
+    }
+}
+
+pub fn select_track(nova: &mut Nova, id: TrackId, mods: egui::Modifiers) {
     let mut v = match &nova.arrange.selection {
         Selection::Tracks(v) if mods.command || mods.shift => v.clone(),
         _ => Vec::new(),
     };
     if mods.shift
         && let Some(&last) = v.last()
+        && let (Some(a), Some(b)) = (nova.project().track_index(last), nova.project().track_index(id))
     {
         let p = nova.project();
-        let (a, b) = (p.track_index(last).unwrap_or(0), p.track_index(id).unwrap_or(0));
         for t in &p.tracks[a.min(b)..=a.max(b)] {
             if !v.contains(&t.id) {
                 v.push(t.id);
@@ -1332,6 +1544,23 @@ impl ArrangeState {
 
     pub fn lanes_height(&self) -> f32 {
         self.lanes_rect.height()
+    }
+
+    /// The caret of a header: hides the tracks of a group, folds the others.
+    pub fn toggle_open(&mut self, t: &Track) {
+        match t.kind {
+            TrackKind::Group => {
+                if !self.closed.remove(&t.id) {
+                    self.closed.insert(t.id);
+                }
+            }
+            TrackKind::Return | TrackKind::Main => {
+                if self.heights.remove(&t.id).is_none() {
+                    self.heights.insert(t.id, DEFAULT_TRACK_HEIGHT);
+                }
+            }
+            TrackKind::Audio => self.toggle_fold(t.id),
+        }
     }
 
     pub fn toggle_fold(&mut self, id: TrackId) {

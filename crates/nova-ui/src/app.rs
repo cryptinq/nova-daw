@@ -113,6 +113,7 @@ pub struct Nova {
     pub view: ViewState,
     pub arrange: crate::arrange::ArrangeState,
     pub clip_view: crate::clip_view::ClipViewState,
+    pub mixer: crate::strip::MixerView,
     pub media: crate::media::Media,
     pub audio: Box<dyn AudioPort>,
     pub status: Status,
@@ -140,6 +141,7 @@ impl Nova {
             view: ViewState::default(),
             arrange: crate::arrange::ArrangeState::default(),
             clip_view: crate::clip_view::ClipViewState::default(),
+            mixer: Default::default(),
             media: crate::media::Media::default(),
             audio,
             status: Status::default(),
@@ -265,6 +267,10 @@ impl Nova {
                 self.clip_view.open = !self.clip_view.open;
                 self.view.focus = Context::Arrangement;
             }
+            Action::ToggleMixer => self.mixer.open = !self.mixer.open,
+            Action::MixerIo => self.mixer.io = !self.mixer.io,
+            Action::MixerSends => self.mixer.sends = !self.mixer.sends,
+            Action::MixerReturns => self.mixer.returns = !self.mixer.returns,
             other if self.view.focus == Context::Clip && crate::clip_view::run(self, other) => {}
             other => crate::commands::run(self, other),
         }
@@ -302,6 +308,7 @@ impl Nova {
         }
         self.audio.collect();
         self.status = self.audio.status();
+        crate::strip::update(self, ctx.input(|i| i.stable_dt));
         let th = Theme::current(&ctx);
 
         egui::Panel::top("control-bar")
@@ -319,6 +326,24 @@ impl Nova {
                 .show_separator_line(false)
                 .frame(egui::Frame::NONE.fill(th.panel))
                 .show(ui, |ui| crate::clip_view::show(self, ui));
+        }
+        if self.mixer.open {
+            egui::Panel::bottom("mixer")
+                .exact_size(self.mixer.height)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(th.panel))
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    let pressed = |i: &egui::InputState| {
+                        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
+                    };
+                    if ui.input(pressed) {
+                        // Track commands act on the selected strips.
+                        self.view.focus = Context::Arrangement;
+                    }
+                    crate::mixer_view::show(self, ui);
+                });
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(th.window)).show(ui, |ui| {
             let rect = ui.max_rect();
@@ -346,13 +371,18 @@ impl Nova {
             };
             ui.label(egui::RichText::new(msg).color(th.text2).font(theme::body(theme::SIZE_SMALL)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let tip = match self.keymap.shortcut(Action::ToggleClipView) {
-                    Some(k) => format!("{} ({k})", strings::CLIP_VIEW_TIP),
-                    None => strings::CLIP_VIEW_TIP.to_owned(),
-                };
-                let text = egui::RichText::new(strings::CLIP_VIEW).font(theme::body(theme::SIZE_SMALL));
-                if ui.selectable_label(self.clip_view.open, text).on_hover_text(tip).clicked() {
-                    self.act(Action::ToggleClipView, 0.0);
+                for (action, on, name, tip) in [
+                    (Action::ToggleClipView, self.clip_view.open, strings::CLIP_VIEW, strings::CLIP_VIEW_TIP),
+                    (Action::ToggleMixer, self.mixer.open, strings::MIXER, strings::MIXER_TIP),
+                ] {
+                    let tip = match self.keymap.shortcut(action) {
+                        Some(k) => format!("{tip} ({k})"),
+                        None => tip.to_owned(),
+                    };
+                    let text = egui::RichText::new(name).font(theme::body(theme::SIZE_SMALL));
+                    if ui.selectable_label(on, text).on_hover_text(tip).clicked() {
+                        self.act(action, 0.0);
+                    }
                 }
                 let text = match self.audio.device() {
                     Some(d) => format!(
