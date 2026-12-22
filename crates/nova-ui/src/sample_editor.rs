@@ -330,7 +330,7 @@ fn draw_wave(nova: &Nova, painter: &egui::Painter, wave: Rect, c: &Placement, ax
     let (_, _, color) = crate::arrange::clip_colors(&th, c.clip.color, c.clip.active, false);
     let Some((asset, _)) = c.clip.audio() else { return };
     let Some(peaks) = nova.media.peaks(asset) else {
-        let msg = nova.media.error(asset).unwrap_or(s::ANALYZING);
+        let msg = crate::missing::text(nova, asset);
         painter.text(wave.center(), Align2::CENTER_CENTER, msg, theme::body(theme::SIZE_BODY), th.text2);
         return;
     };

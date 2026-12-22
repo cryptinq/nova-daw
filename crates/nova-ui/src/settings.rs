@@ -31,6 +31,7 @@ pub enum Tab {
     Record,
     Midi,
     Plugins,
+    Library,
 }
 
 const BUFFER_SIZES: [u32; 8] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
@@ -72,6 +73,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
                 (Tab::Record, s::TAB_RECORD),
                 (Tab::Midi, s::TAB_MIDI),
                 (Tab::Plugins, s::TAB_PLUGINS),
+                (Tab::Library, s::LIBRARY),
             ] {
                 let text = egui::RichText::new(name).font(theme::body(theme::SIZE_LARGE));
                 if ui.selectable_label(nova.view.settings_tab == tab, text).clicked() {
@@ -85,6 +87,9 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         }
         if nova.view.settings_tab == Tab::Record {
             return record_tab(nova, ui);
+        }
+        if nova.view.settings_tab == Tab::Library {
+            return crate::places::tab(nova, ui);
         }
         if nova.view.settings_tab == Tab::Midi {
             return midi_tab(nova, ui);

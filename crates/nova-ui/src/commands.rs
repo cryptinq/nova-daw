@@ -407,10 +407,15 @@ fn fade_range(p: &mut Project, tracks: &[TrackId], range: TickRange) {
 }
 
 /// Where files written by Nova go: next to the saved project, else in the cache.
+/// Where the files of a project stay until it is saved; they go to its folder then.
+pub fn unsaved_dir() -> PathBuf {
+    nova_io::decode::data_dir().join("Unsaved")
+}
+
 pub fn processed_dir(nova: &Nova, kind: &str) -> PathBuf {
     let base = match &nova.view.file {
         Some(f) => f.parent().map(Path::to_path_buf).unwrap_or_default().join("Samples").join("Processed"),
-        None => nova_io::decode::cache_dir().join("Unsaved").join("Samples").join("Processed"),
+        None => unsaved_dir().join("Samples").join("Processed"),
     };
     base.join(kind)
 }
@@ -419,7 +424,7 @@ pub fn processed_dir(nova: &Nova, kind: &str) -> PathBuf {
 pub fn recorded_dir(nova: &Nova) -> PathBuf {
     let base = match &nova.view.file {
         Some(f) => f.parent().map(Path::to_path_buf).unwrap_or_default(),
-        None => nova_io::decode::data_dir().join("Unsaved"),
+        None => unsaved_dir(),
     };
     base.join("Samples").join("Recorded")
 }

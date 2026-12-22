@@ -139,6 +139,10 @@ pub enum Action {
     Save,
     SaveAs,
     Export,
+    SaveCopy,
+    CollectAll,
+    SaveDefault,
+    SaveTemplate,
 }
 
 /// Where a binding applies. `Global` bindings work in every focus area.

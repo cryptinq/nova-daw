@@ -119,6 +119,12 @@ pub struct ViewState {
     pub settings_tab: settings::Tab,
     /// The clip about to be sliced.
     pub slicing: Option<crate::slicing::Slicing>,
+    /// What "Collect All and Save" takes, while it is asked.
+    pub collect: Option<crate::collect::Collect>,
+    /// Name of a new template.
+    pub template: Option<String>,
+    /// Title of the window.
+    title: String,
     /// Recent tap times, seconds.
     pub taps: Vec<f64>,
     /// Shown in the status bar.
@@ -154,6 +160,9 @@ impl Default for ViewState {
             settings_open: false,
             settings: settings::Cache::default(),
             slicing: None,
+            collect: None,
+            template: None,
+            title: String::new(),
             settings_tab: Default::default(),
             taps: Vec::new(),
             message: String::new(),
@@ -187,6 +196,8 @@ pub struct Nova {
     pub plugins: crate::plugins::PluginHost,
     pub media: crate::media::Media,
     pub export: crate::export::Export,
+    pub places: crate::places::Places,
+    pub missing: crate::missing::Missing,
     /// What is being done apart: nothing else is, meanwhile.
     pub work: Option<crate::work::Work>,
     pub audio: Box<dyn AudioPort>,
@@ -229,6 +240,8 @@ impl Nova {
             plugins: Default::default(),
             media: crate::media::Media::default(),
             export: Default::default(),
+            places: Default::default(),
+            missing: Default::default(),
             work: None,
             audio,
             status: Status::default(),
@@ -380,6 +393,10 @@ impl Nova {
             Action::Open => crate::files::open_dialog(self),
             Action::Save => crate::files::save(self, false),
             Action::SaveAs => crate::files::save(self, true),
+            Action::SaveCopy => crate::files::save_copy(self),
+            Action::CollectAll => crate::collect::ask(self),
+            Action::SaveDefault => crate::places::save_template(self, None),
+            Action::SaveTemplate => self.view.template = Some(String::new()),
             Action::Export => crate::export::ask(self),
             Action::ToggleClipView => {
                 self.clip_view.open = !self.clip_view.open;
@@ -450,6 +467,12 @@ impl Nova {
         crate::automation::update(self);
         crate::automation::draw_key(self, &ctx);
         crate::plugins::update(self, &ctx);
+        crate::missing::update(self, &ctx);
+        crate::places::update(self);
+        self.title(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !crate::files::may_close(self) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.arrange.start_frame();
         self.automation.rows.clear();
         crate::strip::update(self, ctx.input(|i| i.stable_dt));
@@ -506,11 +529,24 @@ impl Nova {
         }
         crate::slicing::window(self, &ctx);
         crate::export::window(self, &ctx);
+        crate::collect::window(self, &ctx);
+        crate::places::window(self, &ctx);
+        crate::missing::window(self, &ctx);
         crate::work::window(self, &ctx);
         crate::live::update(self, &ctx);
         self.sync_plan();
         if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    /// The name of the project, in the title of the window.
+    fn title(&mut self, ctx: &egui::Context) {
+        let name = self.view.file.as_ref().and_then(|f| f.file_stem()).map(|n| n.to_string_lossy());
+        let title = strings::window_title(name.as_deref(), self.is_dirty());
+        if self.view.title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.view.title = title;
         }
     }
 
@@ -526,6 +562,7 @@ impl Nova {
                 None if self.media.busy() > 0 => strings::decoding(self.media.busy()),
                 None => self.view.message.clone(),
             };
+            crate::missing::warning(self, ui);
             ui.label(egui::RichText::new(msg).color(th.text2).font(theme::body(theme::SIZE_SMALL)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (action, on, name, tip) in [

@@ -124,7 +124,9 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     (nova.notes.pitch_lock, nova.notes.preview) = (pitch_lock, preview);
     nova.device_view = Default::default();
     nova.export = Default::default();
+    nova.missing = Default::default();
     nova.plugins.close_project();
+    nova.media.close_project();
     nova.view.insert = Ticks::ZERO;
     nova.view.file = file;
     nova.saved_revision = nova.history.revision();
@@ -150,9 +152,29 @@ fn confirm_discard(nova: &mut Nova) -> bool {
     }
 }
 
+/// The window is about to close.
+pub fn may_close(nova: &mut Nova) -> bool {
+    confirm_discard(nova)
+}
+
+/// An empty project, or the default one of the user.
 pub fn new(nova: &mut Nova) {
     if confirm_discard(nova) {
-        replace(nova, Project::default(), None);
+        start(nova);
+    }
+}
+
+pub fn start(nova: &mut Nova) {
+    match nova.places.default_project().filter(|f| f.is_file()) {
+        Some(f) => load(nova, &f, false),
+        None => replace(nova, Project::default(), None),
+    }
+}
+
+/// A project that starts as a template.
+pub fn new_from(nova: &mut Nova, template: &Path) {
+    if confirm_discard(nova) {
+        load(nova, template, false);
     }
 }
 
@@ -166,41 +188,72 @@ pub fn open_dialog(nova: &mut Nova) {
 }
 
 pub fn open(nova: &mut Nova, path: &Path) {
+    load(nova, path, true);
+}
+
+/// `keep`: saving writes to the same file.
+fn load(nova: &mut Nova, path: &Path, keep: bool) {
     match nova_project::load_with_view(path) {
         Ok((p, v)) => {
-            replace(nova, p, Some(path.to_path_buf()));
+            let path = std::path::absolute(path).unwrap_or(path.to_path_buf());
+            replace(nova, p, keep.then_some(path));
             apply_view(nova, &v);
             nova.view.message.clear();
+            crate::missing::check(nova);
         }
         Err(e) => nova.view.message = format!("{}: {e}", path.display()),
     }
 }
 
+fn ask_where(nova: &Nova) -> Option<PathBuf> {
+    let name = nova.view.file.as_ref().and_then(|f| f.file_name());
+    let name =
+        name.map_or(format!("{}.{}", s::UNTITLED, nova_project::EXTENSION), |n| n.to_string_lossy().into_owned());
+    let mut ask = rfd::FileDialog::new().add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION]).set_file_name(name);
+    if let Some(dir) = nova.view.file.as_ref().and_then(|f| f.parent()) {
+        ask = ask.set_directory(dir);
+    }
+    let mut p = ask.save_file()?;
+    if p.extension().is_none_or(|e| e != nova_project::EXTENSION) {
+        p = PathBuf::from(format!("{}.{}", p.display(), nova_project::EXTENSION));
+    }
+    Some(nova_project::folder::place(&p))
+}
+
 /// Saves to the current file, or asks where (`as_new`, or never saved).
 pub fn save(nova: &mut Nova, as_new: bool) {
-    let path = match (&nova.view.file, as_new) {
-        (Some(p), false) => p.clone(),
-        _ => {
-            let Some(mut p) = rfd::FileDialog::new()
-                .add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION])
-                .set_file_name(format!("{}.{}", s::UNTITLED, nova_project::EXTENSION))
-                .save_file()
-            else {
-                return;
-            };
-            if p.extension().is_none() {
-                p.set_extension(nova_project::EXTENSION);
-            }
-            p
-        }
+    let path = nova.view.file.clone().filter(|_| !as_new).or_else(|| ask_where(nova));
+    if let Some(path) = path {
+        save_to(nova, &path);
+    }
+}
+
+/// Saves elsewhere, and goes on with the current file.
+pub fn save_copy(nova: &mut Nova) {
+    let Some(path) = ask_where(nova) else { return };
+    nova.view.message = match write(nova, &path) {
+        Ok(()) => s::saved(&path.display().to_string()),
+        Err(e) => format!("{}: {e}", path.display()),
     };
-    save_to(nova, &path);
+}
+
+/// Writes the project as it is, keeping the version that was there.
+pub fn write(nova: &mut Nova, path: &Path) -> Result<(), nova_project::Error> {
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    // The plug-ins give their complete state.
+    let project = nova.plugins.rack.stamp(nova.project());
+    nova_project::folder::backup(path)?;
+    nova_project::save_with_view(&project, &view_json(nova), path)
 }
 
 pub fn save_to(nova: &mut Nova, path: &Path) {
-    // The plug-ins give their complete state.
-    let project = nova.plugins.rack.stamp(nova.project());
-    match nova_project::save_with_view(&project, &view_json(nova), path) {
+    let done = bring_in(nova, path).map_err(nova_project::Error::from).and_then(|old| {
+        write(nova, path)?;
+        // They are in the project now, and the project is safe.
+        old.iter().for_each(|f| _ = std::fs::remove_file(f));
+        Ok(())
+    });
+    match done {
         Ok(()) => {
             nova.view.file = Some(path.to_path_buf());
             nova.saved_revision = nova.history.revision();
@@ -208,6 +261,24 @@ pub fn save_to(nova: &mut Nova, path: &Path) {
         }
         Err(e) => nova.view.message = format!("{}: {e}", path.display()),
     }
+}
+
+/// Copies what was recorded or made before the first save to the folder of the project.
+/// Returns the files that are no longer needed.
+fn bring_in(nova: &mut Nova, path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let from = crate::commands::unsaved_dir();
+    let p = nova.project();
+    let here = |id: &nova_core::arrangement::AssetId| Path::new(&p.assets[id].path).starts_with(&from);
+    let ids: Vec<_> =
+        nova_project::folder::used(p).into_iter().filter(|id| p.assets.contains_key(id) && here(id)).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let old = ids.iter().map(|id| PathBuf::from(&p.assets[id].path)).collect();
+    let to = |f: &Path| f.strip_prefix(&from).ok().and_then(|f| f.parent()).unwrap_or(Path::new("")).to_path_buf();
+    let new = nova_project::folder::collect(p, &ids, path.parent().unwrap_or(Path::new("")), &to, &|_| true)?;
+    nova.history.amend(|p| nova_project::folder::moved(p, &new));
+    Ok(old)
 }
 
 const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];

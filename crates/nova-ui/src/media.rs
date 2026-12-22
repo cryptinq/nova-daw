@@ -96,6 +96,12 @@ impl Media {
         }
     }
 
+    /// Another project is opened: its files have numbers of their own.
+    pub fn close_project(&mut self) {
+        let version = self.version + 1;
+        *self = Media { version, ..Media::new(self.library.rate) };
+    }
+
     pub fn library(&self) -> &Library {
         &self.library
     }
@@ -172,6 +178,15 @@ impl Media {
             self.version += 1;
         }
         changed
+    }
+
+    /// The file is elsewhere now: it is read again.
+    pub fn forget(&mut self, asset: AssetId) {
+        self.errors.remove(&asset);
+        self.library.files.remove(&asset);
+        self.library.analysis.remove(&asset);
+        self.peaks.remove(&asset);
+        self.version += 1;
     }
 
     /// Waits until nothing is pending (tests and offline work).

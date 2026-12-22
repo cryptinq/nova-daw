@@ -4,6 +4,7 @@
 //! versions are migrated on load.
 #![forbid(unsafe_code)]
 
+pub mod folder;
 pub mod midi_file;
 
 use std::io::Write;
@@ -78,13 +79,18 @@ pub fn from_bytes_with_view(bytes: &[u8]) -> Result<(Project, serde_json::Value)
     Ok((env.project, env.view))
 }
 
-/// Writes atomically: a temporary file next to the target, then a rename.
+/// Writes atomically: a temporary file next to the target, then a rename. What the project no
+/// longer plays is forgotten.
 pub fn save(project: &Project, path: &Path) -> Result<(), Error> {
     save_with_view(project, &serde_json::Value::Null, path)
 }
 
 pub fn save_with_view(project: &Project, view: &serde_json::Value, path: &Path) -> Result<(), Error> {
-    let bytes = to_bytes_with_view(project, view)?;
+    let mut project = project.clone();
+    let used = folder::used(&project);
+    project.assets.retain(|id, _| used.contains(id));
+    folder::relative(&mut project, path.parent().unwrap_or(Path::new("")));
+    let bytes = to_bytes_with_view(&project, view)?;
     let tmp = path.with_extension("nova.tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
@@ -96,11 +102,13 @@ pub fn save_with_view(project: &Project, view: &serde_json::Value, path: &Path) 
 }
 
 pub fn load(path: &Path) -> Result<Project, Error> {
-    from_bytes(&std::fs::read(path)?)
+    load_with_view(path).map(|(p, _)| p)
 }
 
 pub fn load_with_view(path: &Path) -> Result<(Project, serde_json::Value), Error> {
-    from_bytes_with_view(&std::fs::read(path)?)
+    let (mut p, view) = from_bytes_with_view(&std::fs::read(path)?)?;
+    folder::absolute(&mut p, path.parent().unwrap_or(Path::new("")));
+    Ok((p, view))
 }
 
 #[cfg(test)]

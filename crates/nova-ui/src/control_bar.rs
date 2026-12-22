@@ -68,17 +68,33 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
 fn file_menu(nova: &mut Nova, ui: &mut Ui) {
     let r = icon_button(ui, icon::LIST, s::FILE_MENU, None, s::FILE_MENU);
     egui::Popup::menu(&r).show(|ui| {
-        let groups: [&[(&str, Action)]; 3] = [
+        let groups: [&[(&str, Action)]; 5] = [
+            &[(s::NEW_PROJECT, Action::New), (s::OPEN_PROJECT, Action::Open)],
             &[
-                (s::NEW_PROJECT, Action::New),
-                (s::OPEN_PROJECT, Action::Open),
                 (s::SAVE_PROJECT, Action::Save),
                 (s::SAVE_PROJECT_AS, Action::SaveAs),
+                (s::SAVE_COPY, Action::SaveCopy),
+                (s::COLLECT_ALL, Action::CollectAll),
             ],
+            &[(s::SAVE_DEFAULT, Action::SaveDefault), (s::SAVE_TEMPLATE, Action::SaveTemplate)],
             &[(s::EXPORT_AUDIO, Action::Export)],
             &[(s::SETTINGS, Action::Settings)],
         ];
         for (k, group) in groups.into_iter().enumerate() {
+            if k == 1 {
+                ui.menu_button(s::NEW_FROM_TEMPLATE, |ui| {
+                    let all = nova.places.all_templates();
+                    if all.is_empty() {
+                        ui.add_enabled(false, egui::Button::new(s::NO_TEMPLATE));
+                    }
+                    for (name, file) in all {
+                        if ui.button(name).clicked() {
+                            crate::files::new_from(nova, &file);
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if k > 0 {
                 ui.separator();
             }

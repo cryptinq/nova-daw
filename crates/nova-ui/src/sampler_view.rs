@@ -243,7 +243,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, v: &[f64], c
     // The sound, then what is played of it.
     let paint = ui.painter_at(wave);
     let Some(peaks) = nova.media.peaks(sample.asset) else {
-        let text = nova.media.error(sample.asset).unwrap_or(s::ANALYZING);
+        let text = crate::missing::text(nova, sample.asset);
         paint.text(wave.center(), Align2::CENTER_CENTER, text, theme::body(theme::SIZE_BODY), th.text2);
         return;
     };

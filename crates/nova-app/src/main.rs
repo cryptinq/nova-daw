@@ -21,16 +21,8 @@ fn main() -> eframe::Result {
     if let Some(code) = nova_plugins::catalog::run_probe() {
         std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 });
     }
-    let project = match std::env::args().nth(1) {
-        Some(path) => match nova_project::load(std::path::Path::new(&path)) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("{path}: {e}");
-                std::process::exit(1);
-            }
-        },
-        None => Project::default(),
-    };
+    let asked = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let project = Project::default();
     let audio = audio_port::LiveAudio::open(AudioChoice::default(), &Nova::plan_for(&project));
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -54,6 +46,11 @@ fn main() -> eframe::Result {
             let mut nova = Nova::new(project, Box::new(audio));
             nova.plugins = nova_ui::plugins::PluginHost::from_disk();
             nova.live = nova_ui::live::Live::from_disk();
+            nova.places = nova_ui::places::Places::from_disk();
+            match &asked {
+                Some(path) => nova_ui::files::open(&mut nova, path),
+                None => nova_ui::files::start(&mut nova),
+            }
             Ok(Box::new(App { nova }))
         }),
     )

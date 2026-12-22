@@ -1261,3 +1261,43 @@ pub fn true_peak(v: f64) -> String {
 pub fn clipped(peak: &str) -> String {
     format!("{peak}, clipped")
 }
+
+pub const NEW_FROM_TEMPLATE: &str = "New from Template";
+pub const SAVE_COPY: &str = "Save a Copy…";
+pub const SAVE_DEFAULT: &str = "Save as Default Project";
+pub const SAVE_TEMPLATE: &str = "Save as Template…";
+pub const NO_TEMPLATE: &str = "No template yet";
+pub const COLLECT_ALL: &str = "Collect All and Save…";
+pub const COLLECT_TIP: &str = "The files of the project are copied into its folder, which can then be moved.";
+pub const COLLECTING: &str = "Copying the files of the project";
+pub const FROM_ELSEWHERE: &str = "Files from elsewhere";
+pub const FROM_LIBRARY: &str = "Files from the User Library";
+pub const OK: &str = "OK";
+pub const LIBRARY: &str = "Library";
+pub const USER_LIBRARY: &str = "User Library";
+pub const CHOOSE_FOLDER: &str = "Choose Folder…";
+pub const OFFLINE: &str = "Offline";
+pub const MISSING_FILES: &str = "Missing Files";
+pub const MISSING_TIP: &str = "Their clips are silent. Click to look for them.";
+pub const SEARCH_FOLDER: &str = "Search Folder…";
+pub const SEARCH_FOLDER_TIP: &str = "Looks for all of them in a folder and those inside it";
+pub const SEARCHING: &str = "Searching…";
+pub const NOTHING_MISSING: &str = "Every file is there";
+pub const LOCATE: &str = "Locate…";
+pub const APP_NAME: &str = "Nova";
+
+pub fn missing(n: usize) -> String {
+    if n == 1 { "1 media file is missing".to_owned() } else { format!("{n} media files are missing") }
+}
+
+pub fn candidates(n: usize) -> String {
+    format!("{n} candidates")
+}
+
+pub fn files_of(n: usize, bytes: u64) -> String {
+    format!("{n} ({:.1} MB)", bytes as f64 / 1e6)
+}
+
+pub fn window_title(name: Option<&str>, changed: bool) -> String {
+    format!("{}{} - {APP_NAME}", name.unwrap_or(UNTITLED), if changed { "*" } else { "" })
+}

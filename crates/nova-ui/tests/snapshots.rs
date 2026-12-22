@@ -3021,3 +3021,140 @@ fn the_song_is_exported() {
     assert!(h.state().export.done.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Steps until nothing is being done apart.
+fn finish(h: &mut Harness<'static, Nova>) {
+    let start = std::time::Instant::now();
+    let mut idle = 0;
+    // What ends may start something else.
+    while idle < 3 {
+        assert!(start.elapsed().as_secs() < 60);
+        h.step();
+        let n = h.state();
+        let busy = n.work.is_some() || n.missing.searching() || n.media.busy() > 0;
+        idle = if busy { 0 } else { idle + 1 };
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_project_has_its_folder_and_finds_its_files_again() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let dir = test_dir().join("folder");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = arrangement_harness(1.0);
+    h.set_size(egui::vec2(1_600.0, 800.0));
+    // Something made before the first save.
+    let data = nova_engine::audio_data::AudioData { rate: 48_000, frames: 4_800, channels: vec![vec![0.5; 4_800]] };
+    let n = h.state_mut();
+    let name = format!("Made {}", std::process::id());
+    let made = nova_ui::commands::write_processed(n, "Reverse", &name, &data).unwrap();
+    let early = std::path::PathBuf::from(&made.path);
+    let track = n.project().tracks[0].id;
+    n.history.edit("Test", |p| {
+        nova_core::edit::import_audio(p, track, made.clone(), Ticks::quarters(12), "made");
+    });
+    let file = nova_project::folder::place(&dir.join("Song.nova"));
+    assert_eq!(file, dir.join("Song Project/Song.nova"));
+    nova_ui::files::save_to(n, &file);
+    let home = file.parent().unwrap().to_path_buf();
+    let kept = home.join("Samples/Processed/Reverse").join(early.file_name().unwrap());
+    assert!(kept.is_file() && !early.exists(), "{}", n.view.message);
+    assert!(!n.is_dirty());
+    // Undone and saved, then redone: its place is known in every state.
+    n.history.undo();
+    n.history.redo();
+    assert_eq!(nova_project::folder::missing(n.project()), []);
+
+    n.act(nova_ui::keymap::Action::CollectAll, 0.0);
+    h.run_steps(2);
+    assert_named(&h);
+    results.add(h.try_snapshot("collect"));
+    click_on(&mut h, "OK");
+    finish(&mut h);
+    assert_eq!(nova_project::folder::external(h.state().project(), &home), []);
+    assert!(home.join("Backup").read_dir().unwrap().count() == 1);
+
+    // Moved, it plays; another project open meanwhile leaves none of its sounds.
+    let moved = dir.join("Elsewhere");
+    std::fs::rename(&home, &moved).unwrap();
+    let sounds = |h: &Harness<'static, Nova>| {
+        let mut v: Vec<_> = h.state().media.library().files.iter().map(|(id, f)| (*id, f.frames)).collect();
+        v.sort();
+        v
+    };
+    let before = sounds(&h);
+    nova_ui::files::start(h.state_mut());
+    let track = nova_core::arrangement::TrackKind::Audio;
+    h.state_mut().history.edit("Test", |p| {
+        let t = nova_core::edit::add_track(p, track, None);
+        let asset = nova_core::arrangement::Asset { path: kept_in(&moved, &kept, &home), ..made.clone() };
+        nova_core::edit::import_audio(p, t, asset, Ticks::ZERO, "other");
+    });
+    h.run_steps(2);
+    finish(&mut h);
+    assert_eq!(sounds(&h).iter().map(|s| s.1).collect::<Vec<_>>(), [4_800]);
+    nova_ui::files::open(h.state_mut(), &moved.join("Song.nova"));
+    h.run_steps(2);
+    finish(&mut h);
+    assert_eq!(h.state().missing.lost, []);
+    assert_eq!(sounds(&h), before);
+
+    // Two are gone: one is still in the folder, the other is found where the user says.
+    let imported = moved.join("Samples/Imported");
+    let mut files: Vec<_> = imported.read_dir().unwrap().map(|f| f.unwrap().path()).collect();
+    files.sort();
+    std::fs::rename(&files[0], moved.join(files[0].file_name().unwrap())).unwrap();
+    let away = dir.join("away");
+    std::fs::create_dir_all(&away).unwrap();
+    std::fs::rename(&files[1], away.join(files[1].file_name().unwrap())).unwrap();
+    nova_ui::files::open(h.state_mut(), &moved.join("Song.nova"));
+    assert_eq!(h.state().missing.lost.len(), 2);
+    h.run_steps(2);
+    finish(&mut h);
+    assert_eq!(h.state().missing.lost.len(), 1);
+    click_on(&mut h, "1 media file is missing");
+    assert_named(&h);
+    // The picture has no path of this machine.
+    let id = h.state().missing.lost[0];
+    let real = h.state().project().assets[&id].path.clone();
+    let shown = |h: &mut Harness<'static, Nova>, path: &str| {
+        h.state_mut().history.amend(|p| p.assets.get_mut(&id).unwrap().path = path.to_owned());
+        h.run_steps(2);
+    };
+    shown(&mut h, "/music/Song Project/Samples/Imported/drums.wav");
+    results.add(h.try_snapshot("missing_files"));
+    shown(&mut h, &real);
+    nova_ui::missing::search(h.state_mut(), vec![away]);
+    finish(&mut h);
+    assert_eq!(h.state().missing.lost, []);
+    assert_eq!(sounds(&h), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same file once its folder is moved.
+fn kept_in(moved: &std::path::Path, file: &std::path::Path, home: &std::path::Path) -> String {
+    moved.join(file.strip_prefix(home).unwrap()).to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_template_starts_new_projects() {
+    let dir = test_dir().join("library");
+    let mut h = arrangement_harness(1.0);
+    let n = h.state_mut();
+    n.places.library = Some(dir.clone());
+    let tracks = n.project().tracks.len();
+    nova_ui::places::save_template(n, Some("Two: tracks"));
+    nova_ui::files::start(n);
+    assert_eq!(n.project().tracks.len(), 0);
+    let all = n.places.all_templates();
+    assert_eq!(all[0].0, "Two_ tracks");
+    nova_ui::files::new_from(n, &all[0].1);
+    assert_eq!((n.project().tracks.len(), &n.view.file, n.is_dirty()), (tracks, &None, false));
+    nova_ui::places::save_template(n, None);
+    nova_ui::files::start(n);
+    assert_eq!(n.project().tracks.len(), tracks);
+    assert_eq!(n.places.all_templates().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

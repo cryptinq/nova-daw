@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+jiff = "0.2"
 midly = { version = "0.5.3", default-features = false, features = ["alloc"] }
 nova-core = { path = "../nova-core" }
 serde = { version = "1", features = ["derive"] }

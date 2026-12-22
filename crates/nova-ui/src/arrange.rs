@@ -959,10 +959,7 @@ fn draw_clip(
     }
     let Some(asset) = audio else { return };
     let Some(peaks) = nova.media.peaks(asset) else {
-        let msg = match nova.media.error(asset) {
-            Some(e) => e.to_owned(),
-            None => s::ANALYZING.to_owned(),
-        };
+        let msg = crate::missing::text(nova, asset);
         painter.with_clip_rect(band.intersect(painter.clip_rect())).text(
             band.left_center() + vec2(theme::GRID, 0.0),
             Align2::LEFT_CENTER,
