@@ -59,6 +59,10 @@ pub trait AudioPort {
     /// Names of the ports, by the numbers the engine knows them by.
     fn midi_names(&self) -> Arc<[String]>;
     fn want_midi(&mut self, wanted: &Wanted);
+    /// What was received for controls since the last call.
+    fn remote(&mut self) -> Vec<(u8, nova_core::midi::Message)>;
+    /// Tells the controllers where a control is.
+    fn feedback(&mut self, channel: u8, m: nova_core::midi::Message);
     /// Next entry of the log of what was played.
     fn next_logged(&mut self) -> Option<Entry>;
 }
@@ -201,6 +205,7 @@ pub struct Nova {
     pub notes: crate::note_editor::NoteEditor,
     pub automation: crate::automation::AutomationUi,
     pub live: crate::live::Live,
+    pub remote: crate::remote::RemoteUi,
     pub recorder: crate::record::Recorder,
     pub mixer: crate::strip::MixerView,
     pub device_view: crate::device_view::DeviceViewState,
@@ -247,6 +252,7 @@ impl Nova {
             notes: Default::default(),
             automation: Default::default(),
             live: Default::default(),
+            remote: Default::default(),
             recorder: Default::default(),
             mixer: Default::default(),
             device_view: Default::default(),
@@ -428,6 +434,8 @@ impl Nova {
                 }
             }
             Action::BrowserBack | Action::BrowserForward => self.browser.step(action == Action::BrowserBack),
+            Action::MidiMap => crate::remote::toggle(self, crate::remote::Mode::Midi),
+            Action::KeyMap => crate::remote::toggle(self, crate::remote::Mode::Keys),
             Action::InfoView => self.view.info = !self.view.info,
             Action::CommandPalette => self.view.palette = Some(Default::default()),
             Action::FullClipView => {
@@ -523,6 +531,7 @@ impl Nova {
         let now = ctx.input(|i| i.time);
         crate::keymap::clipboard(&ctx);
         crate::palette::capture(self, &ctx);
+        crate::remote::update(self, &ctx);
         crate::live::keyboard(self, &ctx);
         let actions = if self.work.is_none() && self.view.palette.is_none() {
             self.keymap.triggered(&ctx, self.view.focus)
@@ -562,7 +571,14 @@ impl Nova {
             .exact_size(theme::STATUS_BAR_HEIGHT)
             .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
             .show(ui, |ui| self.status_bar(ui));
-        if self.browser.open {
+        if self.remote.mode.is_some() {
+            egui::Panel::left("mappings")
+                .exact_size(self.browser.width)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(th.panel))
+                .show(ui, |ui| crate::remote::panel(self, ui));
+        } else if self.browser.open {
             egui::Panel::left("browser")
                 .exact_size(self.browser.width)
                 .resizable(false)

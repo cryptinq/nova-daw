@@ -3,7 +3,7 @@
 //! Notes go straight from the thread of the port to the audio thread, with the time they
 //! arrived. Notes to send wait in their own thread until they are due.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use nova_core::midi::{ALL_NOTES_OFF, Message};
+use nova_core::remote::{By, How};
 use nova_engine::live::{LiveEvent, OutEvent, Source};
 
 const CLIENT: &str = "Nova";
@@ -26,6 +27,44 @@ pub struct Wanted {
     pub inputs: BTreeMap<String, bool>,
     /// Outputs in use.
     pub outputs: BTreeSet<String>,
+    /// Inputs that move controls, and outputs that are told where controls are.
+    pub remote_in: BTreeSet<String>,
+    pub remote_out: BTreeSet<String>,
+    /// What is mapped to a control: tracks do not hear it.
+    pub claimed: Vec<(By, How)>,
+}
+
+/// Called when a message is there for the interface.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Messages for the interface.
+#[derive(Default)]
+struct Remote {
+    wake: Option<Wake>,
+    ports: BTreeSet<u16>,
+    claimed: Vec<(By, How)>,
+    heard: VecDeque<(u8, Message)>,
+}
+
+/// More than this many messages in a frame are too many to follow: the oldest are left out.
+const MAX_HEARD: usize = 4_096;
+
+impl Remote {
+    fn takes(&self, port: u16) -> bool {
+        self.ports.contains(&port)
+    }
+
+    /// Keeps a message, and tells whether tracks hear it.
+    fn hear(&mut self, port: u16, channel: u8, m: Message) -> bool {
+        if !self.takes(port) {
+            return true;
+        }
+        if self.heard.len() == MAX_HEARD {
+            self.heard.pop_front();
+        }
+        self.heard.push_back((channel, m));
+        !self.claimed.iter().any(|(by, how)| by.takes(*how, channel, m))
+    }
 }
 
 /// The loopback port of Linux would hand back what is sent to it.
@@ -62,8 +101,9 @@ type Live = Mutex<Option<rtrb::Producer<LiveEvent>>>;
 
 #[derive(Default)]
 struct Shared {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     live: Arc<Live>,
+    remote: Arc<Mutex<Remote>>,
     /// What the engine sends. `true`: from another engine than before.
     sent: Mutex<(Option<rtrb::Consumer<OutEvent>>, bool)>,
     open: Mutex<HashMap<u16, MidiOutputConnection>>,
@@ -141,11 +181,42 @@ impl MidiPorts {
         let mut st = lock(&self.shared.state);
         if st.wanted != *wanted {
             st.wanted = wanted.clone();
-            for name in &wanted.outputs {
+            for name in wanted.outputs.iter().chain(&wanted.remote_out).chain(&wanted.remote_in) {
                 st.number(name);
             }
+            let mut remote = lock(&self.shared.remote);
+            remote.ports = wanted.remote_in.iter().map(|n| st.number(n)).collect();
+            remote.claimed = wanted.claimed.clone();
+            drop(remote);
             drop(st);
             self.threads.iter().for_each(|t| t.thread().unpark());
+        }
+    }
+}
+
+impl MidiPorts {
+    pub fn wake_with(&self, wake: Wake) {
+        lock(&self.shared.remote).wake = Some(wake);
+    }
+
+    /// What was received for controls since the last call.
+    pub fn remote(&self) -> Vec<(u8, Message)> {
+        lock(&self.shared.remote).heard.drain(..).collect()
+    }
+
+    /// Tells the controllers where a control is.
+    pub fn feedback(&self, channel: u8, m: Message) {
+        let numbers: Vec<u16> = {
+            let mut st = lock(&self.shared.state);
+            let names = st.wanted.remote_out.clone();
+            names.iter().map(|n| st.number(n)).collect()
+        };
+        let mut open = lock(&self.shared.open);
+        for n in numbers {
+            if let Some(c) = open.get_mut(&n) {
+                let (bytes, len) = m.bytes(channel);
+                let _ = c.send(&bytes[..len]);
+            }
         }
     }
 }
@@ -203,7 +274,8 @@ fn scan_inputs(shared: &Shared, open: &mut HashMap<String, (u16, MidiInputConnec
         st.inputs = found.iter().map(|f| f.0.clone()).collect();
         st.wanted.clone()
     };
-    let keep = |name: &str| wanted.input_on(name) && found.iter().any(|f| f.0 == name);
+    let used = |name: &str| wanted.input_on(name) || wanted.remote_in.contains(name);
+    let keep = |name: &str| used(name) && found.iter().any(|f| f.0 == name);
     let gone: Vec<String> = open.keys().filter(|n| !keep(n)).cloned().collect();
     for name in gone {
         let Some((port, connection)) = open.remove(&name) else { continue };
@@ -215,16 +287,28 @@ fn scan_inputs(shared: &Shared, open: &mut HashMap<String, (u16, MidiInputConnec
         }
     }
     for (name, port) in found {
-        if open.contains_key(&name) || !wanted.input_on(&name) {
+        if open.contains_key(&name) || !used(&name) {
             continue;
         }
         let Ok(client) = MidiInput::new(CLIENT) else { continue };
         let number = lock(&shared.state).number(&name);
-        let live = shared.live.clone();
+        let (live, remote, state) = (shared.live.clone(), shared.remote.clone(), shared.state.clone());
+        let own = name.clone();
         let received = move |_: u64, bytes: &[u8], _: &mut ()| {
             let at = Some(Instant::now());
             if let Some((channel, message)) = Message::parse(bytes) {
-                give(&live, LiveEvent { from: Source::Port(number), at, channel, message });
+                let (heard, wake) = {
+                    let mut r = lock(&remote);
+                    let heard = r.hear(number, channel, message);
+                    (heard, r.wake.clone().filter(|_| r.takes(number)))
+                };
+                if let Some(wake) = wake {
+                    wake();
+                }
+                // A port may be there for controls only.
+                if heard && lock(&state).wanted.input_on(&own) {
+                    give(&live, LiveEvent { from: Source::Port(number), at, channel, message });
+                }
             }
         };
         if let Ok(c) = client.connect(&port, "in", received, ()) {
@@ -241,7 +325,7 @@ fn scan_outputs(shared: &Shared) {
         let mut st = lock(&shared.state);
         st.outputs = found.iter().map(|f| f.0.clone()).collect();
         for (name, port) in found {
-            if st.wanted.outputs.contains(&name) {
+            if st.wanted.outputs.contains(&name) || st.wanted.remote_out.contains(&name) {
                 wanted.push((st.number(&name), port));
             }
         }
@@ -313,6 +397,16 @@ mod tests {
         assert_eq!(found, ["A", "A (2)", "B"]);
     }
 
+    #[test]
+    fn mapped_messages_are_for_the_controls_only() {
+        let mut r =
+            Remote { ports: [1].into(), claimed: vec![(By::Control(0, 7), How::Absolute)], ..Default::default() };
+        let volume = Message::Control { controller: 7, value: 3 };
+        let other = Message::Control { controller: 8, value: 3 };
+        assert_eq!((r.hear(1, 0, volume), r.hear(1, 0, other), r.hear(2, 0, volume)), (false, true, true));
+        assert_eq!(r.heard, [(0, volume), (0, other)]);
+    }
+
     /// Through the loopback of ALSA, where there is one.
     #[test]
     fn what_is_sent_comes_back_on_time() {
@@ -335,7 +429,8 @@ mod tests {
         let (live, mut heard) = rtrb::RingBuffer::new(64);
         let (mut give, sent) = rtrb::RingBuffer::new(64);
         ports.attach(live, sent);
-        let wanted = Wanted { inputs: [(name.clone(), true)].into(), outputs: [name.clone()].into() };
+        let wanted =
+            Wanted { inputs: [(name.clone(), true)].into(), outputs: [name.clone()].into(), ..Default::default() };
         ports.set_wanted(&wanted);
         let number = ports.names().iter().position(|n| *n == name).unwrap() as u16;
         assert!(wait(&|| lock(&ports.shared.open).contains_key(&number)));
@@ -354,5 +449,23 @@ mod tests {
             let at = (e.at.unwrap() - start).as_secs_f64() * 1e3;
             assert!((ms - 0.1..ms + 15.0).contains(&at), "{at} ms instead of {ms}");
         }
+
+        // For controls: the window is woken, and the tracks hear only what is not mapped.
+        let woken = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = woken.clone();
+        ports.wake_with(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        let both: BTreeSet<String> = [name.clone()].into();
+        let claimed = vec![(By::Control(2, 7), How::Absolute)];
+        ports.set_wanted(&Wanted { remote_in: both.clone(), remote_out: both, claimed, ..wanted });
+        let [mapped, other] = [7, 8].map(|controller| Message::Control { controller, value: 5 });
+        ports.feedback(2, mapped);
+        ports.feedback(2, other);
+        assert!(wait(&|| woken.load(std::sync::atomic::Ordering::Relaxed) == 2));
+        std::thread::sleep(50 * TICK);
+        assert_eq!(ports.remote(), [(2, mapped), (2, other)]);
+        let got: Vec<Message> = std::iter::from_fn(|| heard.pop().ok()).map(|e| e.message).collect();
+        assert_eq!(got, [other]);
     }
 }

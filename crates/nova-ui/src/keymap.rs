@@ -13,6 +13,8 @@ pub enum Action {
     /// The Clip View takes the place of the arrangement.
     FullClipView,
     InfoView,
+    MidiMap,
+    KeyMap,
     PlayStop,
     Continue,
     BackToStart,
@@ -283,6 +285,8 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Settings, CMD, Key::Comma),
         bind(Action::CommandPalette, CMD_SHIFT, Key::P),
         bind(Action::FullClipView, CMD_ALT, Key::E),
+        bind(Action::MidiMap, CMD, Key::M),
+        bind(Action::KeyMap, CMD, Key::K),
         bind(Action::InfoView, SHIFT, Key::Questionmark),
         bind(Action::ScaleUp, CMD, Key::Plus),
         bind(Action::ScaleUp, CMD, Key::Equals),

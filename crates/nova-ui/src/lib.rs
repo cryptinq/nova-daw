@@ -40,6 +40,7 @@ pub mod prefs;
 pub mod preview;
 pub mod rack_view;
 pub mod record;
+pub mod remote;
 pub mod sample_editor;
 pub mod sampler_view;
 pub mod settings;

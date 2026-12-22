@@ -46,6 +46,8 @@ fn main() -> eframe::Result {
             {
                 nova_ui::wave_gpu::enable(&cc.egui_ctx);
             }
+            let window = cc.egui_ctx.clone();
+            audio.midi_wakes(std::sync::Arc::new(move || window.request_repaint()));
             let mut nova = Nova::new(project, Box::new(audio));
             prefs.install(&mut nova);
             nova.plugins = nova_ui::plugins::PluginHost::from_disk();

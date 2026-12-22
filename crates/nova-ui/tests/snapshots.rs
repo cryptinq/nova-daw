@@ -25,6 +25,14 @@ struct StepPort {
     played: Vec<f32>,
 }
 
+type Messages = std::cell::RefCell<Vec<(u8, nova_core::midi::Message)>>;
+
+thread_local! {
+    /// What a controller sends, and what it is told.
+    static HEARD: Messages = const { std::cell::RefCell::new(Vec::new()) };
+    static TOLD: Messages = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl Drop for StepPort {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -151,6 +159,12 @@ impl AudioPort for StepPort {
         self.log.pop_front()
     }
     fn want_midi(&mut self, _w: &nova_io::midi::Wanted) {}
+    fn remote(&mut self) -> Vec<(u8, nova_core::midi::Message)> {
+        HEARD.take()
+    }
+    fn feedback(&mut self, channel: u8, m: nova_core::midi::Message) {
+        TOLD.with_borrow_mut(|t| t.push((channel, m)));
+    }
 }
 
 fn harness(scale: f32, setup: impl FnOnce(&mut Nova)) -> Harness<'static, Nova> {
@@ -2134,9 +2148,12 @@ fn midi_routing_and_settings() {
     h.state_mut().view.settings_open = true;
     h.state_mut().view.settings_tab = nova_ui::settings::Tab::Midi;
     h.run_steps(3);
-    h.get_by_label("Pads").click();
+    h.get_by_label("Track of Pads").click();
     h.run_steps(2);
     assert_eq!(h.state().live.inputs.get("Pads"), Some(&false));
+    h.get_by_label("Remote of Pads").click();
+    h.run_steps(2);
+    assert!(h.state().remote.inputs.contains("Pads"));
     assert_named(&h);
     h.snapshot("settings_midi");
     h.state_mut().view.settings_tab = nova_ui::settings::Tab::Record;
@@ -3775,4 +3792,97 @@ fn tracks_are_copied_and_pasted() {
     type_key(&mut h, egui::Key::V, egui::Modifiers::COMMAND);
     let p = h.state().project();
     assert_eq!((p.tracks.len(), p.tracks[2].id), (3, second));
+}
+
+#[test]
+fn a_controller_and_keys_move_controls() {
+    use nova_core::midi::Message;
+    use nova_core::remote::{Button, By, To};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let cc = |controller, value| (2, Message::Control { controller, value });
+    let hear = |h: &mut Harness<'_, Nova>, list: &[(u8, Message)]| {
+        for m in list {
+            HEARD.with_borrow_mut(|q| q.push(*m));
+            h.run_steps(1);
+        }
+    };
+    let mut h = arrangement_harness(1.0);
+    h.set_size(egui::vec2(1440.0, 640.0));
+    h.state_mut().remote.outputs.insert("Desk".into());
+    h.state_mut().remote.inputs.insert("Desk".into());
+    let track = h.state().project().tracks[0].id;
+    let volume = To::Param(track, nova_core::automation::ParamId::Volume);
+    type_key(&mut h, egui::Key::M, egui::Modifiers::COMMAND);
+    assert!(h.state().remote.mode.is_some());
+    let before = h.state().project().tracks[0].mixer.volume_db;
+    click_on(&mut h, "Pick Track Volume, tone | Mixer");
+    assert_eq!(h.state().remote.picked, Some(volume));
+    hear(&mut h, &[cc(7, 10), cc(7, 12)]);
+    assert_eq!(h.state().project().tracks[0].mixer.volume_db, before, "nothing moves while it is mapped");
+    assert_eq!(h.state().project().remote[0].by, By::Control(2, 7));
+    h.state_mut().remote.picked = Some(To::Button(Button::Loop));
+    let on = |key| (0, Message::On { key, velocity: 90 });
+    let off = |key| (0, Message::Off { key, velocity: 0 });
+    hear(&mut h, &[on(40), off(40)]);
+    // An encoder turned slowly to the left is known by what it repeats.
+    h.state_mut().remote.picked = Some(To::Param(track, nova_core::automation::ParamId::Pan));
+    hear(&mut h, &[cc(20, 127), cc(20, 127), cc(20, 127)]);
+    assert_eq!(h.state().project().remote[2].how, nova_core::remote::How::TwosComplement);
+    h.hover_at(egui::pos2(700.0, 400.0));
+    h.run_steps(3);
+    assert_named(&h);
+    results.add(h.try_snapshot("midi_map"));
+    type_key(&mut h, egui::Key::M, egui::Modifiers::COMMAND);
+
+    TOLD.take();
+    let undo = h.state().project().clone();
+    hear(&mut h, &[cc(7, 100), cc(7, 110), cc(7, 0)]);
+    assert_eq!(h.state().project().tracks[0].mixer.volume_db, nova_core::mixer::MIN_DB);
+    assert_eq!(TOLD.take().last(), Some(&cc(7, 0)), "its light follows");
+    // Moves that follow each other are one step.
+    h.run_steps(60);
+    h.state_mut().history.undo();
+    assert_eq!(h.state().project().tracks, undo.tracks);
+    let looped = h.state().project().loop_on;
+    hear(&mut h, &[on(40), off(40)]);
+    assert_ne!(h.state().project().loop_on, looped);
+
+    // A key of the computer, before the shortcut it had.
+    type_key(&mut h, egui::Key::K, egui::Modifiers::COMMAND);
+    h.state_mut().remote.picked = Some(To::Solo(track));
+    type_key(&mut h, egui::Key::O, egui::Modifiers::NONE);
+    results.add(h.try_snapshot("key_map"));
+    type_key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    type_key(&mut h, egui::Key::O, egui::Modifiers::NONE);
+    let p = h.state().project();
+    assert!(p.tracks[0].mixer.solo && !p.metronome.on);
+    // Deleted with its track, back with it.
+    h.state_mut().history.edit("x", |p| nova_core::edit::delete_tracks(p, &[track]));
+    assert_eq!(nova_ui::remote::claimed(h.state().project()).len(), 1);
+    drop(h);
+    results.unwrap();
+}
+
+#[test]
+fn a_controller_is_latched_while_automation_is_recorded() {
+    use nova_core::automation::ParamId;
+    use nova_core::remote::{By, Mapping, To};
+    let mut h = arrangement_harness(1.0);
+    let n = h.state_mut();
+    let track = n.project().tracks[0].id;
+    let to = To::Param(track, ParamId::Pan);
+    n.history.edit("x", |p| p.remote.push(Mapping::new(By::Control(0, 1), to, false)));
+    n.automation.arm = true;
+    n.act(nova_ui::keymap::Action::Record, 0.0);
+    h.run_steps(10);
+    HEARD.with_borrow_mut(|q| q.push((0, nova_core::midi::Message::Control { controller: 1, value: 127 })));
+    // Long after the last message, the control is still held.
+    h.run_steps(60);
+    assert_eq!(h.state().automation.held().len(), 1);
+    h.state_mut().audio.send(nova_engine::realtime::Command::Stop);
+    h.run_steps(5);
+    assert!(h.state().automation.held().is_empty());
+    let p = h.state().project();
+    let points = &p.tracks[0].automation[&ParamId::Pan].points;
+    assert!(points.iter().filter(|p| p.value == 1.0).count() >= 2, "{points:?}");
 }

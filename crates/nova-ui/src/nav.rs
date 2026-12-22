@@ -12,8 +12,10 @@ use crate::app::Nova;
 use crate::arrange::{MAX_PX_PER_QUARTER, MIN_PX_PER_QUARTER};
 use crate::grid::magnets;
 use crate::keymap::Action;
+use crate::remote::spot;
 use crate::strings as s;
 use crate::theme::{self, Theme};
+use nova_core::remote::{Button, To};
 
 pub const OVERVIEW_HEIGHT: f32 = 6.0 * theme::GRID;
 pub const SIGNATURE_HEIGHT: f32 = 4.0 * theme::GRID;
@@ -98,8 +100,13 @@ pub fn jump(nova: &mut Nova, to: Ticks) {
     nova.audio.send(cmd);
 }
 
+pub fn to_locator(nova: &mut Nova, forward: bool) {
+    let to = edit::next_locator(nova.project(), nova.shown_position(), forward);
+    jump(nova, to);
+}
+
 /// Where "Set" puts a locator: at playback, or at the insert marker.
-fn set_locator(nova: &mut Nova) {
+pub fn set_locator(nova: &mut Nova) {
     let at = nova.shown_position();
     let mut id = 0;
     nova.history.edit(s::UNDO_ADD_LOCATOR, |p| id = edit::add_locator(p, at));
@@ -246,21 +253,27 @@ pub fn corner_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let button = |ui: &mut Ui, text: &str, tip: &str| {
         ui.add(egui::Button::new(text).min_size(vec2(0.0, theme::CONTROL_HEIGHT))).on_hover_text(tip)
     };
-    if crate::widgets::icon_button(&mut ui, icon::CARET_LEFT, s::PREV_LOCATOR, None, s::PREV_LOCATOR).clicked() {
-        let to = edit::next_locator(nova.project(), nova.shown_position(), false);
-        jump(nova, to);
+    let r = crate::widgets::icon_button(&mut ui, icon::CARET_LEFT, s::PREV_LOCATOR, None, s::PREV_LOCATOR);
+    if r.clicked() {
+        to_locator(nova, false);
     }
+    spot(nova, &ui, &r, To::Button(Button::PreviousLocator));
     if matches!(nova.arrange.mark, Mark::Locator(_)) {
         if button(&mut ui, s::DELETE, s::DELETE_LOCATOR).clicked() {
             delete_mark(nova);
         }
-    } else if button(&mut ui, s::SET, s::SET_LOCATOR).clicked() {
-        set_locator(nova);
+    } else {
+        let r = button(&mut ui, s::SET, s::SET_LOCATOR);
+        if r.clicked() {
+            set_locator(nova);
+        }
+        spot(nova, &ui, &r, To::Button(Button::SetLocator));
     }
-    if crate::widgets::icon_button(&mut ui, icon::CARET_RIGHT, s::NEXT_LOCATOR, None, s::NEXT_LOCATOR).clicked() {
-        let to = edit::next_locator(nova.project(), nova.shown_position(), true);
-        jump(nova, to);
+    let r = crate::widgets::icon_button(&mut ui, icon::CARET_RIGHT, s::NEXT_LOCATOR, None, s::NEXT_LOCATOR);
+    if r.clicked() {
+        to_locator(nova, true);
     }
+    spot(nova, &ui, &r, To::Button(Button::NextLocator));
     let tip = match nova.keymap.shortcut(Action::Follow) {
         Some(k) => format!("{} ({k})", s::FOLLOW_TIP),
         None => s::FOLLOW_TIP.to_owned(),
@@ -268,9 +281,11 @@ pub fn corner_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     // Dimmed while paused: it comes back by itself.
     let color = if nova.arrange.follow.paused { theme::mix(th.accent, th.panel, 0.5) } else { th.accent };
     let on = nova.arrange.follow.on;
-    if crate::widgets::toggle(&mut ui, on, icon::CROSSHAIR, s::FOLLOW, color, &tip).clicked() {
+    let r = crate::widgets::toggle(&mut ui, on, icon::CROSSHAIR, s::FOLLOW, color, &tip);
+    if r.clicked() {
         nova.act(Action::Follow, 0.0);
     }
+    spot(nova, &ui, &r, To::Button(Button::Follow));
     crate::automation::view_buttons(nova, &mut ui);
 }
 

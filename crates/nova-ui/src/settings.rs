@@ -354,12 +354,31 @@ fn midi_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     };
     let (inputs, outputs) = nova.audio.midi_ports();
     title(ui, s::MIDI_INPUTS);
+    let named = |r: egui::Response, what: &str, port: &str, on: bool| {
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, s::of(what, port)));
+        r
+    };
+    let port = |ui: &mut egui::Ui, name: &str| {
+        let width = 50.0 * theme::GRID;
+        let (r, _) = ui.allocate_exact_size(egui::vec2(width, theme::CONTROL_HEIGHT), egui::Sense::hover());
+        let left = egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center));
+        ui.new_child(left).add(egui::Label::new(name).truncate());
+    };
     for name in &inputs {
-        let now = Wanted { inputs: nova.live.inputs.clone(), ..Default::default() }.input_on(name);
-        let mut on = now;
-        if ui.checkbox(&mut on, name).on_hover_text(s::MIDI_INPUT_TIP).changed() {
-            nova.live.inputs.insert(name.clone(), on);
-        }
+        ui.horizontal(|ui| {
+            port(ui, name);
+            let now = Wanted { inputs: nova.live.inputs.clone(), ..Default::default() }.input_on(name);
+            let mut on = now;
+            let r = ui.checkbox(&mut on, s::TRACK).on_hover_text(s::MIDI_INPUT_TIP);
+            if named(r, s::TRACK, name, on).changed() {
+                nova.live.inputs.insert(name.clone(), on);
+            }
+            let mut on = nova.remote.inputs.contains(name);
+            let r = ui.checkbox(&mut on, s::REMOTE).on_hover_text(s::REMOTE_TIP);
+            if named(r, s::REMOTE, name, on).changed() {
+                set_in(&mut nova.remote.inputs, name, on);
+            }
+        });
     }
     let none = |ui: &mut egui::Ui, list: &[String]| {
         if list.is_empty() {
@@ -370,13 +389,38 @@ fn midi_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     ui.add_space(theme::GRID * 2.0);
     title(ui, s::MIDI_OUTPUTS);
     for name in &outputs {
-        ui.label(name);
+        ui.horizontal(|ui| {
+            port(ui, name);
+            let mut on = nova.remote.outputs.contains(name);
+            let r = ui.checkbox(&mut on, s::REMOTE).on_hover_text(s::REMOTE_OUT_TIP);
+            if named(r, s::REMOTE, name, on).changed() {
+                set_in(&mut nova.remote.outputs, name, on);
+            }
+        });
     }
     none(ui, &outputs);
     ui.add_space(theme::GRID * 4.0);
+    ui.horizontal(|ui| {
+        let label = ui.label(s::TAKEOVER).id;
+        let combo = egui::ComboBox::from_id_salt(s::TAKEOVER).selected_text(s::takeover(nova.remote.takeover));
+        let combo = combo.show_ui(ui, |ui| {
+            for t in nova_core::remote::Takeover::ALL {
+                ui.selectable_value(&mut nova.remote.takeover, t, s::takeover(t));
+            }
+        });
+        let _ = combo.response.labelled_by(label);
+    });
     ui.checkbox(&mut nova.view.chase_notes, s::CHASE_NOTES);
     ui.checkbox(&mut nova.view.auto_reset, s::AUTO_RESET);
     ui.checkbox(&mut nova.notes.pitch_lock, s::PITCH_LOCK);
+}
+
+fn set_in(set: &mut std::collections::BTreeSet<String>, name: &str, on: bool) {
+    if on {
+        set.insert(name.to_owned());
+    } else {
+        set.remove(name);
+    }
 }
 
 fn plugins_tab(nova: &mut Nova, ui: &mut egui::Ui) {

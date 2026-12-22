@@ -44,7 +44,7 @@ pub fn only(from: &Project, ids: &[TrackId]) -> Project {
             keep.extend(from.tracks[i..from.subtree_end(i)].iter().map(|t| t.id));
         }
     }
-    let mut out = from.clone();
+    let mut out = Project { remote: Vec::new(), ..from.clone() };
     let rest: Vec<TrackId> =
         from.tracks.iter().chain(&from.returns).map(|t| t.id).filter(|t| !keep.contains(t)).collect();
     // A group that stays behind lets go of its tracks first.

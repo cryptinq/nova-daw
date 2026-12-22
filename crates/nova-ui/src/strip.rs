@@ -382,6 +382,7 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         let more = ui.input(|i| i.modifiers.command);
         solo(nova, &targets(nova, t.id), !t.mixer.solo, more);
     }
+    crate::remote::spot(nova, ui, &r, nova_core::remote::To::Solo(t.id));
     r.context_menu(|ui| {
         ui.checkbox(&mut nova.mixer.exclusive_solo, s::EXCLUSIVE_SOLO);
         ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
@@ -390,10 +391,12 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
     let takes = t.kind == TrackKind::Midi || t.kind == TrackKind::Audio && (t.routing.input != Input::None || fed());
     if takes && t.frozen.is_none() {
         let name = s::of(s::ARM, &t.name);
-        if widgets::toggle(ui, t.mixer.arm, icon::RECORD, &name, th.rec, s::ARM).clicked() {
+        let r = widgets::toggle(ui, t.mixer.arm, icon::RECORD, &name, th.rec, s::ARM);
+        if r.clicked() {
             let more = ui.input(|i| i.modifiers.command);
             arm(nova, &targets(nova, t.id), !t.mixer.arm, more);
         }
+        crate::remote::spot(nova, ui, &r, nova_core::remote::To::Arm(t.id));
     }
 }
 

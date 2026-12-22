@@ -22,6 +22,7 @@ pub mod project;
 pub mod rack;
 pub mod rack_edit;
 pub mod record;
+pub mod remote;
 pub mod scale;
 pub mod slice;
 pub mod time;

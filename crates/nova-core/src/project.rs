@@ -203,6 +203,9 @@ pub struct Project {
     /// Lowest and highest tempo shown in the lane of the tempo.
     #[serde(default = "default_tempo_range")]
     pub tempo_range: (f64, f64),
+    /// Controls moved by MIDI and by keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<crate::remote::Mapping>,
     /// Next free id for tracks, placements and assets.
     #[serde(default)]
     pub next_id: u64,
@@ -304,6 +307,7 @@ impl Default for Project {
             overdub: false,
             record_quantization: RecordQuantization::None,
             lock_envelopes: false,
+            remote: Vec::new(),
             tempo_range: default_tempo_range(),
             next_id: 0,
         }

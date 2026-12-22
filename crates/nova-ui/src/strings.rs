@@ -1439,6 +1439,8 @@ pub fn action(a: crate::keymap::Action) -> String {
     match a {
         A::CommandPalette => "Command Palette".to_owned(),
         A::FullClipView => "Full-Size Clip View".to_owned(),
+        A::MidiMap => MIDI_MAP_MODE.to_owned(),
+        A::KeyMap => KEY_MAP_MODE.to_owned(),
         A::InfoView => "Show / Hide Info View".to_owned(),
         A::PlayStop => "Play / Stop".to_owned(),
         A::Continue => "Continue from Stop Point".to_owned(),
@@ -1601,6 +1603,83 @@ pub const NO_SHORTCUT: &str = "None";
 pub const PRESS_KEYS: &str = "Press keys...";
 pub const PRESS_KEYS_TIP: &str = "Click, then press the new shortcut. Escape cancels, Backspace removes it.";
 pub const FILTER_SHORTCUTS: &str = "Find a command";
+pub const UNDO_REMOTE: &str = "Remote Mapping";
+pub const EDIT_MIDI_MAP: &str = "Edit MIDI Map";
+pub const EDIT_KEY_MAP: &str = "Edit Key Map";
+pub const MIDI_MAP: &str = "MIDI";
+pub const KEY_MAP: &str = "KEY";
+pub const MIDI_MAP_MODE: &str = "MIDI Map Mode";
+pub const KEY_MAP_MODE: &str = "Key Map Mode";
+pub const MIDI_MAPPINGS: &str = "MIDI Mappings";
+pub const KEY_MAPPINGS: &str = "Key Mappings";
+pub const MIDI_MAP_TIP: &str = "Click a blue control, then move a knob or press a key of the controller. Hold two keys for all those between them.";
+pub const KEY_MAP_TIP: &str = "Click a red control, then press a key of the computer. Escape ends, Delete removes.";
+pub const NO_REMOTE_PORT: &str = "Turn on Remote for the port of your controller in the MIDI settings first.";
+pub const MAP_END_TIP: &str = "In percent of the range when typed. The right button inverts the two ends.";
+pub const INVERT_RANGE: &str = "Invert Range";
+pub const MAP_MODE: &str = "Controller Type";
+pub const TRANSPORT: &str = "Transport";
+pub const TAKEOVER: &str = "Takeover Mode";
+pub const REMOTE: &str = "Remote";
+pub const TRACK: &str = "Track";
+pub const REMOTE_TIP: &str = "This port moves the controls mapped to it";
+pub const REMOTE_OUT_TIP: &str = "This port is told where the mapped controls are, for lights and motors";
+
+pub fn takeover(t: nova_core::remote::Takeover) -> &'static str {
+    use nova_core::remote::Takeover as T;
+    match t {
+        T::None => "None",
+        T::PickUp => "Pick-Up",
+        T::Scaling => "Value Scaling",
+    }
+}
+
+pub fn how(h: nova_core::remote::How) -> &'static str {
+    use nova_core::remote::How as H;
+    match h {
+        H::Absolute => "Absolute",
+        H::Absolute14 => "Absolute (14 bit)",
+        H::SignedBit => "Relative (Signed Bit)",
+        H::SignedBit2 => "Relative (Signed Bit 2)",
+        H::BinOffset => "Relative (Bin Offset)",
+        H::TwosComplement => "Relative (2's Comp.)",
+    }
+}
+
+pub fn mapped_by(b: &nova_core::remote::By) -> String {
+    use nova_core::midi::key_name;
+    use nova_core::remote::By;
+    match b {
+        By::Key(k) => k.clone(),
+        By::Notes(c, lo, hi) if lo == hi => format!("{} {}", c + 1, key_name(*lo)),
+        By::Notes(c, lo, hi) => format!("{} {}..{}", c + 1, key_name(*lo), key_name(*hi)),
+        By::Control(c, n) => format!("{} CC{n}", c + 1),
+        By::Bend(c) => format!("{} Bend", c + 1),
+    }
+}
+
+pub fn remote_button(b: nova_core::remote::Button) -> &'static str {
+    use nova_core::remote::Button as B;
+    match b {
+        B::Play => PLAY,
+        B::Stop => STOP,
+        B::Record => RECORD,
+        B::Overdub => OVERDUB,
+        B::AutomationArm => AUTOMATION_ARM,
+        B::ReEnable => RE_ENABLE_AUTOMATION,
+        B::Capture => CAPTURE_MIDI,
+        B::Metronome => METRONOME,
+        B::Tap => TAP,
+        B::Loop => LOOP,
+        B::PunchIn => PUNCH_IN,
+        B::PunchOut => PUNCH_OUT,
+        B::PreviousLocator => PREV_LOCATOR,
+        B::SetLocator => SET_LOCATOR,
+        B::NextLocator => NEXT_LOCATOR,
+        B::Follow => FOLLOW,
+    }
+}
+
 pub const INFO_VIEW: &str = "Info";
 pub const INFO_VIEW_TIP: &str = "Show what is under the mouse";
 pub const INFO_FIELD: &str =

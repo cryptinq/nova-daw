@@ -1,6 +1,7 @@
 //! Settings kept from one session to the next (`docs/spec/01-fenetre.md`, « Réglages »). Those
 //! that belong to a song are in the document.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use nova_engine::auto_warp::Import;
@@ -82,6 +83,9 @@ pub struct Prefs {
     import: Import,
     shortcuts: Vec<Change>,
     info: bool,
+    takeover: nova_core::remote::Takeover,
+    remote_inputs: BTreeSet<String>,
+    remote_outputs: BTreeSet<String>,
 }
 
 impl Default for Prefs {
@@ -104,6 +108,9 @@ impl Default for Prefs {
             import: Import::default(),
             shortcuts: Vec::new(),
             info: false,
+            takeover: Default::default(),
+            remote_inputs: BTreeSet::new(),
+            remote_outputs: BTreeSet::new(),
         }
     }
 }
@@ -133,6 +140,9 @@ impl Prefs {
             import: v.import,
             shortcuts: nova.keymap.changes(),
             info: v.info,
+            takeover: nova.remote.takeover,
+            remote_inputs: nova.remote.inputs.clone(),
+            remote_outputs: nova.remote.outputs.clone(),
         }
     }
 
@@ -171,6 +181,9 @@ impl Prefs {
         v.bits = self.bits;
         v.import = self.import;
         v.info = self.info;
+        nova.remote.takeover = self.takeover;
+        nova.remote.inputs = self.remote_inputs;
+        nova.remote.outputs = self.remote_outputs;
         nova.mixer.exclusive_solo = self.exclusive_solo;
         nova.mixer.exclusive_arm = self.exclusive_arm;
         nova.keymap = Keymap::with(&self.shortcuts);

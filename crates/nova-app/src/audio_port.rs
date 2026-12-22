@@ -39,6 +39,11 @@ fn settings(c: &AudioChoice) -> AudioSettings {
 
 impl LiveAudio {
     /// Opens the device for `choice`; on failure audio stays off and the error is kept.
+    /// Where the window can be woken from.
+    pub fn midi_wakes(&self, wake: nova_io::midi::Wake) {
+        self.midi.wake_with(wake);
+    }
+
     pub fn open(choice: AudioChoice, plan: &dyn Fn(u32) -> PlanUpdate) -> LiveAudio {
         let mut a = LiveAudio { choice, ..Default::default() };
         if let Err(e) = a.start(&Status::default(), plan) {
@@ -213,5 +218,13 @@ impl AudioPort for LiveAudio {
 
     fn want_midi(&mut self, wanted: &Wanted) {
         self.midi.set_wanted(wanted);
+    }
+
+    fn remote(&mut self) -> Vec<(u8, nova_core::midi::Message)> {
+        self.midi.remote()
+    }
+
+    fn feedback(&mut self, channel: u8, m: nova_core::midi::Message) {
+        self.midi.feedback(channel, m);
     }
 }

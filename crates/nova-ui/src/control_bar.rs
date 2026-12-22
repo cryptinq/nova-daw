@@ -8,9 +8,11 @@ use nova_core::time::{MAX_BPM, MIN_BPM, Meter, Signature, Ticks};
 
 use crate::app::Nova;
 use crate::keymap::Action;
+use crate::remote::{Mode, spot};
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets::{NumField, NumOutput, icon_button, stereo_meter, toggle};
+use nova_core::remote::{Button, To};
 
 const DENOMINATORS: [u8; 5] = [1, 2, 4, 8, 16];
 const COUNT_INS: [u8; 3] = [1, 2, 4];
@@ -40,7 +42,7 @@ fn edit(nova: &mut Nova, out: &NumOutput, label: &'static str, f: impl FnOnce(&m
 }
 
 /// Settings, load and a short meter.
-const RIGHT_SIDE: f32 = 25.0 * theme::GRID;
+const RIGHT_SIDE: f32 = 45.0 * theme::GRID;
 
 fn separator(ui: &mut Ui) {
     ui.add_space(theme::SEPARATOR_GAP - ui.spacing().item_spacing.x);
@@ -138,6 +140,7 @@ fn tempo(nova: &mut Nova, ui: &mut Ui) {
     if r.clicked() {
         tap(nova, ui.input(|i| i.time));
     }
+    spot(nova, ui, &r, To::Button(Button::Tap));
 }
 
 fn out_on_hover(mut out: NumOutput, text: &str) -> NumOutput {
@@ -230,9 +233,11 @@ fn metronome(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let m = nova.project().metronome.clone();
     let tip_text = tip(nova, s::METRONOME, Action::Metronome);
-    if toggle(ui, m.on, icon::METRONOME, s::METRONOME, th.accent, &tip_text).clicked() {
+    let r = toggle(ui, m.on, icon::METRONOME, s::METRONOME, th.accent, &tip_text);
+    if r.clicked() {
         nova.act(Action::Metronome, 0.0);
     }
+    spot(nova, ui, &r, To::Button(Button::Metronome));
     let sig = nova.project().meter.signature_at(nova.shown_position());
     let r = icon_button(ui, icon::CARET_DOWN, s::METRONOME_OPTIONS, None, s::METRONOME_OPTIONS);
     egui::Popup::menu(&r).show(|ui| {
@@ -322,9 +327,11 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
     ui.add_space(theme::GRID);
     let playing = nova.status.playing;
     let play_tip = tip(nova, s::PLAY, Action::PlayStop);
-    if icon_button(ui, icon::PLAY, s::PLAY, playing.then_some(th.play), &play_tip).clicked() {
+    let r = icon_button(ui, icon::PLAY, s::PLAY, playing.then_some(th.play), &play_tip);
+    if r.clicked() {
         crate::record::play(nova, nova.view.insert, nova.status.recording);
     }
+    spot(nova, ui, &r, To::Button(Button::Play));
     let stop_tip = tip(nova, s::STOP, Action::BackToStart);
     let r = icon_button(ui, icon::STOP, s::STOP, None, &stop_tip);
     if r.double_clicked() {
@@ -332,6 +339,7 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
     } else if r.clicked() {
         nova.audio.send(nova_engine::realtime::Command::Stop);
     }
+    spot(nova, ui, &r, To::Button(Button::Stop));
     let on = nova.status.recording;
     let rec_tip = tip(nova, s::RECORD_TIP, Action::Record);
     let r = icon_button(ui, icon::RECORD, s::RECORD, on.then_some(th.rec), &rec_tip);
@@ -339,16 +347,21 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
         let shift = ui.input(|i| i.modifiers.shift);
         nova.act(if shift { Action::RecordOther } else { Action::Record }, 0.0);
     }
+    spot(nova, ui, &r, To::Button(Button::Record));
     record_options(nova, ui);
     let overdub = nova.project().overdub;
-    if toggle(ui, overdub, icon::PLUS, s::OVERDUB, th.rec, s::OVERDUB).clicked() {
+    let r = toggle(ui, overdub, icon::PLUS, s::OVERDUB, th.rec, s::OVERDUB);
+    if r.clicked() {
         nova.history.edit(s::UNDO_OVERDUB, |p| p.overdub = !overdub);
     }
+    spot(nova, ui, &r, To::Button(Button::Overdub));
     crate::automation::control_buttons(nova, ui);
     let capture = tip(nova, s::CAPTURE_TIP, Action::CaptureMidi);
-    if icon_button(ui, icon::CORNERS_OUT, s::CAPTURE_MIDI, None, &capture).clicked() {
+    let r = icon_button(ui, icon::CORNERS_OUT, s::CAPTURE_MIDI, None, &capture);
+    if r.clicked() {
         nova.act(Action::CaptureMidi, 0.0);
     }
+    spot(nova, ui, &r, To::Button(Button::Capture));
 }
 
 fn record_options(nova: &mut Nova, ui: &mut Ui) {
@@ -405,9 +418,11 @@ pub(crate) fn length_fields(ui: &mut Ui, sig: Signature, len: Ticks, labels: [&s
 fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let p = nova.project().clone();
-    if toggle(ui, p.loop_on, icon::REPEAT, s::LOOP, th.accent, s::LOOP).clicked() {
+    let r = toggle(ui, p.loop_on, icon::REPEAT, s::LOOP, th.accent, s::LOOP);
+    if r.clicked() {
         nova.history.edit(s::UNDO_LOOP, |p| p.loop_on = !p.loop_on);
     }
+    spot(nova, ui, &r, To::Button(Button::Loop));
     let lb = p.loop_brace;
     let labels = [s::LOOP_START_BAR, s::LOOP_START_BEAT, s::LOOP_START_SIXTEENTH];
     let (new, began, ended) = position_fields(ui, &p.meter, lb.start, labels, true);
@@ -434,12 +449,16 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
         nova.history.end_gesture();
     }
     separator(ui);
-    if toggle(ui, p.punch_in, icon::ARROW_LINE_RIGHT, s::PUNCH_IN, th.rec, s::PUNCH_IN).clicked() {
+    let r = toggle(ui, p.punch_in, icon::ARROW_LINE_RIGHT, s::PUNCH_IN, th.rec, s::PUNCH_IN);
+    if r.clicked() {
         nova.history.edit(s::UNDO_PUNCH, |p| p.punch_in = !p.punch_in);
     }
-    if toggle(ui, p.punch_out, icon::ARROW_LINE_LEFT, s::PUNCH_OUT, th.rec, s::PUNCH_OUT).clicked() {
+    spot(nova, ui, &r, To::Button(Button::PunchIn));
+    let r = toggle(ui, p.punch_out, icon::ARROW_LINE_LEFT, s::PUNCH_OUT, th.rec, s::PUNCH_OUT);
+    if r.clicked() {
         nova.history.edit(s::UNDO_PUNCH, |p| p.punch_out = !p.punch_out);
     }
+    spot(nova, ui, &r, To::Button(Button::PunchOut));
     separator(ui);
     // The fields are in a menu: the bar has no room for them.
     let text = format!("{} {}", s::pitch_class(p.scale.root), p.scale.name());
@@ -461,6 +480,15 @@ fn right_side(nova: &mut Nova, ui: &mut Ui) {
     let settings_tip = tip(nova, s::SETTINGS, Action::Settings);
     if icon_button(ui, icon::GEAR, s::SETTINGS, None, &settings_tip).clicked() {
         nova.act(Action::Settings, 0.0);
+    }
+    for (mode, name, text, color, action) in [
+        (Mode::Midi, s::MIDI_MAP_MODE, s::MIDI_MAP, th.solo, Action::MidiMap),
+        (Mode::Keys, s::KEY_MAP_MODE, s::KEY_MAP, th.rec, Action::KeyMap),
+    ] {
+        let tip = tip(nova, name, action);
+        if crate::widgets::small_toggle(ui, nova.remote.mode == Some(mode), text, name, color, &tip).clicked() {
+            nova.act(action, 0.0);
+        }
     }
     let dev = nova.audio.device();
     // In a narrow window, the meter gives its place first.

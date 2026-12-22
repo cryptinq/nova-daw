@@ -10,10 +10,12 @@ use nova_core::automation::{self as core, Envelope, Move, ParamId, Point};
 use nova_core::mixer::{MAX_SEND_DB, MAX_VOLUME_DB, Pan, level_at, level_pos};
 use nova_core::project::{MAIN, Project, TickRange};
 use nova_core::rack::Item;
+use nova_core::remote::{Button, To};
 use nova_core::time::Ticks;
 
 use crate::app::Nova;
 use crate::automation_lane::{Drag, Menu, Of, Row};
+use crate::remote::spot;
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -38,6 +40,9 @@ struct Take {
     now: Move,
     stepped: bool,
     base: Option<f64>,
+    /// Moved by a controller: it is held until playback stops, since nothing says when the hand
+    /// is gone.
+    latched: bool,
     /// Places and values, one list each time playback jumps.
     passes: Vec<Vec<Point>>,
 }
@@ -61,6 +66,8 @@ pub struct AutomationUi {
     lanes: HashMap<TrackId, Vec<Lane>>,
     hidden: HashSet<TrackId>,
     takes: Vec<Take>,
+    /// What is done now comes from a controller.
+    pub(crate) latch: bool,
     version: u64,
     pub(crate) drag: Option<Drag>,
     pub(crate) menu: Option<Menu>,
@@ -151,6 +158,7 @@ pub fn control(nova: &mut Nova, label: &'static str, f: impl FnOnce(&mut Project
         ui.version += 1;
         if let Some(take) = ui.takes.iter_mut().find(|x| (x.now.track, x.now.param) == (m.track, m.param)) {
             take.now = m;
+            take.latched |= ui.latch;
             continue;
         }
         let base = m.param.device().and_then(|d| match m.param {
@@ -158,7 +166,8 @@ pub fn control(nova: &mut Nova, label: &'static str, f: impl FnOnce(&mut Project
             _ => None,
         });
         let stepped = steps(nova, m.param).is_some();
-        nova.automation.takes.push(Take { now: m, stepped, base, passes: vec![vec![Point::new(t, m.value)]] });
+        let latched = nova.automation.latch;
+        nova.automation.takes.push(Take { now: m, stepped, base, latched, passes: vec![vec![Point::new(t, m.value)]] });
     }
 }
 
@@ -169,7 +178,7 @@ pub fn update(nova: &mut Nova) {
     }
     let at = nova.status.position;
     let on = writing(nova);
-    let ends = !on || !nova.history.in_gesture();
+    let released = !nova.history.in_gesture();
     for take in &mut nova.automation.takes {
         let v = Point::new(at, take.now.value);
         let Some(pass) = take.passes.last_mut() else { continue };
@@ -190,14 +199,16 @@ pub fn update(nova: &mut Nova) {
             pass.push(v);
         }
     }
-    if ends {
-        finish(nova);
+    if !on || released && nova.automation.takes.iter().any(|t| !t.latched) {
+        finish(nova, on);
     }
 }
 
-/// Writes in the document what was recorded, as one step.
-fn finish(nova: &mut Nova) {
-    let takes = std::mem::take(&mut nova.automation.takes);
+/// Writes in the document what was recorded, as one step. What is latched goes on when `on`.
+fn finish(nova: &mut Nova, on: bool) {
+    let all = std::mem::take(&mut nova.automation.takes);
+    let (kept, takes) = all.into_iter().partition(|t: &Take| on && t.latched);
+    nova.automation.takes = kept;
     nova.automation.version += 1;
     nova.history.edit(s::UNDO_RECORD_AUTOMATION, |p| write(p, &takes, TOLERANCE));
 }
@@ -555,6 +566,7 @@ pub fn menu_items(nova: &mut Nova, ui: &mut Ui, track: TrackId, id: ParamId) {
         done = true;
     }
     crate::rack_view::map_items(nova, ui, id);
+    crate::remote::menu_items(nova, ui, To::Param(track, id));
     if done {
         ui.close();
     }
@@ -577,6 +589,7 @@ pub fn mark(nova: &mut Nova, ui: &Ui, r: &Response, track: TrackId, id: ParamId)
     if nova.automation.on && (r.clicked() || r.drag_started()) && !lane {
         nova.automation.set_main(track, Some(id));
     }
+    spot(nova, ui, r, To::Param(track, id));
 }
 
 /// [`mark`], with the context menu.
@@ -608,14 +621,18 @@ pub fn control_buttons(nova: &mut Nova, ui: &mut Ui) {
     use egui_phosphor::regular as icon;
     let th = Theme::current(ui.ctx());
     let arm = nova.automation.arm;
-    if widgets::toggle(ui, arm, icon::LINE_SEGMENTS, s::AUTOMATION_ARM, th.rec, s::AUTOMATION_ARM_TIP).clicked() {
+    let r = widgets::toggle(ui, arm, icon::LINE_SEGMENTS, s::AUTOMATION_ARM, th.rec, s::AUTOMATION_ARM_TIP);
+    if r.clicked() {
         nova.automation.arm = !arm;
     }
+    spot(nova, ui, &r, To::Button(Button::AutomationArm));
     let lit = core::any_suspended(nova.project()).then_some(th.automation);
     let glyph = icon::ARROW_COUNTER_CLOCKWISE;
-    if widgets::icon_button(ui, glyph, s::RE_ENABLE_AUTOMATION, lit, s::RE_ENABLE_TIP).clicked() && lit.is_some() {
+    let r = widgets::icon_button(ui, glyph, s::RE_ENABLE_AUTOMATION, lit, s::RE_ENABLE_TIP);
+    if r.clicked() && lit.is_some() {
         re_enable(nova, None);
     }
+    spot(nova, ui, &r, To::Button(Button::ReEnable));
 }
 
 /// Draw Mode by its key: pressed, it stays; held while the mouse is used, it ends with it.

@@ -85,6 +85,10 @@ impl AudioPort for NoAudio {
         None
     }
     fn want_midi(&mut self, _w: &nova_io::midi::Wanted) {}
+    fn remote(&mut self) -> Vec<(u8, nova_core::midi::Message)> {
+        Vec::new()
+    }
+    fn feedback(&mut self, _channel: u8, _m: nova_core::midi::Message) {}
 }
 
 fn main() {
