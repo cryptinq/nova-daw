@@ -50,7 +50,8 @@ pub fn render_clips(
     if let Some(i) = plan.graph.node(track) {
         let all = Segment { offset: 0, n: frames, song: project.tempo.sample_at(from, library.rate) };
         let [l, r] = &mut out;
-        render_events(&plan.graph.nodes[i].events, &[all], l, r, &mut vec![false; frames]);
+        let node = &plan.graph.nodes[i];
+        render_events(&node.events, node.gain.as_ref(), &[all], l, r, &mut vec![false; frames]);
     }
     out
 }
@@ -171,8 +172,13 @@ mod tests {
         (p, lib, t)
     }
 
-    const NO_FADES: RenderOptions =
-        RenderOptions { edge_fades: false, solo_in_place: false, compensation: true, chase_notes: true };
+    const NO_FADES: RenderOptions = RenderOptions {
+        edge_fades: false,
+        solo_in_place: false,
+        compensation: true,
+        chase_notes: true,
+        auto_reset: true,
+    };
 
     /// A two-bar click loop at 120 BPM (one-sample pulses on each beat) and a tone file.
     fn warped(frames: Vec<f32>, bpm: f64) -> (Project, Library) {
@@ -1089,7 +1095,8 @@ mod tests {
             let mut heard = vec![];
             let mut clock = 0;
             while clock < 260_000 {
-                for (at, m) in [(press, ON), (press + 12_000, OFF)] {
+                let wheel = Message::Control { controller: 1, value: 90 };
+                for (at, m) in [(press, ON), (press + 6_000, wheel), (press + 12_000, OFF)] {
                     if (clock..clock + block as i64).contains(&at) {
                         r.play_live((at - clock) as usize, played(Source::Computer, 0, m));
                     }
@@ -1114,6 +1121,8 @@ mod tests {
             let (from, to) = (passes[1].clock, passes[1].end());
             let notes: Vec<_> = log.notes_of(t, from, to, false).map(|(n, a, b)| (n.key, a - from, b - from)).collect();
             assert_eq!(notes, [(50, 48_000, 60_000)]);
+            let moves: Vec<_> = log.moves_of(t, from, to).map(|(c, m)| (c - from, m)).collect();
+            assert_eq!(moves, [(54_000, Message::Control { controller: 1, value: 90 })]);
         }
     }
 
@@ -1346,5 +1355,136 @@ mod tests {
             }
         }
         assert!(heard > 1_000);
+    }
+
+    use nova_core::clip_envelope::{ClipEnvelope, ClipParam};
+    use nova_core::notes::Window;
+
+    /// Gives the clip `i` of a track an envelope, from its places in quarters and its values.
+    fn modulate(p: &mut Project, t: TrackId, i: usize, id: ClipParam, points: &[(f64, f64)]) {
+        let points = points.iter().map(|&(q, v)| Point::new(Ticks::from_quarters(q), v)).collect();
+        let clip = Arc::make_mut(&mut track_mut(p, t).unwrap().clips[i].clip);
+        clip.envelopes.all.insert(id, ClipEnvelope { envelope: Envelope::new(points, false), window: None });
+    }
+
+    #[test]
+    fn clips_modulate_the_controls_of_their_track() {
+        let ramp = [(0.0, 0.0), (4.0, 1.0)];
+        let level = |x: &[f32], q: f64| x[(q * 24_000.0) as usize];
+        // The gain of the clip, then the volume on top of its automation: a share of each.
+        for id in [ClipParam::Gain, ClipParam::Track(ParamId::Volume)] {
+            let (mut p, lib, t) = steady(8);
+            modulate(&mut p, t, 0, id, &ramp);
+            automate(&mut p, t, ParamId::Volume, &[(0.0, value_of(0.5), 0.0)]);
+            let x = left(&out(&p, &lib, 144_000));
+            for (q, want) in [(1.0, 0.125), (3.0, 0.375), (5.0, 0.5)] {
+                assert!((level(&x, q) - want).abs() < 1e-3, "{id:?} {q}: {}", level(&x, q));
+            }
+        }
+        // A send, down to silence.
+        let (mut p, lib, t) = steady(8);
+        let r = add_return(&mut p).unwrap();
+        let track = track_mut(&mut p, t).unwrap();
+        track.routing.output = Output::SendsOnly;
+        track.mixer.sends.insert(r, 0.0);
+        modulate(&mut p, t, 0, ClipParam::Track(ParamId::Send(r)), &ramp);
+        let x = left(&out(&p, &lib, 144_000));
+        assert!((level(&x, 1.0) - 0.25).abs() < 1e-3 && (level(&x, 0.001)) < 1e-3);
+        // Centred, a pan goes all the way; hard left it stays.
+        let sides = |pan: f32| {
+            let (mut p, lib, t) = steady(8);
+            track_mut(&mut p, t).unwrap().mixer.pan = Pan::Stereo(pan);
+            modulate(&mut p, t, 0, ClipParam::Track(ParamId::Pan), &[(0.0, 1.0)]);
+            let x = out(&p, &lib, 48_000);
+            (x[2 * 40_000], x[2 * 40_000 + 1])
+        };
+        assert!(sides(0.0).0.abs() < 1e-6 && sides(0.0).1 > 0.5, "{:?}", sides(0.0));
+        assert!(sides(-1.0).1.abs() < 1e-6 && sides(-1.0).0 > 0.5, "{:?}", sides(-1.0));
+    }
+
+    /// Place of the volume fader for a gain.
+    fn value_of(gain: f32) -> f64 {
+        nova_core::mixer::level_pos(20.0 * gain.log10(), nova_core::mixer::MAX_VOLUME_DB)
+    }
+
+    #[test]
+    fn a_plugin_gets_its_automation_and_the_modulation_of_the_clip() {
+        let (mut p, mut lib, t) = steady(8);
+        let (d, fake) = insert_fake(&mut p, &mut lib, t);
+        let id = ParamId::Device(d, 7);
+        // One minus a quarter, on a line that goes from 0.4 to 0.6; and a control the document
+        // does not know.
+        automate(&mut p, t, id, &[(0.0, 0.4, 0.0), (4.0, 0.6, 0.0)]);
+        modulate(&mut p, t, 0, ClipParam::Track(id), &[(0.0, 0.5), (2.0, 0.5), (2.0, 0.375)]);
+        modulate(&mut p, t, 0, ClipParam::Track(ParamId::Device(d, 9)), &[(0.0, 0.6)]);
+        lib.bases.insert(ParamId::Device(d, 9), 0.3);
+        fake.1.lock().unwrap().clear();
+        render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 96_000);
+        let all = fake.1.lock().unwrap().clone();
+        let at = |k: u32, s: i64| all.iter().rev().find(|g| g.1 == k && g.0 <= s).unwrap().2;
+        assert!((at(7, 47_999) - 0.5).abs() < 1e-3, "{}", at(7, 47_999));
+        assert!((at(7, 48_000) - 0.25).abs() < 1e-3, "{}", at(7, 48_000));
+        assert!((at(9, 0) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn controllers_of_clips_are_sent_chased_and_reset() {
+        use nova_core::arrangement::TrackKind;
+        use nova_core::edit;
+        let mut p = Project::default();
+        let t = edit::add_track(&mut p, TrackKind::Midi, None);
+        let port = nova_core::mixer::MidiTarget::Port { name: "Synth".into(), channel: 3 };
+        track_mut(&mut p, t).unwrap().midi.output = port;
+        for i in 0..2 {
+            let r = TickRange { start: Ticks::quarters(4 * i), len: Ticks::quarters(4) };
+            edit::add_midi_clip(&mut p, t, r).unwrap();
+        }
+        modulate(&mut p, t, 0, ClipParam::Bend, &[(1.0, 0.0), (3.0, 1.0)]);
+        modulate(&mut p, t, 0, ClipParam::Control(7), &[(0.0, 0.0)]);
+        // The bend plays half a bar in a loop of its own.
+        let own = Window::looping(Ticks::quarters(2));
+        Arc::make_mut(&mut track_mut(&mut p, t).unwrap().clips[0].clip)
+            .envelopes
+            .all
+            .get_mut(&ClipParam::Bend)
+            .unwrap()
+            .window = Some(own);
+        let lib = Library { rate: 48_000, ports: ["Synth".to_owned()].into(), ..Default::default() };
+        let run = |from: f64, opts: RenderOptions| {
+            let mut r = Renderer::new(PlanUpdate::fresh(RenderPlan::compile_with(&p, 48_000, &lib, opts)));
+            r.play(Ticks::from_quarters(from));
+            let start = (from * 24_000.0) as i64;
+            let mut sent: Vec<(i64, Message)> = Vec::new();
+            let mut buf = vec![0.0f32; 2 * 500];
+            for from in (start..120_000).step_by(500) {
+                r.process(&mut buf, 2);
+                sent.extend(r.sent().iter().map(|e| (from + e.frame as i64, e.message)));
+            }
+            sent
+        };
+        let bends = |s: &[(i64, Message)]| -> Vec<(i64, u16)> {
+            s.iter().filter_map(|(t, m)| if let Message::Bend(v) = m { Some((*t, *v)) } else { None }).collect()
+        };
+        let sent = run(0.0, Default::default());
+        let all = bends(&sent);
+        let at = |all: &[(i64, u16)], q: f64| all.iter().rev().find(|b| b.0 <= (q * 24_000.0) as i64).unwrap().1;
+        assert_eq!(all[0], (0, 0));
+        assert!(
+            (i32::from(at(&all, 1.5)) - 4_096).abs() < 12 && at(&all, 2.5) == 0,
+            "{} {}",
+            at(&all, 1.5),
+            at(&all, 2.5)
+        );
+        // The next clip has none: the bend goes back to its centre on its first sample, and the
+        // volume stays.
+        assert_eq!(*all.last().unwrap(), (96_000, 8_192));
+        let volume = |m: &Message| matches!(m, Message::Control { controller: 7, .. });
+        assert_eq!(sent.iter().filter(|(_, m)| volume(m)).count(), 1);
+        let kept = bends(&run(0.0, RenderOptions { auto_reset: false, ..Default::default() }));
+        assert!(kept.last().unwrap().0 < 96_000);
+        // From the middle, the place it should be at is sent at once.
+        let late = bends(&run(1.5, Default::default()));
+        assert_eq!(late[0].0, 36_000);
+        assert!((i32::from(late[0].1) - 4_096).abs() < 12);
     }
 }

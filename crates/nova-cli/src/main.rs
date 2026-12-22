@@ -105,6 +105,7 @@ fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
     // Kept until the end: the plug-ins live as long as it does.
     let rack = plugins::rack_for(&p, rate, args)?;
     library.hosted = rack.hosted().clone();
+    library.bases = rack.bases(&p);
     let opts = nova_engine::plan::RenderOptions {
         edge_fades: !args.iter().any(|a| a == "--no-edge-fades"),
         ..Default::default()

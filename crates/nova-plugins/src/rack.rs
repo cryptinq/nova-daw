@@ -83,6 +83,12 @@ impl Default for Rack {
     }
 }
 
+/// Parameters that the clips of a project modulate.
+fn modulated(p: &Project) -> impl Iterator<Item = ParamId> {
+    let clips = p.tracks.iter().flat_map(|t| &t.clips);
+    clips.flat_map(|c| c.clip.envelopes.all.keys()).filter_map(|k| k.target())
+}
+
 impl Rack {
     pub fn new(loader: Loader) -> Rack {
         Rack {
@@ -109,6 +115,15 @@ impl Rack {
     /// Value of a parameter the document says nothing of.
     pub fn base(&self, id: DeviceId, param: u32) -> Option<f64> {
         self.loaded.get(&id)?.base.get(&param).copied()
+    }
+
+    /// Values of the parameters that clips modulate, where the document does not hold them.
+    pub fn bases(&self, p: &Project) -> HashMap<ParamId, f64> {
+        let of = |id: ParamId| match id {
+            ParamId::Device(d, k) => Some((id, self.base(d, k)?)),
+            _ => None,
+        };
+        modulated(p).filter_map(of).collect()
     }
 
     pub fn get(&self, id: DeviceId) -> Option<&dyn Instance> {
@@ -142,7 +157,8 @@ impl Rack {
         let devices: HashMap<DeviceId, &Arc<Device>> =
             p.all_tracks().flat_map(|t| &t.chain).filter(|d| d.plugin().is_some()).map(|d| (d.id, d)).collect();
         let mut automated: HashMap<DeviceId, BTreeSet<u32>> = HashMap::new();
-        for (id, _) in p.all_tracks().flat_map(|t| t.active_envelopes()) {
+        let modulated = modulated(p);
+        for id in p.all_tracks().flat_map(|t| t.active_envelopes()).map(|(id, _)| id).chain(modulated) {
             if let ParamId::Device(d, k) = id {
                 automated.entry(d).or_default().insert(k);
             }

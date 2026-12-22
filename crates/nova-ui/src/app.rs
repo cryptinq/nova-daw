@@ -103,6 +103,8 @@ pub struct ViewState {
     pub compensation: bool,
     /// "Chase MIDI Notes" (an option): notes already started sound when playback starts.
     pub chase_notes: bool,
+    /// "MIDI Envelope Auto-Reset".
+    pub auto_reset: bool,
     /// Area that receives the keyboard: the last one clicked.
     pub focus: crate::keymap::Context,
 }
@@ -121,6 +123,7 @@ impl Default for ViewState {
             solo_in_place: false,
             compensation: true,
             chase_notes: true,
+            auto_reset: true,
             focus: crate::keymap::Context::Arrangement,
         }
     }
@@ -219,6 +222,7 @@ impl Nova {
             solo_in_place: self.view.solo_in_place,
             compensation: self.view.compensation,
             chase_notes: self.view.chase_notes,
+            auto_reset: self.view.auto_reset,
         }
     }
 
@@ -256,6 +260,7 @@ impl Nova {
         library.ports = ports.clone();
         let take = self.recorder.version();
         let project = self.recorder.preview().map_or(self.history.project(), |p| p);
+        library.bases = self.plugins.rack.bases(project);
         let held = self.automation.held();
         let project = if held.is_empty() { project } else { &nova_core::automation::with_held(project, &held) };
         let update = self.compiler.compile(project, rate, &library, opts);

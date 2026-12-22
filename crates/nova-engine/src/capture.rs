@@ -10,7 +10,7 @@ use nova_core::midi::Message;
 
 /// Entries the audio thread can hold between two callbacks.
 pub const MAX_LOGGED: usize = 4_096;
-/// Notes kept by the interface.
+/// Notes, and moves of controllers, kept by the interface.
 const MAX_PLAYED: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +73,8 @@ impl Pass {
 pub struct Log {
     moves: VecDeque<(i64, Option<i64>, u32)>,
     pub played: VecDeque<Played>,
+    /// Controllers, bend and pressure of the tracks, with their clocks.
+    pub moved: VecDeque<(i64, TrackId, Message)>,
     /// Start of the take, and its end once known.
     pub take: Option<(i64, Option<i64>)>,
     /// Changes with each finished note and each move of the transport.
@@ -116,7 +118,14 @@ impl Log {
                             self.version += 1;
                         }
                     }
-                    _ => {}
+                    Message::KeyPressure { .. } => {}
+                    m => {
+                        if self.moved.len() >= MAX_PLAYED && self.take.is_none() {
+                            self.moved.pop_front();
+                        }
+                        self.moved.push_back((e.clock, track, m));
+                        self.version += 1;
+                    }
                 }
             }
         }
@@ -156,6 +165,11 @@ impl Log {
         let i = self.moves.partition_point(|m| m.0 <= clock).checked_sub(1)?;
         let (c, song, tempo) = self.moves[i];
         song.map(|s| (s + clock - c, tempo))
+    }
+
+    /// Controllers a track took in between two clocks.
+    pub fn moves_of(&self, track: TrackId, from: i64, to: i64) -> impl Iterator<Item = (i64, Message)> {
+        self.moved.iter().filter(move |m| m.1 == track && (from..to).contains(&m.0)).map(|m| (m.0, m.2))
     }
 
     /// What the take covers up to `now`.

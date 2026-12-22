@@ -3,7 +3,9 @@
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 use nova_core::arrangement::{Placement, PlacementId, TrackKind};
+use nova_core::clip_envelope::{Moves, joined};
 use nova_core::edit;
+use nova_core::midi::Message;
 use nova_core::notes::{Midi, Note};
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{MAX_BPM, MIN_BPM, PPQ, Signature, SignatureChange, TempoPoint, Ticks};
@@ -12,11 +14,15 @@ use nova_core::time::{MAX_BPM, MIN_BPM, PPQ, Signature, SignatureChange, TempoPo
 const PER_QUARTER: i64 = 1_920;
 /// A tempo ramp is written as steps this far apart.
 const RAMP_STEP: i64 = PPQ / 4;
+/// So are the moves of a controller.
+const MOVE_STEP: i64 = PPQ / 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileTrack {
     pub name: String,
     pub notes: Vec<Note>,
+    /// Controllers, bend and pressure.
+    pub moves: Vec<Moves>,
     pub len: Ticks,
 }
 
@@ -81,6 +87,7 @@ impl MidiFile {
             let mut now = origin;
             let mut name = String::new();
             let mut notes: Vec<Note> = Vec::new();
+            let mut moves: Vec<Moves> = Vec::new();
             let mut held: Vec<(u4, u7, usize)> = Vec::new();
             for e in events {
                 now += i64::from(e.delta.as_int());
@@ -102,6 +109,16 @@ impl MidiFile {
                         }
                         MidiMessage::NoteOn { key, .. } => end(channel, key, None, &mut notes),
                         MidiMessage::NoteOff { key, vel } => end(channel, key, Some(vel), &mut notes),
+                        MidiMessage::Controller { controller, value } => {
+                            let (controller, value) = (controller.as_int(), value.as_int());
+                            Moves::add(&mut moves, at, Message::Control { controller, value });
+                        }
+                        MidiMessage::PitchBend { bend } => {
+                            Moves::add(&mut moves, at, Message::Bend(bend.0.as_int()));
+                        }
+                        MidiMessage::ChannelAftertouch { vel } => {
+                            Moves::add(&mut moves, at, Message::Pressure(vel.as_int()));
+                        }
                         _ => {}
                     },
                     TrackEventKind::Meta(MetaMessage::Tempo(us)) => tempos.push((at, bpm(us.as_int()))),
@@ -121,7 +138,7 @@ impl MidiFile {
             }
             if !notes.is_empty() {
                 let len = notes.iter().map(Note::end).max().unwrap_or(end).max(end);
-                tracks.push(FileTrack { name, notes, len });
+                tracks.push(FileTrack { name, notes, moves, len });
             }
             if smf.header.format == Format::Sequential {
                 origin = now;
@@ -171,7 +188,11 @@ impl MidiFile {
             let range = TickRange::new(at, end);
             let mut midi = Midi { scale: p.scale, ..Midi::new(range.len) };
             midi.put(t.notes.iter().copied());
-            out.push(edit::place_midi(p, id, range, midi, name.to_owned()));
+            let clip = edit::place_midi(p, id, range, midi, name.to_owned());
+            edit::update_clips(p, &[clip], |c, _| {
+                t.moves.iter().for_each(|m| c.envelopes.set(m.param, m.envelope(Ticks::ZERO)));
+            });
+            out.push(clip);
         }
         out
     }
@@ -242,6 +263,27 @@ pub fn export(p: &Project, clip: &Placement) -> Option<Vec<u8>> {
         let (a, b) = (unit(n.start), unit(n.end()));
         note(a, 2, MidiMessage::NoteOn { key, vel: u7::from(n.velocity) });
         note(b.max(a + 1), 1, MidiMessage::NoteOff { key, vel: u7::from(n.release) });
+    }
+    let whole = TickRange { start: clip.start, len: clip.len };
+    for (id, e) in joined(std::slice::from_ref(clip), whole).all.iter().filter(|(id, _)| id.is_midi()) {
+        let grid = (0..clip.len.0).step_by(MOVE_STEP as usize).map(Ticks);
+        let at: Vec<Ticks> = grid.chain(e.envelope.points.iter().map(|q| q.at)).filter(|t| *t < clip.len).collect();
+        let sent = at.into_iter().filter_map(|t| Some((t, id.message(e.envelope.value_at(t))?)));
+        for (t, m) in changes(sent.collect()) {
+            let (status, _) = m.bytes(0);
+            let message = match m {
+                Message::Control { controller, value } => {
+                    MidiMessage::Controller { controller: u7::from(controller), value: u7::from(value) }
+                }
+                Message::Bend(_) => {
+                    let bend =
+                        midly::PitchBend(midly::num::u14::from(u16::from(status[2]) << 7 | u16::from(status[1])));
+                    MidiMessage::PitchBend { bend }
+                }
+                _ => MidiMessage::ChannelAftertouch { vel: u7::from(status[1]) },
+            };
+            events.push((unit(t), 1, TrackEventKind::Midi { channel: u4::from(0), message }));
+        }
     }
     events.sort_by_key(|e| (e.0, e.1));
     let end = unit(clip.len).max(events.last().map_or(0, |e| e.0));
@@ -368,6 +410,45 @@ mod tests {
         assert_eq!((starts, f.tracks[0].name.as_str()), (vec![0, 1, 2, 3], "loop"));
         let at = |q: f64| f.tempos.iter().rev().find(|t| t.0.as_quarters() <= q).unwrap().1;
         assert_eq!((f.tempos.len(), at(0.0), at(1.0), at(3.0)), (9, 120.0, 90.0, 60.0));
+    }
+
+    #[test]
+    fn controllers_come_back_from_a_file() {
+        use nova_core::automation::{Envelope, Point};
+        use nova_core::clip_envelope::ClipParam;
+        let mut p = Project::default();
+        let t = edit::add_track(&mut p, TrackKind::Midi, None);
+        let mut m = Midi::new(Ticks::quarters(4));
+        m.put([Note::new(60, Ticks::ZERO, Ticks(PPQ), 80)]);
+        let range = TickRange { start: Ticks::quarters(4), len: Ticks::quarters(8) };
+        let id = edit::place_midi(&mut p, t, range, m, "x".to_owned());
+        let point = |q: f64, v| Point::new(Ticks::from_quarters(q), v);
+        let ids = [ClipParam::Control(1), ClipParam::Control(64), ClipParam::Bend, ClipParam::Pressure];
+        edit::update_clips(&mut p, &[id], |c, _| {
+            let ramp = Envelope::new(vec![point(0.0, 0.0), point(2.0, 1.0), point(4.0, 0.25)], false);
+            let steps = [point(0.0, 0.0), point(1.0, 0.0), point(1.0, 1.0), point(1.1, 1.0), point(1.1, 0.0)];
+            ids.iter().for_each(|k| c.envelopes.set(*k, ramp.clone()));
+            c.envelopes.set(ClipParam::Control(64), Envelope::new(steps.to_vec(), false));
+        });
+        let before = edit::find(&p, id).unwrap().1.clone();
+        let f = MidiFile::parse(&export(&p, &before).unwrap()).unwrap();
+        let mut q = Project::default();
+        let made = f.import(&mut q, None, Ticks::ZERO, "x", false);
+        let after = edit::find(&q, made[0]).unwrap().1.clone();
+        let (a, b) = (joined(&[before], range), joined(&[after], TickRange { start: Ticks::ZERO, ..range }));
+        for id in ids {
+            let (a, b) = (&a.get(id).unwrap().envelope, &b.get(id).unwrap().envelope);
+            assert!(b.points.len() < 40, "{id:?}: {}", b.points.len());
+            for k in 0..790 {
+                let t = Ticks::from_quarters(f64::from(k) / 100.0 + 0.003);
+                assert!(
+                    (a.value_at(t) - b.value_at(t)).abs() < 0.02,
+                    "{id:?} {k}: {} {}",
+                    a.value_at(t),
+                    b.value_at(t)
+                );
+            }
+        }
     }
 
     #[test]

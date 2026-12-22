@@ -463,6 +463,7 @@ pub fn filter_by(name: &str) -> String {
 pub const INSERT_MIDI_CLIP: &str = "Insert Empty MIDI Clip(s)";
 pub const SELECT_MIDI_TRACK: &str = "Select a MIDI track to insert a MIDI clip";
 pub const CHASE_NOTES: &str = "Chase MIDI Notes";
+pub const AUTO_RESET: &str = "MIDI Envelope Auto-Reset";
 pub const INSERT_RETURN: &str = "Insert Return Track";
 pub const GROUP_TRACKS: &str = "Group Tracks";
 pub const UNGROUP_TRACKS: &str = "Ungroup Tracks";

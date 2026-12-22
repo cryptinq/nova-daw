@@ -219,6 +219,7 @@ fn midi_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     none(ui, &outputs);
     ui.add_space(theme::GRID * 4.0);
     ui.checkbox(&mut nova.view.chase_notes, s::CHASE_NOTES);
+    ui.checkbox(&mut nova.view.auto_reset, s::AUTO_RESET);
     ui.checkbox(&mut nova.notes.pitch_lock, s::PITCH_LOCK);
 }
 

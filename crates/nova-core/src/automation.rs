@@ -92,11 +92,11 @@ impl Envelope {
         self.points.is_empty()
     }
 
-    /// In order, values in range, at most two points at one place and none for nothing.
+    /// In order, values in range, at most two points at one place and none for nothing. Those
+    /// of clips may be before zero.
     fn tidy(&mut self) {
         let p = Arc::make_mut(&mut self.points);
         p.iter_mut().for_each(|p| {
-            p.at = p.at.max(Ticks::ZERO);
             p.value = p.value.clamp(0.0, 1.0);
         });
         p.sort_by_key(|p| p.at);
@@ -226,7 +226,7 @@ impl Envelope {
         let p = &self.points;
         let moved = |i: &usize| ids.contains(i);
         let Some(first) = ids.iter().filter_map(|i| p.get(*i)).map(|p| p.at).min() else { return };
-        let dt = dt.max(Ticks::ZERO - first);
+        let dt = if first < Ticks::ZERO { dt } else { dt.max(Ticks::ZERO - first) };
         let passed = |q: &Point| {
             ids.iter().filter_map(|i| p.get(*i)).any(|m| {
                 let (a, b) = (m.at.min(m.at + dt), m.at.max(m.at + dt));
@@ -251,7 +251,8 @@ impl Envelope {
         let mut new: Vec<Point> = self.slice(r);
         for p in &mut new {
             let (at, value) = f(p.at, p.value);
-            (p.at, p.value) = (at.max(Ticks::ZERO - r.start), value.clamp(0.0, 1.0));
+            let at = if r.start < Ticks::ZERO { at } else { at.max(Ticks::ZERO - r.start) };
+            (p.at, p.value) = (at, value.clamp(0.0, 1.0));
         }
         if new.first().map(|p| p.at) > new.last().map(|p| p.at) {
             // Turned around: each bend goes with the segment before.

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use nova_core::arrangement::Track;
 use nova_core::automation::{Envelope, ParamId, bend, value};
+use nova_core::clip_envelope::Effect;
 use nova_core::mixer::{MAX_SEND_DB, MAX_VOLUME_DB, Pan, db_gain, level_at};
 use nova_core::time::{TempoMap, Ticks};
 
@@ -71,7 +72,7 @@ impl Curve {
     }
 
     /// The points inside `(from, to)`, and the value just before each when it jumps there.
-    fn turns(&self, from: i64, to: i64) -> impl Iterator<Item = (i64, Option<f64>, f64)> {
+    pub(crate) fn turns(&self, from: i64, to: i64) -> impl Iterator<Item = (i64, Option<f64>, f64)> {
         let first = self.knots.partition_point(|k| k.at <= from);
         let last = self.knots.partition_point(|k| k.at < to);
         (first..last.max(first)).filter_map(move |i| {
@@ -90,30 +91,56 @@ impl Curve {
 pub struct Moving {
     pub base: f64,
     pub curve: Option<Curve>,
+    /// What the clips do to it, on top.
+    pub by: Option<(Effect, Curve)>,
 }
 
 impl Moving {
     pub fn at(&self, song: i64) -> f64 {
-        self.curve.as_ref().map_or(self.base, |c| c.value(song))
+        let v = self.curve.as_ref().map_or(self.base, |c| c.value(song));
+        self.by.as_ref().map_or(v, |(e, c)| e.apply(v, c.value(song)))
+    }
+
+    /// Share of its level that the clips leave.
+    fn share(&self, song: i64) -> f32 {
+        let by = self.by.as_ref().filter(|b| b.0 == Effect::Share);
+        by.map_or(1.0, |(_, c)| c.value(song) as f32)
     }
 }
 
 /// The curves of one track.
 #[derive(Debug, Clone, Default)]
-pub struct Curves(pub Arc<[(ParamId, Curve)]>);
+pub struct Curves {
+    pub automation: Arc<[(ParamId, Curve)]>,
+    /// From the clips, with the value of the control when the document does not hold it.
+    pub modulation: Vec<(ParamId, Curve, Option<f64>)>,
+}
 
 impl Curves {
     pub fn compile(t: &Track, tempo: &TempoMap, rate: u32) -> Curves {
-        Curves(t.active_envelopes().map(|(id, e)| (id, Curve::compile(e, tempo, rate))).collect())
+        let all = t.active_envelopes().map(|(id, e)| (id, Curve::compile(e, tempo, rate)));
+        Curves { automation: all.collect(), modulation: Vec::new() }
     }
 
     pub fn get(&self, t: &Track, id: ParamId) -> Option<Moving> {
-        let curve = self.0.iter().find(|(k, _)| *k == id)?.1.clone();
-        Some(Moving { base: value(t, id).unwrap_or(0.0), curve: Some(curve) })
+        let curve = self.automation.iter().find(|(k, _)| *k == id).map(|(_, c)| c.clone());
+        let by = self.modulation.iter().find(|(k, ..)| *k == id);
+        let base = value(t, id).or(by.and_then(|b| b.2));
+        // A share of nothing known is nothing known.
+        let by = by.filter(|_| base.is_some() || curve.is_some());
+        let by = by.and_then(|(_, c, _)| Some((id.modulation()?, c.clone())));
+        (curve.is_some() || by.is_some()).then(|| Moving { base: base.unwrap_or(0.0), curve, by })
+    }
+
+    /// Everything that moves, once.
+    pub fn ids(&self) -> impl Iterator<Item = ParamId> {
+        let there = |id: &ParamId| self.automation.iter().any(|(k, _)| k == id);
+        let more = self.modulation.iter().map(|(id, ..)| *id).filter(move |id| !there(id));
+        self.automation.iter().map(|(id, _)| *id).chain(more)
     }
 
     fn or_still(&self, t: &Track, id: ParamId) -> Moving {
-        self.get(t, id).unwrap_or(Moving { base: value(t, id).unwrap_or(0.0), curve: None })
+        self.get(t, id).unwrap_or(Moving { base: value(t, id).unwrap_or(0.0), curve: None, by: None })
     }
 }
 
@@ -134,7 +161,7 @@ impl MixerMoves {
             Pan::Split { .. } => (ParamId::PanLeft, Some(ParamId::PanRight)),
         };
         let mine = [Some(ParamId::Volume), Some(ParamId::TrackOn), Some(a), b];
-        if !curves.0.iter().any(|(id, _)| mine.contains(&Some(*id))) {
+        if !curves.ids().any(|id| mine.contains(&Some(id))) {
             return None;
         }
         let mut on = curves.or_still(t, ParamId::TrackOn);
@@ -156,13 +183,14 @@ impl MixerMoves {
             Pan::Split { .. } => Pan::Split { left: knob(&self.pan[0]), right: knob(&self.pan[1]) },
         };
         let on = self.on.at(song) >= 0.5;
-        let volume = if on { db_gain(level_at(self.volume.at(song), MAX_VOLUME_DB)) } else { 0.0 };
+        let level = db_gain(level_at(self.volume.at(song), MAX_VOLUME_DB)) * self.volume.share(song);
+        let volume = if on { level } else { 0.0 };
         pan.matrix().map(|g| g * volume)
     }
 }
 
 pub fn send_gain(m: &Moving, song: i64) -> f32 {
-    db_gain(level_at(m.at(song), MAX_SEND_DB))
+    db_gain(level_at(m.at(song), MAX_SEND_DB)) * m.share(song)
 }
 
 /// A value given to a device during a block.
@@ -195,15 +223,18 @@ pub fn follow(id: u32, m: &Moving, n: usize, last: &mut f64, song: impl Fn(usize
         let (a, b) = (song(from), song(to - 1));
         give(from, m.at(a));
         // In one piece: no jump of the song inside.
-        if b - a == (to - 1 - from) as i64
-            && let Some(c) = &m.curve
-        {
-            for (at, before, after) in c.turns(a, b + 1) {
+        if b - a == (to - 1 - from) as i64 {
+            let curve = m.curve.iter().flat_map(|c| c.turns(a, b + 1));
+            let by = m.by.iter().flat_map(|(_, c)| c.turns(a, b + 1));
+            let (mut curve, mut by) = (curve.peekable(), by.peekable());
+            // Both in order of time.
+            while let Some(at) = [curve.peek(), by.peek()].into_iter().flatten().map(|t| t.0).min() {
+                let turns = [curve.next_if(|t| t.0 == at), by.next_if(|t| t.0 == at)];
                 let k = from + (at - a) as usize;
-                if let Some(v) = before {
-                    give(k - 1, v);
+                if turns.iter().flatten().any(|t| t.1.is_some()) {
+                    give(k - 1, m.at(at - 1));
                 }
-                give(k, after);
+                give(k, m.at(at));
             }
         }
         from = to;

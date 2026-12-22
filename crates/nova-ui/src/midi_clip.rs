@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Mesh, Rect, pos2, vec2};
 use nova_core::arrangement::{Placement, PlacementId, TrackId, TrackKind};
+use nova_core::clip_envelope::joined;
 use nova_core::edit;
 use nova_core::notes::Midi;
 use nova_core::project::{Project, TickRange};
@@ -132,9 +133,11 @@ pub fn consolidate(p: &mut Project, track: TrackId, range: TickRange) -> Option<
             all.write(c.start - range.start, m, c.len);
         }
     }
+    let envelopes = joined(&parts, range);
     edit::clear(p, track, range);
     let id = edit::add_midi_clip(p, track, range)?;
     edit::update_clips(p, &[id], |c, _| {
+        c.envelopes = envelopes.clone();
         (c.name, c.color, c.gain_db) = (first.clip.name.clone(), first.clip.color, first.clip.gain_db);
     });
     edit::edit_midi(p, id, |m| *m = all);

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::automation::{Envelope, ParamId};
+use crate::clip_envelope::ClipEnvelopes;
 use crate::mixer::{MidiRouting, Mixer, Monitor, Routing, Tap};
 use crate::notes::Midi;
 use crate::plugin::Plugin;
@@ -230,6 +231,8 @@ pub struct Clip {
     /// Audio only: follows the song's tempo when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warp: Option<Warp>,
+    #[serde(default, skip_serializing_if = "ClipEnvelopes::is_default")]
+    pub envelopes: ClipEnvelopes,
 }
 
 impl TrackKind {

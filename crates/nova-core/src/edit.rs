@@ -9,6 +9,7 @@ use crate::arrangement::{
     Track, TrackId, TrackKind,
 };
 use crate::automation::{self, ParamId};
+use crate::clip_envelope::ClipParam;
 use crate::mixer::{Input, MAX_RETURNS, MidiSource, MidiTarget, Output, Tap, clean_references, try_edit};
 use crate::notes::{Midi, Window};
 use crate::project::{Locator, Project, TickRange};
@@ -67,6 +68,7 @@ pub fn trim_start(p: &Project, pl: &Placement, t: Ticks) -> Placement {
     if let Some(w) = &mut clip.warp {
         w.start = w.start + (t - pl.start);
     }
+    clip.envelopes.advance(t - pl.start);
     let len = pl.end() - t;
     clip.fades = clamp_fades(clip.fades, len);
     Placement { id: pl.id, start: t, len, clip: Arc::new(clip) }
@@ -234,6 +236,12 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
         };
         t.automation = std::mem::take(&mut t.automation).into_iter().map(|(k, e)| (rename(k), e)).collect();
         t.suspended = std::mem::take(&mut t.suspended).into_iter().map(rename).collect();
+        for c in t.clips.iter_mut().filter(|c| c.clip.envelopes.all.keys().any(|k| k.target().is_some())) {
+            let clip = Arc::make_mut(&mut c.clip);
+            let all = std::mem::take(&mut clip.envelopes.all).into_iter();
+            let to = |k: ClipParam| k.target().map_or(k, |id| ClipParam::Track(rename(id)));
+            clip.envelopes.all = all.map(|(k, e)| (to(k), e)).collect();
+        }
         for d in sides.chain(aux).chain(fed) {
             if let Some((_, new)) = devices.iter().find(|(old, _)| old == d) {
                 *d = *new;
@@ -531,6 +539,7 @@ pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: T
         fades: Fades::default(),
         content: ClipContent::Audio { asset, offset: 0 },
         warp: None,
+        envelopes: Default::default(),
     };
     Some(Placement { id: PlacementId(0), start, len: end - start, clip: Arc::new(clip) })
 }
@@ -848,8 +857,12 @@ fn rewarp(p: &mut Project, id: PlacementId, map: Option<(WarpMap, WarpMode)>, fi
     if end <= c.start {
         return;
     }
-    // Fades keep their share of the clip.
-    let k = |t: Ticks| Ticks((t.0 as f64 * (end - c.start).0 as f64 / old_len.0 as f64).round() as i64);
+    // Envelopes and fades keep their share of the clip.
+    let ratio = (end - c.start).0 as f64 / old_len.0 as f64;
+    if ratio != 1.0 && !c.clip.envelopes.is_default() {
+        Arc::make_mut(&mut c.clip).envelopes.stretch(ratio);
+    }
+    let k = |t: Ticks| Ticks((t.0 as f64 * ratio).round() as i64);
     let f = c.clip.fades;
     Arc::make_mut(&mut c.clip).fades = Fades { fade_in: k(f.fade_in), fade_out: k(f.fade_out), ..f };
     let mut c = trim_end(&c, end);
@@ -894,8 +907,11 @@ pub fn stretch(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len:
             Edge::End => (c.start, to.max(c.start + min_len.min(c.len))),
         };
         let mut c = c.clone();
-        let content = ClipContent::Midi(m.stretched((end - start).0 as f64 / c.len.0 as f64));
-        Arc::make_mut(&mut c.clip).content = content;
+        let k = (end - start).0 as f64 / c.len.0 as f64;
+        let content = ClipContent::Midi(m.stretched(k));
+        let clip = Arc::make_mut(&mut c.clip);
+        clip.content = content;
+        clip.envelopes.stretch(k);
         (c.start, c.len) = (start, end - start);
         if let Some(t) = track_mut(p, tid) {
             t.clips.retain(|x| x.id != id);
@@ -976,11 +992,14 @@ pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
         Some((_, frame)) => *frame,
         None => (offset + frames).clamp(0, (a.frames - used).max(0)),
     };
+    let by = tick_of_frame(p, c, new as f64) - c.start;
     if let Some(t) = track_mut(p, tid)
         && let Some(x) = t.clips.iter_mut().find(|x| x.id == id)
     {
         let clip = Arc::make_mut(&mut x.clip);
         clip.content = ClipContent::Audio { asset, offset: new };
+        // Envelopes stay with the audio they were drawn for.
+        clip.envelopes.start = clip.envelopes.start + by;
         clip.warp = moved.map(|(w, _)| w);
     }
 }

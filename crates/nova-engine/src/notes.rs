@@ -3,19 +3,24 @@
 //! A note that has started always ends: when its time comes, when the position moves, when the
 //! transport stops, or when the plan no longer has it.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use nova_core::arrangement::Placement;
+use nova_core::clip_envelope::{ClipParam, MAX_CONTROLLER, Written};
 use nova_core::notes::GroupMode;
 use nova_core::time::TempoMap;
 
 use nova_core::midi::Message;
 
+use crate::automation::{Curve, STEP};
 use crate::graph::Chunk;
 use crate::live::{MAX_EVENTS, MidiEvent, SPARE};
 
 /// Notes of one key follow each other: at most this many sound at once.
 const KEYS: usize = 128;
+/// Controllers, the bend wheel and the pressure.
+const CONTROLS: usize = MAX_CONTROLLER as usize + 3;
 
 /// One note on the song timeline, in samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,6 +48,34 @@ pub struct NotePlan {
     pub longest: i64,
     /// Where the clips are, in order.
     pub clips: Arc<[(i64, i64)]>,
+    pub controls: Arc<[Control]>,
+}
+
+/// A controller that clips move.
+#[derive(Debug, Clone)]
+pub struct Control {
+    param: ClipParam,
+    curve: Curve,
+    /// Clips that have it, in order.
+    ranges: Vec<(i64, i64)>,
+}
+
+impl Control {
+    fn at(&self, song: i64) -> Option<Message> {
+        let i = self.ranges.partition_point(|r| r.1 <= song);
+        self.ranges.get(i).filter(|r| r.0 <= song)?;
+        self.param.message(self.curve.value(song))
+    }
+}
+
+/// Place of a controller among those a player remembers.
+fn slot(p: ClipParam) -> Option<usize> {
+    match p {
+        ClipParam::Control(c) => Some(usize::from(c)),
+        ClipParam::Bend => Some(CONTROLS - 2),
+        ClipParam::Pressure => Some(CONTROLS - 1),
+        _ => None,
+    }
 }
 
 fn mix(a: u64, b: u64) -> u64 {
@@ -54,7 +87,7 @@ fn mix(a: u64, b: u64) -> u64 {
 }
 
 impl NotePlan {
-    pub fn compile(clips: &[Placement], tempo: &TempoMap, rate: u32) -> NotePlan {
+    pub fn compile(clips: &[Placement], envelopes: &[Written], tempo: &TempoMap, rate: u32) -> NotePlan {
         let mut spans = Vec::new();
         for pl in clips.iter().filter(|c| c.clip.active) {
             let Some(m) = pl.clip.midi() else { continue };
@@ -101,7 +134,13 @@ impl NotePlan {
         let longest = spans.iter().map(|s| s.off - s.on).max().unwrap_or(0);
         let place = |c: &Placement| (tempo.sample_at(c.start, rate), tempo.sample_at(c.end(), rate));
         let clips = clips.iter().filter(|c| c.clip.active && c.clip.midi().is_some()).map(place).collect();
-        NotePlan { spans: spans.into(), longest, clips }
+        let sample = |t| tempo.sample_at(t, rate);
+        let controls = envelopes.iter().filter(|w| w.param.is_midi()).map(|w| Control {
+            param: w.param,
+            curve: Curve::compile(&w.envelope, tempo, rate),
+            ranges: w.ranges.iter().map(|r| (sample(r.start), sample(r.end()))).collect(),
+        });
+        NotePlan { spans: spans.into(), longest, clips, controls: controls.collect() }
     }
 
     /// Whether a clip plays at this sample.
@@ -133,6 +172,9 @@ pub struct NotePlayer {
     next: Option<i64>,
     /// Counts the times the position moved: each pass draws again.
     pass: u64,
+    /// Where the clips put each controller.
+    sent: [Option<ClipParam>; CONTROLS],
+    last: [Option<Message>; CONTROLS],
     pub events: Vec<MidiEvent>,
 }
 
@@ -142,6 +184,8 @@ impl Default for NotePlayer {
             held: Vec::with_capacity(KEYS),
             next: None,
             pass: 0,
+            sent: [None; CONTROLS],
+            last: [None; CONTROLS],
             events: Vec::with_capacity(MAX_EVENTS + SPARE),
         }
     }
@@ -150,7 +194,7 @@ impl Default for NotePlayer {
 impl NotePlayer {
     /// Fills `events` with what happens during `chunk`. `on` tells whether the segment that
     /// starts at a sample of the song plays. Allocates nothing.
-    pub fn play(&mut self, plan: &NotePlan, chunk: &Chunk, on: impl Fn(i64) -> bool, chase: bool) {
+    pub fn play(&mut self, plan: &NotePlan, chunk: &Chunk, on: impl Fn(i64) -> bool, chase: bool, reset: bool) {
         self.events.clear();
         if !chunk.playing {
             self.release_all(0);
@@ -164,7 +208,8 @@ impl NotePlayer {
                 self.next = None;
                 continue;
             }
-            if self.next != Some(s0) {
+            let jumped = self.next != Some(s0);
+            if jumped {
                 self.release_all(seg.offset);
                 self.pass += 1;
                 if chase {
@@ -182,6 +227,50 @@ impl NotePlayer {
             }
             self.release_until(s1 - 1, s0, seg.offset);
             self.next = Some(s1);
+            if reset {
+                self.reset(plan, s0..s1, seg.offset, jumped);
+            }
+            for c in plan.controls.iter() {
+                self.control(c, s0..s1, seg.offset, jumped);
+            }
+        }
+    }
+
+    /// Follows one controller over a segment. `again`: its place is told even if it did not move.
+    fn control(&mut self, c: &Control, song: Range<i64>, offset: usize, again: bool) {
+        let Some(i) = slot(c.param) else { return };
+        let mut tell = |s: i64, again: bool| {
+            let Some(m) = c.at(s).filter(|m| again || self.last[i] != Some(*m)) else { return };
+            (self.sent[i], self.last[i]) = (Some(c.param), Some(m));
+            before_notes(&mut self.events, offset + (s - song.start) as usize, m);
+        };
+        let mut from = song.start;
+        while from < song.end {
+            tell(from, again && from == song.start);
+            let to = (from + STEP as i64).min(song.end);
+            c.curve.turns(from, to).for_each(|t| tell(t.0, false));
+            from = to;
+        }
+    }
+
+    /// Where a clip starts, the controllers it does not move go back to rest.
+    fn reset(&mut self, plan: &NotePlan, song: Range<i64>, offset: usize, jumped: bool) {
+        let first = plan.clips.partition_point(|c| c.1 <= song.start);
+        for &(start, _) in plan.clips[first..].iter().take_while(|c| c.0 < song.end) {
+            if start < song.start && !jumped {
+                continue;
+            }
+            let at = start.max(song.start);
+            for i in 0..CONTROLS {
+                let Some(p) = self.sent[i].filter(|p| p.resets()) else { continue };
+                if plan.controls.iter().any(|c| c.param == p && c.at(at).is_some()) {
+                    continue;
+                }
+                if let Some(m) = p.message(p.neutral()) {
+                    before_notes(&mut self.events, offset + (at - song.start) as usize, m);
+                }
+                (self.sent[i], self.last[i]) = (None, None);
+            }
         }
     }
 
@@ -250,6 +339,14 @@ impl NotePlayer {
             let at = offset + (h.off - s0).max(0) as usize;
             self.end(i, at);
         }
+    }
+}
+
+/// Adds a controller before the notes of the same sample. Leaves room for these.
+fn before_notes(events: &mut Vec<MidiEvent>, offset: usize, message: Message) {
+    if events.len() < MAX_EVENTS / 2 {
+        let at = events.partition_point(|e| e.offset < offset);
+        events.insert(at, MidiEvent { offset, channel: 0, message });
     }
 }
 

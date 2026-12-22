@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use crate::arrangement::{Clip, ClipContent, Fades, PlacementId, TrackId, TrackKind};
+use crate::automation::{Envelope, Point};
+use crate::clip_envelope::{ClipParam, Moves, joined};
 use crate::edit;
 use crate::notes::{Midi, Note, NoteId};
 use crate::project::{Project, RecordQuantization, TickRange};
@@ -14,6 +16,52 @@ use crate::time::{Meter, Ticks};
 pub struct Take {
     pub range: TickRange,
     pub notes: Vec<Note>,
+    /// Controllers, in song time.
+    pub moves: Vec<Moves>,
+}
+
+/// What a take does to an envelope, in song time: `None` puts it back at rest.
+type Patch = (ClipParam, TickRange, Option<Envelope>);
+
+fn patches(take: &Take, overdub: bool, before: &[Patch]) -> Vec<Patch> {
+    let mut out: Vec<Patch> = Vec::new();
+    let played = |id: ClipParam| take.moves.iter().any(|m| m.param == id);
+    for (id, ..) in before.iter().filter(|b| !overdub && !played(b.0)) {
+        if !out.iter().any(|o| o.0 == *id) {
+            out.push((*id, take.range, None));
+        }
+    }
+    for m in &take.moves {
+        let (Some(first), Some(last)) = (m.points.first(), m.points.last()) else { continue };
+        // Added to what is there, it only counts while it moves.
+        let range = if overdub && last.0 > first.0 { TickRange::new(first.0, last.0) } else { take.range };
+        out.push((m.param, range, Some(m.envelope(take.range.start))));
+    }
+    out
+}
+
+/// Applies them to the envelopes of a clip that starts at `start`.
+fn patch(all: &mut crate::clip_envelope::ClipEnvelopes, start: Ticks, patches: &[Patch]) {
+    for (id, range, new) in patches {
+        let local = TickRange { start: range.start - start, len: range.len };
+        let old = all.get(*id).map(|e| e.envelope.clone());
+        let e = match (old, new) {
+            (None, None) => continue,
+            (None, Some(new)) => {
+                Envelope::new(new.points.iter().map(|p| Point { at: p.at - start, ..*p }).collect(), false)
+            }
+            (Some(mut e), Some(new)) => {
+                e.write(local, &new.slice(*range));
+                e
+            }
+            (Some(mut e), None) => {
+                e.write(local, &[Point::new(Ticks::ZERO, id.neutral()), Point::new(range.len, id.neutral())]);
+                e
+            }
+        };
+        let rest = e.points.iter().all(|p| p.value == id.neutral());
+        all.set(*id, if rest { Envelope::default() } else { e });
+    }
 }
 
 /// A clip that was recorded, and which of its notes are new.
@@ -38,22 +86,23 @@ fn wipe(notes: &mut Vec<Note>, r: TickRange) {
 /// at a place replaces the rest.
 pub fn write(p: &mut Project, track: TrackId, takes: &[Take]) -> Vec<Recorded> {
     let Some(t) = p.track(track).filter(|t| t.kind == TrackKind::Midi).cloned() else { return Vec::new() };
-    let mut regions: Vec<Take> = Vec::new();
+    let mut regions: Vec<(Take, Vec<Patch>)> = Vec::new();
     for take in takes.iter().filter(|t| !t.range.is_empty()) {
         let touches = |r: &Take| r.range.start <= take.range.end() && take.range.start <= r.range.end();
-        match regions.iter_mut().rev().find(|r| touches(r)) {
-            Some(r) => {
+        match regions.iter_mut().rev().find(|r| touches(&r.0)) {
+            Some((r, all)) => {
+                all.extend(patches(take, p.overdub, all));
                 if !p.overdub {
                     wipe(&mut r.notes, take.range);
                 }
                 r.notes.extend(&take.notes);
                 r.range = TickRange::new(r.range.start.min(take.range.start), r.range.end().max(take.range.end()));
             }
-            None => regions.push(take.clone()),
+            None => regions.push((take.clone(), patches(take, p.overdub, &[]))),
         }
     }
     let mut out = Vec::new();
-    for r in regions {
+    for (r, all) in regions {
         let mut midi = Midi { scale: p.scale, ..Midi::new(r.range.len) };
         let mut name = String::new();
         if p.overdub {
@@ -72,7 +121,11 @@ pub fn write(p: &mut Project, track: TrackId, takes: &[Take]) -> Vec<Recorded> {
         }
         // One at a time where they overlap: the last one played wins.
         let ids = midi.put(moved(&r.notes, Ticks::ZERO - r.range.start));
-        out.push((edit::place_midi(p, track, r.range, midi, name), ids));
+        let mut envelopes = if p.overdub { joined(&t.clips, r.range) } else { Default::default() };
+        patch(&mut envelopes, r.range.start, &all);
+        let id = edit::place_midi(p, track, r.range, midi, name);
+        edit::update_clips(p, &[id], |c, _| c.envelopes = envelopes.clone());
+        out.push((id, ids));
     }
     out
 }
@@ -198,17 +251,35 @@ pub fn whole_bars(last: f64, bar: f64) -> f64 {
 }
 
 /// Notes of a clip captured while the song stands still: `notes` in time from the first beat,
-/// those before the phrase being negative.
-pub fn capture_clip(p: &mut Project, track: TrackId, at: Ticks, len: Ticks, notes: &[Note]) -> Option<PlacementId> {
+/// those before the phrase being negative, and controllers.
+pub fn capture_clip(
+    p: &mut Project,
+    track: TrackId,
+    at: Ticks,
+    len: Ticks,
+    notes: &[Note],
+    moves: &[Moves],
+) -> Option<PlacementId> {
     p.track(track).filter(|t| t.kind == TrackKind::Midi && len > Ticks::ZERO)?;
     let mut midi = Midi { scale: p.scale, ..Midi::new(len) };
     midi.put(notes.iter().copied());
-    Some(edit::place_midi(p, track, TickRange { start: at, len }, midi, String::new()))
+    let id = edit::place_midi(p, track, TickRange { start: at, len }, midi, String::new());
+    set_moves(p, id, Ticks::ZERO, moves);
+    Some(id)
+}
+
+/// Gives a clip the controllers played over it; `start`: its place in their time.
+fn set_moves(p: &mut Project, id: PlacementId, start: Ticks, moves: &[Moves]) {
+    edit::update_clips(p, &[id], |c, len| {
+        let range = TickRange { start, len };
+        let take = Take { range, notes: Vec::new(), moves: moves.to_vec() };
+        patch(&mut c.envelopes, start, &patches(&take, false, &[]));
+    });
 }
 
 /// Notes captured while the song plays, in song time: into the clips that are there, and into
-/// a new one of whole bars for the others.
-pub fn capture_playing(p: &mut Project, track: TrackId, notes: &[Note]) -> Vec<PlacementId> {
+/// a new one of whole bars for the others, with the controllers.
+pub fn capture_playing(p: &mut Project, track: TrackId, notes: &[Note], moves: &[Moves]) -> Vec<PlacementId> {
     let mut out = Vec::new();
     let Some(t) = p.track(track).filter(|t| t.kind == TrackKind::Midi).cloned() else { return out };
     let mut alone = Vec::new();
@@ -240,7 +311,13 @@ pub fn capture_playing(p: &mut Project, track: TrackId, notes: &[Note]) -> Vec<P
         let range = TickRange::new(start, end);
         let mut midi = Midi { scale: p.scale, ..Midi::new(range.len) };
         midi.put(moved(&here, Ticks::ZERO - start));
-        out.push(edit::place_midi(p, track, range, midi, String::new()));
+        let id = edit::place_midi(p, track, range, midi, String::new());
+        let here = |m: &Moves| Moves {
+            points: m.points.iter().filter(|x| (range.start..range.end()).contains(&x.0)).copied().collect(),
+            ..m.clone()
+        };
+        set_moves(p, id, range.start, &moves.iter().map(here).collect::<Vec<_>>());
+        out.push(id);
     }
     out
 }
@@ -255,6 +332,7 @@ pub(crate) fn midi_clip(color: u8, midi: Midi, name: String) -> Arc<Clip> {
         fades: Fades::default(),
         content: ClipContent::Midi(midi),
         warp: None,
+        envelopes: Default::default(),
     })
 }
 
@@ -270,6 +348,20 @@ mod tests {
 
     fn range(a: i64, b: i64) -> TickRange {
         TickRange::new(Ticks(a * Q), Ticks(b * Q))
+    }
+
+    fn wheel(at: f64, value: u8) -> Vec<Moves> {
+        let mut all = Vec::new();
+        let m = crate::midi::Message::Control { controller: 1, value };
+        Moves::add(&mut all, Ticks::from_quarters(at), m);
+        all
+    }
+
+    /// The modulation wheel in each clip, at places of the song.
+    fn heard(p: &Project, at: &[f64]) -> Vec<f64> {
+        let all = crate::clip_envelope::on_track(&p.tracks[0].clips);
+        let e = all.iter().find(|w| w.param == ClipParam::Control(1)).map(|w| w.envelope.clone());
+        at.iter().map(|x| (e.as_ref().map_or(0.0, |e| e.value_at(Ticks::from_quarters(*x))) * 127.0).round()).collect()
     }
 
     type Content = Vec<(i64, i64, Vec<(u8, f64)>)>;
@@ -290,17 +382,20 @@ mod tests {
         edit::edit_midi(&mut p, c, |m| m.put([n(40, 1.0, 1.0), n(41, 5.0, 1.0)]));
         // Two passes over a loop, the second one stopped halfway.
         let takes = [
-            Take { range: range(4, 8), notes: vec![n(60, 4.0, 1.0), n(62, 7.0, 1.0)] },
-            Take { range: range(4, 6), notes: vec![n(64, 5.0, 1.0)] },
+            Take { range: range(4, 8), notes: vec![n(60, 4.0, 1.0), n(62, 7.0, 1.0)], moves: wheel(4.5, 100) },
+            Take { range: range(4, 6), notes: vec![n(64, 5.0, 1.0)], moves: Vec::new() },
         ];
         let mut q = p.clone();
         let made = write(&mut q, t, &takes);
         assert_eq!(content(&q), [(0, 4, vec![(40, 1.0), (41, 5.0)]), (4, 8, vec![(64, 1.0), (62, 3.0)])]);
         assert_eq!(made.len(), 1);
+        // The second pass, without the wheel, puts it back at rest where it went.
+        assert_eq!(heard(&q, &[4.2, 5.0, 6.5]), [0.0, 0.0, 100.0]);
         p.overdub = true;
         write(&mut p, t, &takes);
         let all = vec![(60, 0.0), (41, 1.0), (64, 1.0), (62, 3.0)];
         assert_eq!(content(&p)[1], (4, 8, all));
+        assert_eq!(heard(&p, &[4.2, 5.0, 6.5]), [0.0, 100.0, 100.0]);
     }
 
     #[test]
@@ -309,7 +404,7 @@ mod tests {
         let t = edit::add_track(&mut p, TrackKind::Midi, None);
         (p.loop_on, p.loop_brace) = (true, range(0, 4));
         let notes = vec![n(60, 0.05, 0.5), n(61, 1.3, 0.5), n(62, 2.55, 0.5), n(63, 3.98, 0.02)];
-        let made = write(&mut p, t, &[Take { range: range(0, 4), notes }]);
+        let made = write(&mut p, t, &[Take { range: range(0, 4), notes, moves: Vec::new() }]);
         let mut both = p.clone();
         p.record_quantization = RecordQuantization::Straight(8);
         quantize(&mut p, &made);
@@ -348,7 +443,7 @@ mod tests {
         let c = edit::add_midi_clip(&mut p, t, range(4, 8)).unwrap();
         edit::resize(&mut p, c, edit::Edge::End, Ticks(12 * Q), Ticks(1));
         // In the second turn of the loop, then before the clip, then after it.
-        capture_playing(&mut p, t, &[n(60, 9.0, 1.0), n(61, 2.5, 1.0), n(62, 13.0, 1.0)]);
+        capture_playing(&mut p, t, &[n(60, 9.0, 1.0), n(61, 2.5, 1.0), n(62, 13.0, 1.0)], &wheel(13.5, 64));
         let want = [(0, 4, vec![(61, 2.5)]), (4, 12, vec![(60, 1.0)]), (12, 16, vec![(62, 1.0)])];
         assert_eq!(content(&p), want);
     }

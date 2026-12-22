@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nova_core::arrangement::{PlacementId, TrackId, TrackKind};
+use nova_core::clip_envelope::{ClipParam, Moves};
 use nova_core::edit;
 use nova_core::mixer::Monitor;
 use nova_core::notes::{Note, NoteId};
@@ -157,9 +158,25 @@ fn takes(p: &Project, r: &Recorder, track: TrackId) -> Vec<Take> {
             let end = tick(r, p, parts, to).min(range.end()).max(start + Ticks(1));
             Note { release: n.release, ..Note::new(n.key, start, end - start, n.velocity) }
         });
-        Take { range: *range, notes: notes.collect() }
+        let mut moves = Vec::new();
+        for (clock, m) in r.log.moves_of(track, from, to) {
+            Moves::add(&mut moves, tick(r, p, parts, clock).max(range.start).min(range.end()), m);
+        }
+        before(r, track, from, &mut moves);
+        Take { range: *range, notes: notes.collect(), moves }
     };
     passes.iter().enumerate().map(one).collect()
+}
+
+/// Where each controller stood before it moved.
+fn before(r: &Recorder, track: TrackId, from: i64, moves: &mut [Moves]) {
+    for (_, m) in r.log.moves_of(track, i64::MIN, from) {
+        if let Some((id, v)) = ClipParam::of_message(m)
+            && let Some(x) = moves.iter_mut().find(|x| x.param == id)
+        {
+            x.before = Some(v);
+        }
+    }
 }
 
 fn write(p: &mut Project, r: &Recorder) -> Vec<Recorded> {
@@ -305,6 +322,17 @@ pub fn capture(nova: &mut Nova) {
         nova.view.message = s::NOTHING_TO_CAPTURE.to_owned();
         return;
     };
+    // From the first note on, and on their way to the end of the last one.
+    let moves_of = |t: TrackId, at: &dyn Fn(i64) -> Option<Ticks>| {
+        let mut moves = Vec::new();
+        for (clock, m) in r.log.moves_of(t, start, i64::MAX) {
+            if let Some(at) = at(clock) {
+                Moves::add(&mut moves, at, m);
+            }
+        }
+        before(r, t, start, &mut moves);
+        moves
+    };
     let mut made = Vec::new();
     if nova.status.playing {
         let at = |clock: i64| {
@@ -324,7 +352,7 @@ pub fn capture(nova: &mut Nova) {
         let notes: Vec<_> = tracks.iter().map(|t| (*t, notes_of(*t))).collect();
         nova.history.edit(s::UNDO_CAPTURE, |p| {
             for (t, notes) in &notes {
-                made.extend(record::capture_playing(p, *t, notes));
+                made.extend(record::capture_playing(p, *t, notes, &moves_of(*t, &at)));
             }
         });
     } else {
@@ -355,12 +383,14 @@ pub fn capture(nova: &mut Nova) {
                 p.tempo.bpm = bpm;
             }
             for (t, notes) in &notes {
-                made.extend(record::capture_clip(p, *t, insert, len, notes));
+                let moves = moves_of(*t, &|c| Some(ticks(seconds(c))));
+                made.extend(record::capture_clip(p, *t, insert, len, notes, &moves));
             }
         });
         nova.audio.send(Command::Play(insert));
     }
     // What was taken is not taken twice.
+    nova.recorder.log.moved.retain(|m| !tracks.contains(&m.1));
     nova.recorder.log.played.retain(|n| n.off.is_none() || !tracks.contains(&n.track));
     nova.arrange.selection = Selection::Clips(made);
 }

@@ -12,11 +12,12 @@ use std::sync::{Arc, RwLock};
 
 use nova_core::arrangement::{DeviceId, DeviceKind, Probe, TrackId, TrackKind};
 use nova_core::automation::ParamId;
+use nova_core::clip_envelope::ClipParam;
 use nova_core::midi::Message;
 use nova_core::mixer::{self, EdgeKind, MidiSource, MidiTarget, Monitor, Output, Tap, db_gain};
 use nova_core::project::Project;
 
-use crate::automation::{Curves, MixerMoves, Moving, POINTS_PER_CHUNK, ParamPoint, STEP, follow, send_gain};
+use crate::automation::{Curve, Curves, MixerMoves, Moving, POINTS_PER_CHUNK, ParamPoint, STEP, follow, send_gain};
 use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, MidiEvent, SPARE, Source, insert, is_panic};
 use crate::notes::{NoteDelay, NotePlan, NotePlayer};
 use crate::plan::{ClipEvent, RenderOptions, RenderPlan, render_events};
@@ -122,8 +123,12 @@ impl PartialEq for HostedRef {
 #[derive(Debug, Clone, Default)]
 pub struct TrackEvents {
     pub clips: Arc<[ClipEvent]>,
+    /// Envelope of the gain of the clips.
+    pub gain: Option<Curve>,
     pub notes: NotePlan,
     pub curves: Curves,
+    /// What the clips do to the controls of the track.
+    pub modulation: Arc<[(ParamId, Curve)]>,
 }
 
 /// What a MIDI track listens to.
@@ -153,6 +158,7 @@ pub struct NodePlan {
     /// Latency of the node's inputs, applied to its own clips.
     pub clip_delay: usize,
     pub events: Arc<[ClipEvent]>,
+    pub gain: Option<Curve>,
     pub notes: NotePlan,
     /// Live notes it takes, and from which channel.
     pub listen: Listen,
@@ -209,6 +215,7 @@ pub struct GraphPlan {
     pub ramp: u32,
     /// Starting in the middle of a note plays it.
     pub chase: bool,
+    pub auto_reset: bool,
     /// RMS smoothing per sample.
     pub rms: f32,
     /// Node of a track, sorted by track.
@@ -332,9 +339,9 @@ impl GraphPlan {
                         mix: d.sidechain.map_or(1.0, |s| s.mix),
                         mpe: d.plugin().is_some_and(|p| p.mpe),
                         switch,
-                        params: (curves.0.iter())
-                            .filter_map(|(id, _)| match id {
-                                ParamId::Device(of, k) if *of == d.id => Some((*k, curves.get(t, *id)?)),
+                        params: (curves.ids())
+                            .filter_map(|id| match id {
+                                ParamId::Device(of, k) if of == d.id => Some((k, curves.get(t, id)?)),
                                 _ => None,
                             })
                             .collect(),
@@ -380,7 +387,7 @@ impl GraphPlan {
             aux_at.extend(extra);
             let volume = if t.active { db_gain(t.mixer.volume_db) } else { 0.0 };
             let heard = solo.as_ref().is_none_or(|s| s.sources.contains(&t.id));
-            let TrackEvents { clips, notes, .. } = own[v].clone();
+            let TrackEvents { clips, notes, gain, .. } = own[v].clone();
             let port = |name: &String| ports.iter().position(|p| p == name).map(|i| i as u16);
             let listen = match &t.midi.input {
                 _ if t.kind != TrackKind::Midi => Listen::Nothing,
@@ -407,6 +414,7 @@ impl GraphPlan {
                 devices,
                 clip_delay: start as usize,
                 events: clips,
+                gain,
                 notes,
                 heard,
                 clips_on: heard && t.routing.monitor != Monitor::In,
@@ -440,6 +448,7 @@ impl GraphPlan {
             outs: outs.into_iter().map(|(o, at)| OutPlan { delay: (latency - at) as usize, ..o }).collect(),
             latency: latency as usize,
             chase: opts.chase_notes,
+            auto_reset: opts.auto_reset,
             ramp: (RAMP_SECONDS * rate as f64) as u32,
             rms: 1.0 - (-1.0 / (RMS_SECONDS * rate as f64)).exp() as f32,
             index,
@@ -478,8 +487,15 @@ impl Ramp {
         Ramp { now: v, target: v, step: 0.0, left: 0 }
     }
 
+    /// Starts at the first gain it is given.
+    fn unset() -> Ramp {
+        Ramp::new(f32::NAN)
+    }
+
     fn aim(&mut self, v: f32, len: u32) {
-        if v != self.target {
+        if self.target.is_nan() {
+            *self = Ramp::new(v);
+        } else if v != self.target {
             self.target = v;
             self.left = len.max(1);
             self.step = (v - self.now) / self.left as f32;
@@ -840,12 +856,18 @@ impl GraphState {
     /// Allocates: not for the audio thread.
     pub fn new(plan: &GraphPlan) -> GraphState {
         let edge = |delay: usize, gain: f32| EdgeState { delay: DelayLine::new(delay), gain: Ramp::new(gain) };
-        let input = |e: &EdgePlan| edge(if e.kind.is_midi() { 0 } else { e.delay }, e.gain);
+        let input = |e: &EdgePlan| {
+            let mut s = edge(if e.kind.is_midi() { 0 } else { e.delay }, e.gain);
+            if e.moves.is_some() {
+                s.gain = Ramp::unset();
+            }
+            s
+        };
         let node = |n: &NodePlan| {
             let device = |d: &DevicePlan| DeviceState {
                 switch: d.switch.as_ref().map(|_| Switch {
                     dry: DelayLine::new(d.latency()),
-                    wet: Ramp::new(1.0),
+                    wet: Ramp::unset(),
                     buf: stereo(),
                 }),
                 points: Vec::with_capacity(d.params.len() * POINTS_PER_CHUNK),
@@ -868,7 +890,7 @@ impl GraphState {
                 clip_delay: DelayLine::new(n.clip_delay),
                 clip_gain: Ramp::new(if n.own_sound() { 1.0 } else { 0.0 }),
                 input_gain: Ramp::new(if n.monitor == Monitor::In || n.arm { 1.0 } else { 0.0 }),
-                matrix: n.matrix.map(Ramp::new),
+                matrix: n.matrix.map(|g| if n.moves.is_some() { Ramp::unset() } else { Ramp::new(g) }),
                 mean_square: [0.0; 2],
                 player: NotePlayer::default(),
                 keys: HeldKeys::default(),
@@ -993,7 +1015,7 @@ impl GraphState {
         // The track's own clips, late by as much as its inputs.
         s.busy[..n].fill(false);
         let kept = |song: i64| np.clips_on && !(np.arm && chunk.replace && chunk.records(song));
-        s.player.play(&np.notes, chunk, kept, plan.chase);
+        s.player.play(&np.notes, chunk, kept, plan.chase, plan.auto_reset);
         self.live_notes(np, chunk, s);
         let started = s.player.events.iter().filter_map(|e| match e.message {
             Message::On { velocity, .. } => Some(velocity),
@@ -1009,7 +1031,7 @@ impl GraphState {
             let [l, r] = &mut s.fx;
             l[..n].fill(0.0);
             r[..n].fill(0.0);
-            render_events(&np.events, segments, l, r, &mut s.busy);
+            render_events(&np.events, np.gain.as_ref(), segments, l, r, &mut s.busy);
             for f in 0..n {
                 let (l, r) = s.clip_delay.next(l[f], r[f]);
                 let g = s.clip_gain.next();
@@ -1153,9 +1175,13 @@ impl GraphState {
                 taken.release(gone, |_, channel, message| {
                     insert(logged, MidiEvent { offset, channel, message });
                 });
-            } else if matches!(message, Message::On { .. } | Message::Off { .. })
-                && taken.pass(from, channel, message, captures && open)
-            {
+                return;
+            }
+            let wanted = match message {
+                Message::On { .. } | Message::Off { .. } => taken.pass(from, channel, message, captures && open),
+                m => captures && open && ClipParam::of_message(m).is_some(),
+            };
+            if wanted {
                 insert(logged, MidiEvent { offset, channel, message });
             }
         };

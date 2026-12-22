@@ -6,10 +6,11 @@ use std::sync::{Arc, LazyLock};
 
 use nova_core::arrangement::{AssetId, EDGE_FADE_SECONDS, Placement, Track, TrackId};
 use nova_core::automation::{Envelope, ParamId};
+use nova_core::clip_envelope::{self, ClipParam, Written};
 use nova_core::project::{ClickDivision, Project};
 
 use crate::audio_data::AudioData;
-use crate::automation::Curves;
+use crate::automation::{Curve, Curves};
 use crate::graph::{Chunk, GraphPlan, GraphState, HostedDevices, Segment, TrackEvents, Transport};
 use crate::notes::NotePlan;
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
@@ -145,16 +146,18 @@ pub fn warm_up() {
     LazyLock::force(&SINC);
 }
 
-/// Adds the clips (sorted, not overlapping) heard during `segments`; `busy` tells where one
-/// plays.
+/// Adds the clips (sorted, not overlapping) heard during `segments`, `share` being the envelope
+/// of their gain; `busy` tells where one plays.
 pub fn render_events(
     events: &[ClipEvent],
+    share: Option<&Curve>,
     segments: &[Segment],
     left: &mut [f32],
     right: &mut [f32],
     busy: &mut [bool],
 ) {
     let sinc = &*SINC;
+    let share = |s: i64| share.map_or(1.0, |c| c.value(s) as f32);
     for seg in segments {
         let (s0, s1) = (seg.song, seg.song + seg.n as i64);
         let first = events.partition_point(|e| e.end <= s0);
@@ -176,7 +179,7 @@ pub fn render_events(
                     let ((i0, f0), (i1, f1)) = (path[k - 1], path[k]);
                     let speed = (f1 - f0) / (i1 - i0) as f64;
                     let pos = f0 + (i - i0) as f64 * speed;
-                    let g = ev.gain * ev.envelope(i);
+                    let g = ev.gain * share(s) * ev.envelope(i);
                     let (l, r) = sinc.read_stereo(cl, cr, pos, speed);
                     left[at(s)] += l * g;
                     right[at(s)] += r * g;
@@ -189,7 +192,7 @@ pub fn render_events(
                 if src < 0 || src >= ev.data.frames as i64 {
                     continue;
                 }
-                let g = ev.gain * ev.envelope(i);
+                let g = ev.gain * share(s) * ev.envelope(i);
                 left[at(s)] += cl[src as usize] * g;
                 right[at(s)] += cr[src as usize] * g;
             }
@@ -204,6 +207,8 @@ pub struct Library {
     pub files: HashMap<AssetId, Arc<AudioData>>,
     /// Loaded plug-ins.
     pub hosted: HostedDevices,
+    /// Values of the parameters that clips modulate, where the document does not hold them.
+    pub bases: HashMap<ParamId, f64>,
     /// MIDI ports, by number.
     pub ports: Arc<[String]>,
 }
@@ -219,11 +224,19 @@ pub struct RenderOptions {
     pub compensation: bool,
     /// "Chase MIDI Notes": starting in the middle of a note plays it.
     pub chase_notes: bool,
+    /// "MIDI Envelope Auto-Reset": controllers go back to rest where a clip without them starts.
+    pub auto_reset: bool,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { edge_fades: true, solo_in_place: false, compensation: true, chase_notes: true }
+        RenderOptions {
+            edge_fades: true,
+            solo_in_place: false,
+            compensation: true,
+            chase_notes: true,
+            auto_reset: true,
+        }
     }
 }
 
@@ -317,7 +330,10 @@ impl Cache {
         library: &Library,
         opts: RenderOptions,
     ) -> TrackEvents {
-        let library = (library.rate == rate).then_some(library);
+        let known = |m: &[(ParamId, Curve)]| -> Vec<_> {
+            m.iter().map(|(id, c)| (*id, c.clone(), library.bases.get(id).copied())).collect()
+        };
+        let decoded = (library.rate == rate).then_some(library);
         if (self.rate, self.edge_fades) != (rate, opts.edge_fades) || self.tempo != *tempo {
             self.tracks.clear();
             self.curves.clear();
@@ -329,16 +345,23 @@ impl Cache {
             && clips.len() == t.clips.len()
             && clips.iter().zip(&t.clips).all(|(a, b)| same(a, b))
         {
-            return TrackEvents { curves, ..events.clone() };
+            let events = events.clone();
+            return TrackEvents { curves: Curves { modulation: known(&events.modulation), ..curves }, ..events };
         }
         let edge = if opts.edge_fades { (EDGE_FADE_SECONDS * rate as f64).round() as i64 } else { 0 };
-        let clip = |pl| clip_event(project, tempo, rate, library?, pl, edge);
+        let written = clip_envelope::on_track(&t.clips);
+        let curve = |w: &Written| Curve::compile(&w.envelope, tempo, rate);
+        let target = |w: &Written| Some((w.param.target()?, curve(w)));
+        let modulation: Arc<[_]> = written.iter().filter_map(target).collect();
+        let clip = |pl| clip_event(project, tempo, rate, decoded?, pl, edge);
         let events = TrackEvents {
             clips: t.clips.iter().filter_map(clip).collect(),
-            notes: NotePlan::compile(&t.clips, tempo, rate),
-            curves,
+            gain: written.iter().find(|w| w.param == ClipParam::Gain).map(curve),
+            notes: NotePlan::compile(&t.clips, &written, tempo, rate),
+            curves: Curves { modulation: known(&modulation), ..curves },
+            modulation,
         };
-        if library.is_none() {
+        if decoded.is_none() {
             return events;
         }
         self.tracks.insert(t.id, (t.clips.clone(), events.clone()));
