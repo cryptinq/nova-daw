@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use nova_dsp::analysis::Analysis;
 use nova_engine::audio_data::{AudioData, Peaks};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
@@ -173,26 +174,40 @@ pub fn analysis_path(path: &Path) -> Option<PathBuf> {
     Some(cache_dir().join("analysis").join(format!("{:016x}.peaks", fnv(key.as_bytes()))))
 }
 
-/// The file's peaks, from the cache when it is current, else computed and stored.
-pub fn peaks(path: &Path, data: &AudioData) -> Peaks {
-    let cached = analysis_path(path);
-    if let Some(p) = &cached
-        && let Ok(bytes) = std::fs::read(p)
-        && let Some(peaks) = Peaks::from_bytes(&bytes)
-        && peaks.frames == data.frames
-    {
-        return peaks;
+/// What is in the cache for a file, or computed and stored.
+fn cached<T>(at: Option<PathBuf>, read: impl Fn(&[u8]) -> Option<T>, make: impl Fn() -> (T, Vec<u8>)) -> T {
+    if let Some(found) = at.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| read(&b)) {
+        return found;
     }
-    let peaks = Peaks::build(data);
-    if let Some(p) = cached {
+    let (made, bytes) = make();
+    if let Some(p) = at {
         let _ = std::fs::create_dir_all(p.parent().unwrap_or(Path::new(".")));
         // Written aside then renamed: another reader never sees half a file.
         let tmp = p.with_extension(format!("{}-{:?}.tmp", std::process::id(), std::thread::current().id()));
-        if std::fs::write(&tmp, peaks.to_bytes()).is_ok() {
+        if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(&tmp, p);
         }
     }
-    peaks
+    made
+}
+
+/// The file's peaks, from the cache when it is current.
+pub fn peaks(path: &Path, data: &AudioData) -> Peaks {
+    let read = |b: &[u8]| Peaks::from_bytes(b).filter(|p| p.frames == data.frames);
+    cached(analysis_path(path), read, || {
+        let p = Peaks::build(data);
+        let bytes = p.to_bytes();
+        (p, bytes)
+    })
+}
+
+/// The file's transients, pitch and tempo, from the cache when it is current.
+pub fn analysis(path: &Path, data: &AudioData) -> Analysis {
+    cached(analysis_path(path).map(|p| p.with_extension("sounds")), Analysis::from_bytes, || {
+        let a = Analysis::build(&data.channels, data.rate);
+        let bytes = a.to_bytes();
+        (a, bytes)
+    })
 }
 
 #[cfg(test)]

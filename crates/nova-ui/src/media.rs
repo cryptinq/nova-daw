@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use nova_core::arrangement::{Asset, AssetId};
 use nova_core::project::Project;
+use nova_dsp::analysis::Analysis;
 use nova_engine::audio_data::{AudioData, Peaks};
 use nova_engine::plan::Library;
 
@@ -18,10 +19,13 @@ struct Job {
     rate: u32,
 }
 
+/// The samples at the rate of the engine; the rest in the frames of the file.
+type Decoded = (Arc<AudioData>, Arc<Peaks>, Arc<Analysis>);
+
 struct Done {
     asset: AssetId,
     rate: u32,
-    result: Result<(Arc<AudioData>, Arc<Peaks>), String>,
+    result: Result<Decoded, String>,
 }
 
 pub struct Media {
@@ -49,11 +53,12 @@ impl Default for Media {
     }
 }
 
-fn run(j: &Job) -> Result<(Arc<AudioData>, Arc<Peaks>), String> {
+fn run(j: &Job) -> Result<Decoded, String> {
     let d = nova_io::decode::decode(&j.path)?;
     let peaks = Arc::new(nova_io::decode::peaks(&j.path, &d));
     let data = Arc::new(nova_io::decode::resample(&d, j.rate)?);
-    Ok((data, peaks))
+    let sounds = Arc::new(nova_io::decode::analysis(&j.path, &d));
+    Ok((data, peaks, sounds))
 }
 
 impl Media {
@@ -119,6 +124,17 @@ impl Media {
         self.pending.len()
     }
 
+    /// Where the sounds of a file start, and its pitch.
+    pub fn analysis(&self, asset: AssetId) -> Option<&Arc<Analysis>> {
+        self.library.analysis.get(&asset)
+    }
+
+    fn take(&mut self, asset: AssetId, (data, peaks, sounds): Decoded) {
+        self.library.files.insert(asset, data);
+        self.library.analysis.insert(asset, sounds);
+        self.peaks.insert(asset, peaks);
+    }
+
     /// Queues the project's files that are not decoded at `rate` yet. A new rate re-decodes
     /// everything.
     pub fn sync(&mut self, project: &Project, rate: u32) {
@@ -145,10 +161,7 @@ impl Media {
             }
             self.pending.remove(&d.asset);
             match d.result {
-                Ok((data, peaks)) => {
-                    self.library.files.insert(d.asset, data);
-                    self.peaks.insert(d.asset, peaks);
-                }
+                Ok(all) => self.take(d.asset, all),
                 Err(e) => {
                     self.errors.insert(d.asset, e);
                 }
@@ -169,10 +182,7 @@ impl Media {
                     self.pending.remove(&d.asset);
                     if d.rate == self.library.rate {
                         match d.result {
-                            Ok((data, peaks)) => {
-                                self.library.files.insert(d.asset, data);
-                                self.peaks.insert(d.asset, peaks);
-                            }
+                            Ok(all) => self.take(d.asset, all),
                             Err(e) => {
                                 self.errors.insert(d.asset, e);
                             }
@@ -188,8 +198,8 @@ impl Media {
     /// Adds already decoded audio (written by Nova itself: consolidation, reverse).
     pub fn insert(&mut self, asset: AssetId, data: &AudioData) {
         if let Ok(conv) = nova_io::decode::resample(data, self.library.rate) {
-            self.library.files.insert(asset, Arc::new(conv));
-            self.peaks.insert(asset, Arc::new(Peaks::build(data)));
+            let sounds = Analysis::build(&data.channels, data.rate);
+            self.take(asset, (Arc::new(conv), Arc::new(Peaks::build(data)), Arc::new(sounds)));
             self.version += 1;
         }
     }

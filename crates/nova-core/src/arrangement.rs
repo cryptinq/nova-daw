@@ -260,6 +260,30 @@ pub struct Fades {
     pub out_curve: f32,
 }
 
+/// Transposition of an audio clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Pitch {
+    /// Within [`MAX_TRANSPOSE`] both ways.
+    pub semitones: i8,
+    /// Within [`MAX_DETUNE`] both ways.
+    pub cents: i8,
+}
+
+pub const MAX_TRANSPOSE: i8 = 48;
+pub const MAX_DETUNE: i8 = 50;
+
+impl Pitch {
+    pub fn is_default(&self) -> bool {
+        *self == Pitch::default()
+    }
+
+    /// Frequency factor.
+    pub fn ratio(self) -> f64 {
+        let cents = f64::from(self.semitones) * 100.0 + f64::from(self.cents);
+        if cents == 0.0 { 1.0 } else { 2f64.powf(cents / 1_200.0) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub name: String,
@@ -272,6 +296,9 @@ pub struct Clip {
     /// Audio only: follows the song's tempo when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warp: Option<Warp>,
+    /// Audio only.
+    #[serde(default, skip_serializing_if = "Pitch::is_default")]
+    pub pitch: Pitch,
     #[serde(default, skip_serializing_if = "ClipEnvelopes::is_default")]
     pub envelopes: ClipEnvelopes,
 }
@@ -297,6 +324,11 @@ impl Clip {
             ClipContent::Audio { asset, offset } => Some((asset, offset)),
             ClipContent::Midi(_) => None,
         }
+    }
+
+    /// Frames of the file for one frame of time: 1 unless an unwarped clip is transposed.
+    pub fn speed(&self) -> f64 {
+        if self.warp.is_none() { self.pitch.ratio() } else { 1.0 }
     }
 
     pub fn midi(&self) -> Option<&Midi> {

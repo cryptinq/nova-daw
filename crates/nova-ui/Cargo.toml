@@ -11,6 +11,7 @@ publish.workspace = true
 rustc-hash = "2.1"
 nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
+nova-dsp = { path = "../nova-dsp" }
 nova-io = { path = "../nova-io" }
 nova-plugins = { path = "../nova-plugins" }
 nova-project = { path = "../nova-project" }

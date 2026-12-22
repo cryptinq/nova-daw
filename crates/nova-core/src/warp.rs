@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::notes::Window;
+use crate::project::TickRange;
 use crate::time::{PPQ, Ticks};
 
 pub const MIN_CLIP_BPM: f64 = 5.0;
@@ -112,16 +114,188 @@ impl WarpMap {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WarpMode {
+    /// Cut where sounds start; the pieces keep their speed.
+    Beats,
+    /// Grains in phase with the pitch.
+    Tones,
+    /// Grains of one size.
+    Texture,
     /// Pitch follows speed, like a turntable.
     RePitch,
+    Complex,
+    ComplexPro,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl WarpMode {
+    pub const ALL: [WarpMode; 6] = [
+        WarpMode::Beats,
+        WarpMode::Tones,
+        WarpMode::Texture,
+        WarpMode::RePitch,
+        WarpMode::Complex,
+        WarpMode::ComplexPro,
+    ];
+}
+
+/// Where Beats cuts the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Preserve {
+    Transients,
+    /// Every nth of a whole note, on the clip's own grid.
+    Division(u8),
+}
+
+impl Preserve {
+    pub const DIVISIONS: [u8; 6] = [1, 2, 4, 8, 16, 32];
+}
+
+/// How Beats fills the time a piece is too short for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransientLoop {
+    Off,
+    Forward,
+    BackAndForth,
+}
+
+/// Controls of the modes. Each keeps its value while another mode is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WarpParams {
+    pub preserve: Preserve,
+    pub transient_loop: TransientLoop,
+    /// 0 to 100: no fade.
+    pub envelope: u8,
+    /// Milliseconds.
+    pub tones_grain: f32,
+    pub texture_grain: f32,
+    /// 0 to 100.
+    pub fluctuation: u8,
+    /// 0 to 100: the formants stay in place.
+    pub formants: u8,
+    /// [`ORDER`]: how finely the formants are followed.
+    pub order: u16,
+}
+
+impl Default for WarpParams {
+    fn default() -> Self {
+        WarpParams {
+            preserve: Preserve::Transients,
+            transient_loop: TransientLoop::Forward,
+            envelope: 100,
+            tones_grain: 30.0,
+            texture_grain: 65.0,
+            fluctuation: 25,
+            formants: 100,
+            order: 128,
+        }
+    }
+}
+
+/// Grain sizes offered, in milliseconds, and orders of the formant envelope.
+pub const TONES_GRAIN: std::ops::RangeInclusive<f32> = 12.0..=100.0;
+pub const TEXTURE_GRAIN: std::ops::RangeInclusive<f32> = 2.0..=263.0;
+pub const ORDER: std::ops::RangeInclusive<u16> = 8..=256;
+
+/// What the user changed in the transients that were found.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TransientEdits {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<i64>,
+}
+
+impl TransientEdits {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+
+    /// Those of the file, with the changes; sorted.
+    pub fn apply(&self, found: &[i64]) -> Vec<i64> {
+        let kept = found.iter().filter(|f| !self.removed.contains(f));
+        let mut all: Vec<i64> = kept.chain(&self.added).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    pub fn add(&mut self, frame: i64, found: &[i64]) {
+        self.removed.retain(|f| *f != frame);
+        if !found.contains(&frame) && !self.added.contains(&frame) {
+            self.added.push(frame);
+        }
+    }
+
+    pub fn remove(&mut self, frame: i64, found: &[i64]) {
+        self.added.retain(|f| *f != frame);
+        if found.contains(&frame) && !self.removed.contains(&frame) {
+            self.removed.push(frame);
+        }
+    }
+
+    fn map(&self, f: impl Fn(i64) -> i64) -> TransientEdits {
+        TransientEdits {
+            added: self.added.iter().map(|&x| f(x)).collect(),
+            removed: self.removed.iter().map(|&x| f(x)).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Warp {
     pub map: WarpMap,
     pub mode: WarpMode,
     /// Clip time at the start of the placement.
     pub start: Ticks,
+    /// Loop, in clip time. Empty until it is first used.
+    #[serde(default)]
+    pub brace: TickRange,
+    #[serde(default)]
+    pub looped: bool,
+    #[serde(default)]
+    pub params: WarpParams,
+    #[serde(default, skip_serializing_if = "TransientEdits::is_empty")]
+    pub transients: TransientEdits,
+}
+
+impl Warp {
+    pub fn new(map: WarpMap, mode: WarpMode, start: Ticks) -> Warp {
+        Warp {
+            map,
+            mode,
+            start,
+            brace: TickRange::default(),
+            looped: false,
+            params: WarpParams::default(),
+            transients: TransientEdits::default(),
+        }
+    }
+
+    /// The part of the clip's time that is played.
+    pub fn window(&self) -> Window {
+        Window { start: self.start, brace: self.brace, looped: self.looped }
+    }
+
+    /// For the file played backwards, see [`WarpMap::reversed`].
+    pub fn reversed(&self, frames: i64, sum: Ticks) -> Warp {
+        let brace = TickRange { start: sum - self.brace.end(), len: self.brace.len };
+        Warp {
+            map: self.map.reversed(frames, sum),
+            brace,
+            // Sounds end where they started: what was found is found again.
+            transients: TransientEdits::default(),
+            ..self.clone()
+        }
+    }
+
+    pub fn cropped(&self, frames: i64) -> Warp {
+        Warp { map: self.map.cropped(frames), transients: self.transients.map(|f| f - frames), ..self.clone() }
+    }
+
+    pub fn resampled(&self, from: u32, to: u32) -> Option<Warp> {
+        let k = |f: i64| (f as f64 * to as f64 / from as f64).round() as i64;
+        Some(Warp { map: self.map.resampled(from, to)?, transients: self.transients.map(k), ..self.clone() })
+    }
 }
 
 #[cfg(test)]

@@ -493,6 +493,16 @@ pub enum SampleEdit {
     Crop,
 }
 
+/// Warp switch of these clips. Their beats are taken to be the song's until they are corrected.
+pub fn set_warp(nova: &mut Nova, ids: &[PlacementId], on: bool) {
+    nova.history.edit(s::UNDO_WARP, |p| {
+        for id in ids {
+            let map = edit::song_map(p, *id).filter(|_| on);
+            edit::set_warp(p, *id, map, nova_core::warp::WarpMode::Beats);
+        }
+    });
+}
+
 /// Reverses or crops the samples of whole clips (Clip View).
 pub fn edit_samples(nova: &mut Nova, ids: &[PlacementId], kind: SampleEdit) -> Result<(), String> {
     let p = nova.project().clone();
@@ -535,13 +545,15 @@ fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: S
             clip.content = ClipContent::Audio { asset: aid, offset: 0 };
             // The new file starts at frame `a` of the old one, or ends there when reversed.
             if let Some(w) = &mut clip.warp {
-                w.map = match kind {
-                    SampleEdit::Crop => w.map.cropped(a as i64),
+                *w = match kind {
+                    SampleEdit::Crop => w.cropped(a as i64),
                     SampleEdit::Reverse => {
-                        let sum = w.start + w.start + c.len;
-                        w.map.cropped(a as i64).reversed((b - a) as i64, sum)
+                        let sum = w.start + if w.looped { w.brace.start + w.brace.len } else { w.start + c.len };
+                        w.cropped(a as i64).reversed((b - a) as i64, sum)
                     }
                 };
+                let frame = w.map.frame_at(w.start).round() as i64;
+                clip.content = ClipContent::Audio { asset: aid, offset: frame };
             }
             if kind == SampleEdit::Reverse {
                 std::mem::swap(&mut clip.fades.fade_in, &mut clip.fades.fade_out);

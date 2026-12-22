@@ -698,7 +698,66 @@ pub const UNDO_CLIP_LOOP: &str = "Change Clip Loop";
 pub const CLIP_END_BEATS: [&str; 3] = ["End: bar", "End: beat", "End: sixteenth"];
 pub const WARP: &str = "Warp";
 pub const WARP_TIP: &str = "Follow the song's tempo";
-pub const WARP_MODE_RE_PITCH: &str = "Re-Pitch";
+pub const WARP_MODE: &str = "Mode";
+pub const WARP_MODE_TIP: &str = "Warp mode";
+pub const UNDO_WARP_MODE: &str = "Change Warp Mode";
+pub const MIXED: &str = "Mixed";
+
+pub fn warp_mode(m: nova_core::warp::WarpMode) -> &'static str {
+    use nova_core::warp::WarpMode;
+    match m {
+        WarpMode::Beats => "Beats",
+        WarpMode::Tones => "Tones",
+        WarpMode::Texture => "Texture",
+        WarpMode::RePitch => "Re-Pitch",
+        WarpMode::Complex => "Complex",
+        WarpMode::ComplexPro => "Complex Pro",
+    }
+}
+
+pub const PRESERVE: &str = "Preserve";
+pub const PRESERVE_TIP: &str = "Preserve: where the sound is cut";
+
+pub fn preserve(v: nova_core::warp::Preserve) -> String {
+    match v {
+        nova_core::warp::Preserve::Transients => "Transients".to_owned(),
+        nova_core::warp::Preserve::Division(1) => "1 Bar".to_owned(),
+        nova_core::warp::Preserve::Division(n) => format!("1/{n}"),
+    }
+}
+
+pub const TRANSIENT_LOOP: &str = "Loop";
+pub const TRANSIENT_LOOP_TIP: &str = "Transient loop mode: what fills the time a segment is too short for";
+pub const TRANSIENT_ENVELOPE: &str = "Transient envelope";
+
+pub fn transient_loop(v: nova_core::warp::TransientLoop) -> &'static str {
+    use nova_core::warp::TransientLoop;
+    match v {
+        TransientLoop::Off => "Off",
+        TransientLoop::Forward => "Forward",
+        TransientLoop::BackAndForth => "Back-and-Forth",
+    }
+}
+
+pub const GRAIN: &str = "Grain";
+pub const GRAIN_SIZE: &str = "Grain size";
+pub const FLUX: &str = "Flux";
+pub const FLUCTUATION: &str = "Fluctuation";
+pub const FORMANTS: &str = "Formants";
+pub const FORMANT_ENVELOPE: &str = "Envelope";
+pub const FORMANT_ENVELOPE_TIP: &str = "Formant envelope";
+pub const PITCH: &str = "Pitch";
+pub const DETUNE: &str = "Detune";
+pub const UNDO_PITCH: &str = "Transpose Clip";
+
+pub fn semitones(v: i32) -> String {
+    if v == 0 { "0 st".to_owned() } else { format!("{v:+} st") }
+}
+
+pub fn cents(v: i32) -> String {
+    if v == 0 { "0 ct".to_owned() } else { format!("{v:+} ct") }
+}
+
 pub const CLIP_BPM: &str = "BPM";
 pub const CLIP_BPM_LABEL: &str = "Clip tempo";
 pub const HALVE_BPM: &str = "Halve the clip tempo";

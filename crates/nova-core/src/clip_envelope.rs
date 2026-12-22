@@ -174,11 +174,11 @@ impl ClipEnvelopes {
         }
     }
 
-    /// The clip now starts `by` later in its content.
-    pub fn advance(&mut self, by: Ticks) {
+    /// The clip now starts `by` later in its content, around its loop, after `time`.
+    pub fn advance(&mut self, by: Ticks, time: Ticks) {
         self.start = self.start + by;
         for w in self.all.values_mut().filter_map(|e| e.window.as_mut()) {
-            *w = w.moved(by);
+            *w = w.moved(time);
         }
     }
 
@@ -203,6 +203,10 @@ pub fn clip_window(c: &Placement) -> Window {
         Some(m) => m.window,
         None => {
             let start = c.clip.envelopes.start;
+            if let Some(w) = c.clip.warp.as_ref().filter(|w| w.looped) {
+                let brace = TickRange { start: w.brace.start + (start - w.start), len: w.brace.len };
+                return Window { start, brace, looped: true };
+            }
             Window { start, brace: TickRange { start, len: c.len }, looped: false }
         }
     }

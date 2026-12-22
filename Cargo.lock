@@ -2278,6 +2278,8 @@ name = "nova-dsp"
 version = "0.1.0"
 dependencies = [
  "no_denormals",
+ "realfft",
+ "signalsmith-stretch",
 ]
 
 [[package]]
@@ -2345,6 +2347,7 @@ dependencies = [
  "egui-wgpu",
  "egui_kittest",
  "nova-core",
+ "nova-dsp",
  "nova-engine",
  "nova-io",
  "nova-plugins",
@@ -3655,6 +3658,13 @@ checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",
+]
+
+[[package]]
+name = "signalsmith-stretch"
+version = "0.1.3"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

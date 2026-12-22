@@ -25,7 +25,7 @@ usage:
   nova-cli import PROJECT AUDIO_FILE [--bar N]
   nova-cli audio-stress [--cycles N]
   nova-cli audio-loopback [--rate HZ] [--wait SECONDS]
-  nova-cli engine-bench [--tracks N] [--block FRAMES]
+  nova-cli engine-bench [--tracks N] [--block FRAMES] [--mode N] [--cut BEATS]
   nova-cli plugins [--folder DIR] [--rescan] [--only NAME] [--smoke [--min N]] [--reload] [--editors [--cycles N]]";
 
 fn main() -> ExitCode {
@@ -232,6 +232,8 @@ fn audio_loopback(args: &[String]) -> Result<(), String> {
         let asset = Asset { path: "click".into(), rate, channels: 1, frames: sound.len() as i64 };
         edit::import_audio(&mut p, played, asset, Ticks::ZERO, "click");
         let data = Arc::new(AudioData { rate, frames: sound.len(), channels: vec![sound] });
+        let sounds = Arc::new(nova_dsp::analysis::Analysis::build(&data.channels, rate));
+        lib.analysis.extend(p.assets.keys().map(|id| (*id, sounds.clone())));
         lib.files.extend(p.assets.keys().map(|id| (*id, data.clone())));
         let armed = edit::add_track(&mut p, TrackKind::Audio, None);
         if let Some(t) = edit::track_mut(&mut p, armed) {
@@ -284,6 +286,7 @@ fn audio_loopback(args: &[String]) -> Result<(), String> {
 fn engine_bench(args: &[String]) -> Result<(), String> {
     use nova_core::arrangement::{Asset, TrackKind};
     use nova_core::edit;
+    use nova_core::warp::WarpMode;
     use nova_engine::audio_data::AudioData;
     use nova_engine::plan::{Library, PlanUpdate, RenderOptions, RenderPlan};
     use nova_engine::pool::{HelperSetup, Pool};
@@ -293,6 +296,8 @@ fn engine_bench(args: &[String]) -> Result<(), String> {
 
     let tracks = opt::<usize>(args, "--tracks")?.unwrap_or(64);
     let block = opt::<usize>(args, "--block")?.unwrap_or(128).max(1);
+    let modes = WarpMode::ALL;
+    let mode = modes[opt::<usize>(args, "--mode")?.unwrap_or(3).min(modes.len() - 1)];
     let rate = 48_000u32;
     let frames = rate as usize * 20;
     let mut p = Project::default();
@@ -303,13 +308,21 @@ fn engine_bench(args: &[String]) -> Result<(), String> {
         let t = edit::add_track(&mut p, TrackKind::Audio, None);
         let asset = Asset { path: "bench".into(), rate, channels: 1, frames: frames as i64 };
         if let Some(id) = edit::import_audio(&mut p, t, asset, Ticks::ZERO, "bench") {
-            edit::set_warp(&mut p, id, true);
+            let map = edit::song_map(&p, id);
+            edit::set_warp(&mut p, id, map, mode);
         }
     }
+    if let Some(beats) = opt::<i64>(args, "--cut")? {
+        // Clips that start while the song plays.
+        let all = p.lane_ids();
+        (1..32 / beats.max(1)).for_each(|i| edit::split(&mut p, &all, Ticks::quarters(i * beats)));
+    }
     p.tempo.bpm = 97.0;
+    let sounds = Arc::new(nova_dsp::analysis::Analysis::build(&data.channels, rate));
+    lib.analysis.extend(p.assets.keys().map(|id| (*id, sounds.clone())));
     lib.files.extend(p.assets.keys().map(|id| (*id, data.clone())));
     let setup = Arc::new(nova_io::audio::RealTime { rate });
-    println!("{tracks} tracks, blocks of {block}");
+    println!("{tracks} tracks in {mode:?}, blocks of {block}");
     let period = Duration::from_secs_f64(block as f64 / rate as f64);
     for helped in [false, true] {
         let mut r =
@@ -328,6 +341,11 @@ fn engine_bench(args: &[String]) -> Result<(), String> {
             if !setup.start() {
                 println!("no real-time priority");
             }
+            // The start is measured apart.
+            let start = Instant::now();
+            nova_dsp::denormals::flush_to_zero(|| r.process(&mut buf, 2));
+            println!("first block: {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+            std::thread::sleep(Duration::from_millis(50));
             let mut overload = nova_io::audio::Overload::default();
             for _ in 0..blocks {
                 if !overload.render() {

@@ -49,8 +49,7 @@ pub fn write_audio(p: &mut Project, track: TrackId, sounds: &[Sound]) -> Vec<Pla
             let ends = [(s.range.start, s.frame), (s.range.end(), s.end)];
             let markers = ends.iter().take(1).chain(&s.joints).chain(&ends[1..]);
             let markers = markers.map(|(t, frame)| WarpMarker { frame: *frame, at: *t - s.range.start });
-            clip.warp =
-                WarpMap::new(markers.collect()).map(|map| Warp { map, mode: WarpMode::RePitch, start: Ticks::ZERO });
+            clip.warp = WarpMap::new(markers.collect()).map(|map| Warp::new(map, WarpMode::Beats, Ticks::ZERO));
         }
         out.push(edit::place(p, track, c.clone()));
         if let Some(lane) = comp::for_take(p, track, c.start) {
@@ -376,6 +375,7 @@ pub(crate) fn midi_clip(color: u8, midi: Midi, name: String) -> Arc<Clip> {
         fades: Fades::default(),
         content: ClipContent::Midi(midi),
         warp: None,
+        pitch: Default::default(),
         envelopes: Default::default(),
     })
 }

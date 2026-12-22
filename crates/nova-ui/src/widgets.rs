@@ -188,6 +188,9 @@ impl<'a> NumField<'a> {
             r.request_focus();
         }
         if r.has_focus() {
+            // The arrows change the value instead of moving to the field above or below.
+            let arrows = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(r.id, arrows));
             ui.data_mut(|d| d.insert_temp(egui::Id::unique(NUM_FOCUS), r.id));
             let (up, down, del, typed) = ui.input(|i| {
                 let typed = i.events.iter().find_map(|e| match e {
@@ -395,6 +398,9 @@ impl Slide<'_> {
             r.request_focus();
         }
         if r.has_focus() {
+            // The arrows change the value instead of moving to the field above or below.
+            let arrows = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(r.id, arrows));
             ui.data_mut(|d| d.insert_temp(egui::Id::unique(NUM_FOCUS), r.id));
             let (up, down, del) = ui.input(|i| {
                 (

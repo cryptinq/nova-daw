@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod arrange;
+pub mod audio_panel;
 pub mod automation;
 pub mod automation_lane;
 pub mod clip_envelope;

@@ -4,6 +4,7 @@
 pub mod audio_data;
 pub mod automation;
 pub mod capture;
+pub mod clip;
 pub mod graph;
 pub mod live;
 pub mod notes;

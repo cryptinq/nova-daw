@@ -17,10 +17,13 @@ use nova_core::midi::Message;
 use nova_core::mixer::{self, EdgeKind, Input, MidiSource, MidiTarget, Monitor, Output, Tap, db_gain};
 use nova_core::project::Project;
 
+use nova_dsp::stretch::Stretchers;
+use nova_dsp::voice::Voice;
+
 use crate::automation::{Curve, Curves, MixerMoves, Moving, POINTS_PER_CHUNK, ParamPoint, STEP, follow, send_gain};
 use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, MidiEvent, SPARE, Source, insert, is_panic};
 use crate::notes::{NoteDelay, NotePlan, NotePlayer};
-use crate::plan::{ClipEvent, RenderOptions, RenderPlan, render_events};
+use crate::plan::{ClipEvent, RenderOptions, RenderPlan, prepare_events, render_events};
 
 /// Largest number of frames the graph processes at once.
 pub const CHUNK: usize = 512;
@@ -158,6 +161,8 @@ pub struct NodePlan {
     /// Latency of the node's inputs, applied to its own clips.
     pub clip_delay: usize,
     pub events: Arc<[ClipEvent]>,
+    /// Rate of the vocoders some of its clips need.
+    pub stretch: Option<u32>,
     pub gain: Option<Curve>,
     pub notes: NotePlan,
     /// Live notes it takes, and from which channel.
@@ -185,6 +190,11 @@ pub struct NodePlan {
 }
 
 impl NodePlan {
+    /// Allocates.
+    pub fn stretchers(&self) -> Stretchers {
+        self.stretch.map_or_else(Stretchers::default, Stretchers::new)
+    }
+
     fn instrument(&self) -> Option<usize> {
         self.devices.iter().position(|d| d.kind.is_instrument())
     }
@@ -446,6 +456,7 @@ impl GraphPlan {
                 edges,
                 devices,
                 clip_delay: start as usize,
+                stretch: clips.iter().any(|c| matches!(c.voice, Voice::Stretch(_))).then_some(rate),
                 events: clips,
                 gain,
                 notes,
@@ -546,6 +557,7 @@ impl GraphPlan {
         let node = |(a, b): (&NodePlan, &NodePlan)| {
             a.id == b.id
                 && a.clip_delay == b.clip_delay
+                && a.stretch == b.stretch
                 && a.devices.len() == b.devices.len()
                 && a.devices.iter().zip(&b.devices).all(|(x, y)| x.same_layout(y) && x.same_processor(y))
                 && a.edges.len() == b.edges.len()
@@ -784,6 +796,7 @@ struct NodeState {
     side: Stereo<f32>,
     /// Samples where one of the track's clips plays.
     busy: Vec<bool>,
+    stretchers: Stretchers,
     edges: Vec<EdgeState>,
     devices: Vec<DeviceState>,
     clip_delay: DelayLine,
@@ -979,6 +992,7 @@ impl GraphState {
                 input: stereo(),
                 side: stereo(),
                 busy: vec![false; CHUNK],
+                stretchers: n.stretchers(),
                 edges: n.edges.iter().map(input).collect(),
                 devices: n.devices.iter().map(device).collect(),
                 clip_delay: DelayLine::new(n.clip_delay),
@@ -1058,6 +1072,9 @@ impl GraphState {
                 }
             }
             s.clip_delay.take_over(&mut o.clip_delay);
+            if n.stretch.is_some() && n.stretch == on.stretch {
+                std::mem::swap(&mut s.stretchers, &mut o.stretchers);
+            }
             (s.clip_gain, s.input_gain, s.matrix) = (o.clip_gain, o.input_gain, o.matrix);
             s.external_gain = o.external_gain;
             s.mean_square = o.mean_square;
@@ -1150,9 +1167,21 @@ impl GraphState {
             let [l, r] = &mut s.fx;
             l[..n].fill(0.0);
             r[..n].fill(0.0);
+            s.stretchers.next_pass();
             // What is recorded replaces what is there.
             for g in segments.iter().filter(|g| !(np.arm && chunk.records(g.song))) {
-                render_events(&np.events, np.gain.as_ref(), std::slice::from_ref(g), l, r, &mut s.busy);
+                render_events(
+                    &np.events,
+                    np.gain.as_ref(),
+                    std::slice::from_ref(g),
+                    [l, r],
+                    &mut s.busy,
+                    &mut s.stretchers,
+                );
+            }
+            if let Some(g) = segments.last().filter(|_| chunk.playing && !s.stretchers.is_empty()) {
+                let song = g.song + g.n as i64;
+                prepare_events(&np.events, (song, n), render.loop_samples, &mut s.stretchers);
             }
             for f in 0..n {
                 let (l, r) = s.clip_delay.next(l[f], r[f]);

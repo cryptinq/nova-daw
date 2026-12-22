@@ -9,7 +9,7 @@ use crate::arrangement::{Asset, AssetId, Track, TrackId, TrackKind};
 use crate::time::{Meter, TempoMap, Ticks};
 
 /// A half-open musical range `[start, start + len)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TickRange {
     pub start: Ticks,
     pub len: Ticks,

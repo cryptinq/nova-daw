@@ -120,11 +120,15 @@ pub fn same_material(p: &Project, a: &Placement, b: &Placement, t: Ticks) -> boo
         (ClipContent::Audio { asset: i, .. }, ClipContent::Audio { asset: j, .. }) => {
             let warp = match (&x.warp, &y.warp) {
                 (None, None) => true,
-                (Some(v), Some(w)) => v.mode == w.mode && v.map == w.map,
+                (Some(v), Some(w)) => crate::warp::Warp { start: w.start, ..v.clone() } == *w,
                 _ => false,
             };
             let env = x.envelopes.all.is_empty() || x.envelopes.start - a.start == y.envelopes.start - b.start;
-            i == j && warp && env && (edit::frame_at(p, a, t) - edit::frame_at(p, b, t)).abs() < SAME_FRAME
+            i == j
+                && warp
+                && x.pitch == y.pitch
+                && env
+                && (edit::frame_at(p, a, t) - edit::frame_at(p, b, t)).abs() < SAME_FRAME
         }
         (ClipContent::Midi(m), ClipContent::Midi(n)) => {
             // Without what is not heard: where a clip starts in its content.

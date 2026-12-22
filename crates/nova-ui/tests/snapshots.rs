@@ -502,6 +502,49 @@ fn warped_clip_view() {
 }
 
 #[test]
+fn a_warped_clip_loops_in_any_mode() {
+    let mut h = clip_view_harness(1.0);
+    h.get_by_label("Warp").click();
+    h.run_steps(2);
+    let c = |h: &Harness<'static, Nova>| h.state().project().tracks[1].clips[1].clone();
+    let len = c(&h).len;
+    h.get_by_label("Repeat the loop over the length of the clip").click();
+    h.run_steps(2);
+    let id = c(&h).id;
+    h.state_mut().history.edit("resize", |p| {
+        nova_core::edit::resize(p, id, nova_core::edit::Edge::End, Ticks::quarters(16), Ticks(1));
+    });
+    assert_eq!(c(&h).len, Ticks::quarters(10), "it was {len:?}");
+    for mode in ["Tones", "Texture", "Re-Pitch", "Complex", "Complex Pro", "Beats"] {
+        h.get_by_label("Warp mode").click();
+        h.run_steps(3);
+        h.get_by_label(mode).click();
+        h.run_steps(3);
+        if mode == "Complex Pro" {
+            h.snapshot("clip_view_complex_pro_x1");
+        }
+    }
+    // Transposed by an octave with the arrow keys of the field.
+    h.get_by_label("Transpose").click();
+    h.run_steps(2);
+    for _ in 0..3 {
+        h.key_press(egui::Key::ArrowUp);
+        h.run_steps(3);
+    }
+    let clip = c(&h).clip.clone();
+    assert_eq!((clip.pitch.semitones, clip.warp.as_ref().unwrap().mode), (3, nova_core::warp::WarpMode::Beats));
+    h.snapshot("clip_view_looped_x1");
+    // In the arrangement, the waveform shows each repetition, the first one from its marker.
+    h.state_mut().history.edit("start", |p| {
+        nova_core::edit::set_loop_start(p, id, Ticks::quarters(3));
+        nova_core::edit::set_clip_bpm(p, id, 90.0);
+    });
+    h.state_mut().clip_view.open = false;
+    h.run_steps(60);
+    h.snapshot("arrangement_looped_clip_x1");
+}
+
+#[test]
 fn reversing_a_warped_clip_twice_gives_the_same_sound() {
     use nova_engine::plan::RenderOptions;
     let mut h = clip_view_harness(1.0);
@@ -515,8 +558,16 @@ fn reversing_a_warped_clip_twice_gives_the_same_sound() {
     };
     h.get_by_label("Warp").click();
     h.run_steps(2);
-    h.state_mut().history.edit("tempo", |p| p.tempo.bpm = 101.0);
+    h.state_mut().history.edit("tempo", |p| {
+        p.tempo.bpm = 101.0;
+        // The only mode that plays the same both ways.
+        let id = p.tracks[1].clips[1].id;
+        let mode = nova_core::warp::WarpMode::RePitch;
+        nova_core::edit::update_clips(p, &[id], |c, _| c.warp.as_mut().unwrap().mode = mode);
+    });
     let before = render(&h);
+    // The mode has fewer rows: the buttons moved.
+    h.run_steps(2);
     for _ in 0..2 {
         h.get_by_label("Reverse").click();
         h.run_steps(2);

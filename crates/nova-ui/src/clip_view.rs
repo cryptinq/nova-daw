@@ -3,12 +3,11 @@
 
 use egui::{Align2, Color32, CursorIcon, Rect, Role, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 use egui_phosphor::regular as icon;
-use nova_core::arrangement::{COLORS, MAX_CLIP_GAIN_DB, MIN_CLIP_GAIN_DB, Placement, PlacementId};
+use nova_core::arrangement::{COLORS, Placement, PlacementId};
 use nova_core::edit::{self, Edge};
 use nova_core::notes::Window;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{Meter, SignatureChange, Ticks};
-use nova_core::warp::{MAX_CLIP_BPM, MIN_CLIP_BPM};
 
 use crate::app::Nova;
 use crate::arrange::Selection;
@@ -16,12 +15,13 @@ use crate::commands::{self, SampleEdit};
 use crate::keymap::{Action, Context};
 use crate::strings as s;
 use crate::theme::{self, Theme};
-use crate::widgets::{NumField, icon_button, small_toggle, toggle};
+use crate::widgets::{NumField, small_toggle, toggle};
 
 pub const DEFAULT_HEIGHT: f32 = 60.0 * theme::GRID;
 pub const MIN_HEIGHT: f32 = 54.0 * theme::GRID;
 pub const MAX_HEIGHT: f32 = 140.0 * theme::GRID;
 const PANEL_WIDTH: f32 = 68.0 * theme::GRID;
+const SOUND_WIDTH: f32 = 62.0 * theme::GRID;
 pub(crate) const LABEL_WIDTH: f32 = 10.0 * theme::GRID;
 const RULER_HEIGHT: f32 = 5.0 * theme::GRID;
 const EDGE_GRAB: f32 = 1.5 * theme::GRID;
@@ -144,7 +144,7 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
     true
 }
 
-fn report(nova: &mut Nova, f: impl FnOnce(&mut Nova) -> Result<(), String>) {
+pub(crate) fn report(nova: &mut Nova, f: impl FnOnce(&mut Nova) -> Result<(), String>) {
     if let Err(e) = f(nova) {
         nova.view.message = e;
     }
@@ -192,10 +192,17 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
 
     let inner = rect.shrink2(vec2(theme::GRID * 2.0, theme::GRID * 2.0));
     let panel = Rect::from_min_size(inner.min, vec2(PANEL_WIDTH, inner.height()));
-    let editor = Rect::from_min_max(pos2(panel.right() + theme::GRID * 2.0, inner.top()), inner.max);
-    let mut child =
-        ui.new_child(egui::UiBuilder::new().max_rect(panel).layout(egui::Layout::top_down(egui::Align::Min)));
-    child.set_clip_rect(panel.expand(1.0));
+    let column = |ui: &mut Ui, r: Rect| {
+        let mut child =
+            ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(r.expand(1.0));
+        child
+    };
+    // Audio clips have a second column for their sound.
+    let sound = panel.translate(vec2(PANEL_WIDTH + theme::GRID * 2.0, 0.0)).with_max_x(panel.right() + SOUND_WIDTH);
+    let left = if midi { panel } else { sound };
+    let editor = Rect::from_min_max(pos2(left.right() + theme::GRID * 2.0, inner.top()), inner.max);
+    let mut child = column(ui, panel);
     if midi {
         let shown = crate::note_editor::clips(nova);
         crate::note_tools::tabs(nova, &mut child);
@@ -223,6 +230,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     } else {
         properties(nova, &mut child, &p, &clips);
     }
+    crate::audio_panel::show(nova, &mut column(ui, sound), &p, &clips, &ids);
 
     nova.clip_view.width = editor.width();
     let range = select_range(nova);
@@ -278,43 +286,27 @@ fn properties(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement]) {
         }
         return;
     }
-    if clips.len() == 1 {
-        let (a, b) = edit::source_region(p, first);
-        for (edge, frame) in [(Edge::Start, a), (Edge::End, b)] {
-            match &first.clip.warp {
-                Some(w) => beat_edge_row(nova, ui, p, first, edge, w.start),
-                None => edge_row(nova, ui, p, first, edge, frame),
-            }
+    let Some(a) = first.clip.audio().and_then(|(a, _)| p.assets.get(&a)).filter(|_| clips.len() == 1) else { return };
+    match &first.clip.warp {
+        Some(w) => {
+            // Until it is used, the loop shown is the one that turning it on makes.
+            let brace = if w.brace.is_empty() { TickRange { start: w.start, len: first.len } } else { w.brace };
+            window_rows(nova, ui, p, first, Window { brace, ..w.window() }, None);
+        }
+        None => {
+            let (a, b) = edit::source_region(p, first);
+            edge_row(nova, ui, p, first, Edge::Start, a);
+            edge_row(nova, ui, p, first, Edge::End, b);
         }
     }
-    warp_row(nova, ui, p, clips, &ids);
-    gain_row(nova, ui, clips, &ids);
-
+    let file = std::path::Path::new(&a.path).file_name().map(|f| f.to_string_lossy().into_owned());
+    let font = theme::body(theme::SIZE_SMALL);
     ui.horizontal(|ui| {
-        for (glyph, name, kind) in
-            [(icon::FLIP_HORIZONTAL, s::REVERSE, SampleEdit::Reverse), (icon::CROP, s::CROP_SAMPLE, SampleEdit::Crop)]
-        {
-            if icon_button(ui, glyph, name, None, name).clicked() {
-                report(nova, |n| commands::edit_samples(n, &ids, kind));
-            }
-        }
-        if icon_button(ui, icon::SWAP, s::REPLACE_FILE, None, s::REPLACE_FILE).clicked()
-            && let Some(path) =
-                rfd::FileDialog::new().add_filter(s::AUDIO_FILES, &nova_io::decode::EXTENSIONS).pick_file()
-        {
-            report(nova, |n| commands::replace_file(n, &ids, &path));
-        }
-    });
-
-    if clips.len() == 1
-        && let Some(a) = first.clip.audio().and_then(|(a, _)| p.assets.get(&a))
-    {
-        let file = std::path::Path::new(&a.path).file_name().map(|f| f.to_string_lossy().into_owned());
-        let font = theme::body(theme::SIZE_SMALL);
+        let format = egui::RichText::new(s::file_format(a.rate, a.channels)).font(font.clone()).color(th.text3);
         let name = egui::RichText::new(file.unwrap_or_default()).font(font.clone()).color(th.text2);
+        ui.label(format);
         ui.add(egui::Label::new(name).truncate()).on_hover_text(&a.path);
-        ui.label(egui::RichText::new(s::file_format(a.rate, a.channels)).font(font).color(th.text3));
-    }
+    });
 }
 
 fn color_menu(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[PlacementId]) {
@@ -357,8 +349,12 @@ fn color_menu(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[Placemen
 }
 
 pub(crate) fn row_label(ui: &mut Ui, text: &str) {
+    label(ui, text, LABEL_WIDTH);
+}
+
+pub(crate) fn label(ui: &mut Ui, text: &str, width: f32) {
     let th = Theme::current(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(LABEL_WIDTH, theme::CONTROL_HEIGHT), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(width, theme::CONTROL_HEIGHT), Sense::hover());
     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, theme::body(theme::SIZE_BODY), th.text2);
 }
 
@@ -503,88 +499,6 @@ pub(crate) fn window_rows(
     });
 }
 
-/// Warp switch and, for a warped clip, its tempo and mode.
-fn warp_row(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids: &[PlacementId]) {
-    let th = Theme::current(ui.ctx());
-    let on = clips.iter().all(|c| c.clip.warp.is_some());
-    ui.horizontal(|ui| {
-        let b = egui::Button::selectable(on, s::WARP)
-            .frame_when_inactive(true)
-            .min_size(vec2(LABEL_WIDTH, theme::CONTROL_HEIGHT));
-        if ui.add(b).on_hover_text(s::WARP_TIP).clicked() {
-            nova.history.edit(s::UNDO_WARP, |p| ids.iter().for_each(|id| edit::set_warp(p, *id, !on)));
-        }
-        let first = &clips[0];
-        let info = first.clip.audio().and_then(|(a, _)| p.assets.get(&a));
-        let (Some(w), Some(a), true) = (&first.clip.warp, info, on) else { return };
-        let bpm = w.map.bpm(a.rate);
-        let set = |nova: &mut Nova, bpm: f64| {
-            nova.history.edit(s::UNDO_CLIP_BPM, |p| ids.iter().for_each(|id| edit::set_clip_bpm(p, *id, bpm)));
-        };
-        let out = NumField::new(s::CLIP_BPM_LABEL, bpm, MIN_CLIP_BPM, MAX_CLIP_BPM)
-            .default_value(p.tempo.bpm_at(first.start))
-            .decimals(2)
-            .chars(6)
-            .show(ui);
-        if out.began {
-            nova.history.begin_gesture(s::UNDO_CLIP_BPM);
-        }
-        if let Some(v) = out.value {
-            set(nova, v);
-        }
-        if out.ended {
-            nova.history.end_gesture();
-        }
-        let _ = out.response.on_hover_text(s::CLIP_BPM);
-        for (text, name, k) in [("÷2", s::HALVE_BPM, 0.5), ("×2", s::DOUBLE_BPM, 2.0)] {
-            let r = ui.add(egui::Button::new(text).min_size(vec2(0.0, theme::CONTROL_HEIGHT)));
-            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-            if r.on_hover_text(name).clicked() {
-                set(nova, bpm * k);
-            }
-        }
-        // The only mode for now: a label, not a menu with one entry.
-        ui.label(egui::RichText::new(s::WARP_MODE_RE_PITCH).color(th.text2));
-    });
-}
-
-fn gain_text(db: f32) -> String {
-    if db <= MIN_CLIP_GAIN_DB { "-inf".to_owned() } else { format!("{db:.1}") }
-}
-
-fn gain_row(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[PlacementId]) {
-    let lo = clips.iter().map(|c| c.clip.gain_db).fold(f32::MAX, f32::min);
-    let hi = clips.iter().map(|c| c.clip.gain_db).fold(f32::MIN, f32::max);
-    let text = if lo == hi { gain_text(lo) } else { format!("{} .. {}", gain_text(lo), gain_text(hi)) };
-    ui.horizontal(|ui| {
-        row_label(ui, s::GAIN);
-        let out = NumField::new(s::CLIP_GAIN, hi as f64, MIN_CLIP_GAIN_DB as f64, MAX_CLIP_GAIN_DB as f64)
-            .default_value(0.0)
-            .step(0.5)
-            .decimals(1)
-            .chars(if lo == hi { 6 } else { 14 })
-            .text(text)
-            .show(ui);
-        if out.began {
-            nova.history.begin_gesture(s::UNDO_CLIP_GAIN);
-        }
-        if let Some(v) = out.value {
-            // Dragging moves every clip by the same amount; a typed or default value sets all.
-            let relative = out.response.dragged();
-            nova.history.edit(s::UNDO_CLIP_GAIN, |p| {
-                edit::update_clips(p, ids, |c, _| {
-                    let db = if relative { c.gain_db + v as f32 - hi } else { v as f32 };
-                    c.gain_db = db.clamp(MIN_CLIP_GAIN_DB, MAX_CLIP_GAIN_DB);
-                });
-            });
-        }
-        if out.ended {
-            nova.history.end_gesture();
-        }
-        ui.label(egui::RichText::new(s::DB).color(Theme::current(ui.ctx()).text3));
-    });
-}
-
 fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placement) {
     let th = Theme::current(ui.ctx());
     let ruler = Rect::from_min_max(r.min, pos2(r.right(), r.top() + RULER_HEIGHT));
@@ -629,7 +543,7 @@ fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placeme
             file,
             file,
             vis,
-            0,
+            0.0,
             v.frames_per_px,
             c.clip.gain(),
             wave_color,

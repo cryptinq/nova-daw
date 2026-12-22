@@ -49,9 +49,10 @@ pub fn render_clips(
     let mut out = [vec![0.0f32; frames], vec![0.0f32; frames]];
     if let Some(i) = plan.graph.node(track) {
         let all = Segment { offset: 0, n: frames, song: project.tempo.sample_at(from, library.rate) };
-        let [l, r] = &mut out;
         let node = &plan.graph.nodes[i];
-        render_events(&node.events, node.gain.as_ref(), &[all], l, r, &mut vec![false; frames]);
+        let mut stretchers = node.stretchers();
+        let to = out.each_mut().map(|c| &mut c[..]);
+        render_events(&node.events, node.gain.as_ref(), &[all], to, &mut vec![false; frames], &mut stretchers);
     }
     out
 }
@@ -63,6 +64,7 @@ mod tests {
     use nova_core::midi::Message;
     use nova_core::project::TickRange;
     use nova_core::time::{TempoMap, TempoPoint};
+    use nova_core::warp::WarpMode;
     use std::sync::Arc;
 
     fn click_project() -> Project {
@@ -182,6 +184,10 @@ mod tests {
 
     /// A two-bar click loop at 120 BPM (one-sample pulses on each beat) and a tone file.
     fn warped(frames: Vec<f32>, bpm: f64) -> (Project, Library) {
+        warped_as(frames, bpm, WarpMode::RePitch)
+    }
+
+    fn warped_as(frames: Vec<f32>, bpm: f64, mode: WarpMode) -> (Project, Library) {
         use nova_core::arrangement::{Asset, TrackKind};
         use nova_core::edit;
         let mut p = Project::default();
@@ -190,10 +196,13 @@ mod tests {
         let asset = Asset { path: "loop.wav".into(), rate: 48_000, channels: 1, frames: n as i64 };
         let id = edit::import_audio(&mut p, t, asset, Ticks::ZERO, "loop").unwrap();
         // Warped at the song's 120 BPM: the file's own tempo.
-        edit::set_warp(&mut p, id, true);
+        let map = edit::song_map(&p, id);
+        edit::set_warp(&mut p, id, map, mode);
         p.tempo.bpm = bpm;
         let aid = *p.assets.keys().next().unwrap();
         let mut lib = Library { rate: 48_000, ..Default::default() };
+        let sounds = nova_dsp::analysis::Analysis::build(std::slice::from_ref(&frames), 48_000);
+        lib.analysis.insert(aid, Arc::new(sounds));
         lib.files
             .insert(aid, Arc::new(crate::audio_data::AudioData { rate: 48_000, frames: n, channels: vec![frames] }));
         (p, lib)
@@ -274,6 +283,152 @@ mod tests {
         let worst = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         let db = 20.0 * worst.max(1e-12).log10();
         assert!(db < -90.0, "{db}");
+    }
+
+    /// Short decaying noises, one on every half beat of a 120 BPM file.
+    fn hits(count: usize) -> Vec<f32> {
+        let grain = noise(12_000).channels[0].clone();
+        let hit = |i: usize| grain[i] * 0.8 * (-(i as f32) / 1_500.0).exp();
+        (0..count * 12_000).map(|i| hit(i % 12_000)).collect()
+    }
+
+    /// First frame of the sound nearest to `want`.
+    fn start_near(out: &[f32], want: i64) -> i64 {
+        let found = nova_dsp::analysis::transients(&[out.to_vec()], 48_000);
+        found.into_iter().min_by_key(|f| (f - want).abs()).unwrap()
+    }
+
+    #[test]
+    fn beats_puts_every_transient_in_its_place() {
+        use nova_core::warp::{Preserve, TransientLoop};
+        for fill in [TransientLoop::Off, TransientLoop::Forward, TransientLoop::BackAndForth] {
+            let (mut p, lib) = warped_as(hits(16), 90.0, WarpMode::Beats);
+            edit_warp(&mut p, |w| w.params.transient_loop = fill);
+            let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 256_000));
+            for i in 1..16 {
+                let at = start_near(&out, i * 16_000);
+                assert!((at - i * 16_000).abs() <= 48, "{fill:?}, sound {i}: {at}");
+            }
+            // Cut on a grid as fine as the sounds.
+            edit_warp(&mut p, |w| w.params.preserve = Preserve::Division(8));
+            let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 256_000));
+            for i in 1..16 {
+                let at = start_near(&out, i * 16_000);
+                assert!((at - i * 16_000).abs() <= 48, "{fill:?}, sound {i} on the grid: {at}");
+            }
+        }
+    }
+
+    fn edit_warp(p: &mut Project, f: impl Fn(&mut nova_core::warp::Warp)) {
+        let ids: Vec<_> = p.tracks[0].clips.iter().map(|c| c.id).collect();
+        nova_core::edit::update_clips(p, &ids, |c, _| f(c.warp.as_mut().unwrap()));
+    }
+
+    fn transpose(p: &mut Project, semitones: i8) {
+        let id = p.tracks[0].clips[0].id;
+        nova_core::edit::set_pitch(p, id, nova_core::arrangement::Pitch { semitones, cents: 0 });
+    }
+
+    fn tone(frames: usize) -> Vec<f32> {
+        (0..frames).map(|i| (std::f64::consts::TAU * 440.0 / 48_000.0 * i as f64).sin() as f32 * 0.5).collect()
+    }
+
+    #[test]
+    fn transients_stay_in_place_on_a_tempo_ramp() {
+        for mode in WarpMode::ALL {
+            let (mut p, lib) = warped_as(hits(16), 120.0, mode);
+            p.tempo.points =
+                vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: Ticks::quarters(8), bpm: 80.0 }];
+            let len = p.tempo.sample_at(Ticks::quarters(8), 48_000) as usize;
+            let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, len));
+            // Grains and spectra smear what starts.
+            let most = match mode {
+                WarpMode::Beats | WarpMode::RePitch => 48,
+                _ => 48 * 25,
+            };
+            for i in 1..16 {
+                let want = p.tempo.sample_at(Ticks(i * nova_core::time::PPQ / 2), 48_000);
+                let at = start_near(&out, want);
+                assert!((at - want).abs() <= most, "{mode:?}, sound {i}: {at} for {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn stretched_modes_keep_the_pitch_and_transpose_it() {
+        for (mode, exact, moved) in
+            [(WarpMode::Complex, 1.0, 10.0), (WarpMode::ComplexPro, 1.0, 10.0), (WarpMode::Tones, 5.0, 10.0)]
+        {
+            let (mut p, lib) = warped_as(tone(192_000), 90.0, mode);
+            for (st, most) in [(0, exact), (3, moved), (-5, moved)] {
+                transpose(&mut p, st);
+                let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 256_000));
+                let cents =
+                    1200.0 * (frequency(&out[10_000..240_000], 48_000.0) / 440.0).log2() - f64::from(st) * 100.0;
+                assert!(cents.abs() < most, "{mode:?} at {st} semitones: {cents} cents off");
+                let level = (out[10_000..240_000].iter().map(|v| v * v).sum::<f32>() / 230_000.0).sqrt() / 0.3535;
+                assert!((0.8..1.2).contains(&level), "{mode:?} at {st} semitones: level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_mode_gives_the_file_back_at_its_own_tempo() {
+        let src = noise(96_000).channels[0].clone();
+        for mode in WarpMode::ALL {
+            let (p, lib) = warped_as(src.clone(), 120.0, mode);
+            let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 96_000));
+            assert!(out == src, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_the_blocks_changes_nothing() {
+        for mode in WarpMode::ALL {
+            let (mut p, lib) = warped_as(hits(8), 97.0, mode);
+            transpose(&mut p, 2);
+            let a = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 60_000);
+            let b = render_with(&p, &lib, NO_FADES, 77, Ticks::ZERO, 60_000);
+            let worst = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-6, "{mode:?}: {worst}");
+        }
+    }
+
+    #[test]
+    fn a_split_is_not_heard_in_any_mode() {
+        for mode in WarpMode::ALL {
+            let (p, lib) = warped_as(hits(8), 97.0, mode);
+            let mut cut = p.clone();
+            let t = cut.tracks[0].id;
+            nova_core::edit::split(&mut cut, &[t], Ticks(1_900_123));
+            nova_core::edit::split(&mut cut, &[t], Ticks(2_900_123));
+            let a = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 110_000);
+            let b = render_with(&cut, &lib, NO_FADES, 512, Ticks::ZERO, 110_000);
+            let worst = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            // Those that follow a phase start again with another one.
+            if matches!(mode, WarpMode::Beats | WarpMode::Texture | WarpMode::RePitch) {
+                assert!(worst < 1e-3, "{mode:?}: {worst}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_repeats_in_every_mode() {
+        use nova_core::edit;
+        for mode in WarpMode::ALL {
+            // The loop: the second beat of the file.
+            let (mut p, lib) = warped_as(hits(8), 90.0, mode);
+            let id = p.tracks[0].clips[0].id;
+            edit::set_loop(&mut p, id, true);
+            edit::set_brace(&mut p, id, TickRange { start: Ticks::quarters(1), len: Ticks::quarters(1) });
+            edit::resize(&mut p, id, edit::Edge::End, Ticks::quarters(12), Ticks(1));
+            let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 12 * 32_000));
+            let most = if matches!(mode, WarpMode::Beats | WarpMode::RePitch) { 48 } else { 48 * 25 };
+            for i in 1..24 {
+                let at = start_near(&out, i * 16_000);
+                assert!((at - i * 16_000).abs() <= most, "{mode:?}, sound {i}: {at}");
+            }
+        }
     }
 
     #[test]
@@ -362,7 +517,10 @@ mod tests {
             let mut cut = cut.clone();
             if warped {
                 let ids: Vec<_> = cut.track(t).unwrap().clips.iter().map(|c| c.id).collect();
-                ids.iter().for_each(|id| nova_core::edit::set_warp(&mut cut, *id, true));
+                for id in &ids {
+                    let map = nova_core::edit::song_map(&cut, *id);
+                    nova_core::edit::set_warp(&mut cut, *id, map, WarpMode::RePitch);
+                }
             }
             let out = render_with(&cut, &lib, opts, 333, Ticks::ZERO, 130_000);
             let worst = reference.iter().zip(&out).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);

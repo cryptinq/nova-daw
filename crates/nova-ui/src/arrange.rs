@@ -876,20 +876,20 @@ fn draw_clip(
     let r = theme::RADIUS;
     let title_rect = Rect::from_min_max(cr.min, pos2(cr.right(), (cr.top() + TITLE_HEIGHT).min(cr.bottom())));
     let audio = c.clip.audio().map(|a| a.0);
+    let spans = if audio.is_some() { wave_spans(project, c, cr, painter.clip_rect()) } else { Vec::new() };
     let st = &nova.arrange;
     let rms_col = theme::mix(wave, Color32::WHITE, 0.25);
     let ppp = painter.ctx().pixels_per_point();
     let asset_info = audio.and_then(|a| project.assets.get(&a));
-    // Source frames per point, from the part of the file the clip plays.
-    let (offset, region_end) = edit::source_region(project, c);
-    let frames_per_px = (region_end - offset).max(1) as f64 / cr.width().max(1.0) as f64;
     let gain = c.clip.gain() * st.wave_zoom;
     let on_gpu = match gpu {
         Some((list, upload, canvas)) => match (audio.map_or(Some(&0), |a| upload.index.get(&a)), audio.is_none()) {
             (Some(&source), midi) if midi || asset_info.is_some() => {
                 let folded = row_h <= FOLDED_HEIGHT;
-                // Without a length, only the body and the title are drawn.
                 let frames = asset_info.filter(|_| !folded).map_or(0.0, |a| a.frames as f32);
+                // One straight part is drawn with the body; more come over it, on their own.
+                let (whole, parts) = if spans.len() == 1 { (spans.first(), &[][..]) } else { (None, &spans[..]) };
+                let (from, step) = whole.map_or((0.0, 1.0), |s| (s.from, s.step));
                 list.push(crate::wave_gpu::Instance {
                     rect: [
                         (cr.left() - canvas.left()) * ppp,
@@ -897,18 +897,35 @@ fn draw_clip(
                         (cr.right() - canvas.left()) * ppp,
                         (cr.bottom() - canvas.top()) * ppp,
                     ],
-                    start_sample: offset as f32,
-                    samples_per_px: (frames_per_px / ppp as f64) as f32,
+                    start_sample: from as f32,
+                    samples_per_px: (step / ppp as f64) as f32,
                     source,
                     peak_color: crate::wave_gpu::pack(wave),
                     rms_color: crate::wave_gpu::pack(rms_col),
-                    source_len: frames,
+                    // Without a length, only the body and the title are drawn.
+                    source_len: if whole.is_some() { frames } else { 0.0 },
                     title_color: crate::wave_gpu::pack(title),
                     body_color: crate::wave_gpu::pack(body),
                     title_h: title_rect.height() * ppp,
                     radius: r as f32 * ppp,
                     amp: gain,
                 });
+                let first = list[list.len() - 1];
+                list.extend(parts.iter().filter(|_| !folded).map(|s| crate::wave_gpu::Instance {
+                    rect: [
+                        (s.x0 - canvas.left()) * ppp,
+                        first.rect[1] + first.title_h,
+                        (s.x1 - canvas.left()) * ppp,
+                        first.rect[3],
+                    ],
+                    start_sample: s.from as f32,
+                    samples_per_px: (s.step / ppp as f64) as f32,
+                    source_len: frames,
+                    body_color: 0,
+                    title_h: 0.0,
+                    radius: 0.0,
+                    ..first
+                }));
                 true
             }
             _ => false,
@@ -961,9 +978,47 @@ fn draw_clip(
     }
     let pp = painter.with_clip_rect(vis);
     if !on_gpu {
-        cpu_waveform(&pp, peaks, cr, band, vis, offset, frames_per_px, gain, wave, rms_col);
+        for s in &spans {
+            let part = Rect::from_x_y_ranges(s.x0..=s.x1, band.y_range());
+            let seen = part.intersect(vis);
+            if seen.width() > 0.0 {
+                cpu_waveform(&pp, peaks, part, band, seen, s.from, s.step, gain, wave, rms_col);
+            }
+        }
     }
     draw_fades(nova, &pp, c, cr, band);
+}
+
+/// Straight part of a waveform on the screen.
+struct WaveSpan {
+    x0: f32,
+    x1: f32,
+    /// Frame at `x0`, and frames per point.
+    from: f64,
+    step: f64,
+}
+
+/// The straight parts of a clip drawn in `cr` that `seen` shows. Those thinner than a point are
+/// left out.
+fn wave_spans(p: &Project, c: &Placement, cr: Rect, seen: Rect) -> Vec<WaveSpan> {
+    let per_tick = cr.width() as f64 / c.len.0.max(1) as f64;
+    let x = |t: Ticks| cr.left() + (t.0 as f64 * per_tick) as f32;
+    let all = edit::spans(p, c);
+    let alone = all.len() == 1;
+    let mut edge = cr.left();
+    let mut out = Vec::new();
+    for s in all {
+        let (x0, x1) = (edge, x(s.at + s.len));
+        if x1 - x0 < 1.0 && !alone {
+            continue;
+        }
+        edge = x1;
+        if alone || x1 > seen.left() && x0 < seen.right() {
+            let step = (s.to - s.from) / (s.len.0 as f64 * per_tick).max(1e-9);
+            out.push(WaveSpan { x0, x1, from: s.from + (x0 - x(s.at)) as f64 * step, step });
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -973,7 +1028,7 @@ pub(crate) fn cpu_waveform(
     cr: Rect,
     band: Rect,
     vis: Rect,
-    offset: i64,
+    offset: f64,
     frames_per_px: f64,
     gain: f32,
     wave: Color32,
@@ -994,7 +1049,7 @@ pub(crate) fn cpu_waveform(
     let mut rms_mesh = egui::Mesh::default();
     for col in 0..cols {
         let x = vis.left() + col as f32 / ppp;
-        let f0 = offset as f64 + (x - cr.left()) as f64 * frames_per_px;
+        let f0 = offset + (x - cr.left()) as f64 * frames_per_px;
         let f1 = f0 + frames_per_px / ppp as f64;
         if f1 < 0.0 || f0 >= peaks.frames as f64 {
             continue;

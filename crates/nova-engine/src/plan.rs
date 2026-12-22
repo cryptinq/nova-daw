@@ -11,9 +11,14 @@ use nova_core::project::{ClickDivision, Project};
 
 use crate::audio_data::AudioData;
 use crate::automation::{Curve, Curves};
-use crate::graph::{Chunk, GraphPlan, GraphState, HostedDevices, Segment, TrackEvents, Transport};
+use crate::clip::Place;
+use crate::graph::{CHUNK, Chunk, GraphPlan, GraphState, HostedDevices, Segment, TrackEvents, Transport};
 use crate::notes::NotePlan;
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
+use nova_dsp::analysis::Analysis;
+use nova_dsp::line::Turn;
+use nova_dsp::stretch::{At, Stretchers};
+use nova_dsp::voice::{Source, Voice};
 
 /// Click length: 40 ms.
 const CLICK_SECONDS: f64 = 0.040;
@@ -55,73 +60,28 @@ pub struct RenderPlan {
 /// One clip on the song timeline, in samples at the plan's rate.
 #[derive(Debug, Clone)]
 pub struct ClipEvent {
+    /// Its placement: what is kept while it plays follows it from one plan to the next.
+    pub key: u64,
     pub start: i64,
     pub end: i64,
-    /// Frame of `data` played at `start`.
-    pub src_start: i64,
     pub data: Arc<AudioData>,
     pub gain: f32,
     pub fade_in: i64,
     pub fade_out: i64,
     pub in_curve: f32,
     pub out_curve: f32,
-    /// Warped clips: (samples from `start`, frame of `data`), linear between points, first at
-    /// zero and last at the end. `src_start` is then unused.
-    pub path: Option<Arc<[(i64, f64)]>>,
-}
-
-/// Largest error allowed between the warp path and the exact position, in frames.
-const PATH_ERROR: f64 = 0.05;
-
-/// Reads a warped clip along the tempo map: straight between markers and tempo points, cut
-/// finer on tempo ramps.
-fn warp_path(
-    tempo: &TempoMap,
-    rate: u32,
-    pl: &Placement,
-    warp: &nova_core::warp::Warp,
-    k: f64,
-    (s0, s1): (i64, i64),
-) -> Arc<[(i64, f64)]> {
-    let frame = |s: i64| {
-        let q = tempo.quarters_at_seconds(s as f64 / rate as f64);
-        // Fractional ticks: whole ones would shake the position by a fortieth of a sample.
-        let t = q * nova_core::time::PPQ as f64 - (pl.start - warp.start).0 as f64;
-        let whole = Ticks(t.floor() as i64);
-        let (a, b) = (warp.map.frame_at(whole), warp.map.frame_at(whole + Ticks(1)));
-        (a + (b - a) * t.fract().abs()) * k
-    };
-    let mut cuts: Vec<i64> = warp
-        .map
-        .markers()
-        .iter()
-        .map(|m| pl.start - warp.start + m.at)
-        .chain(tempo.points.iter().map(|p| p.at))
-        .map(|t| tempo.sample_at(t, rate))
-        .filter(|&s| s > s0 && s < s1)
-        .collect();
-    cuts.extend([s0, s1]);
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut out = vec![(0, frame(s0))];
-    // Pieces still to check, nearest first.
-    let mut todo: Vec<(i64, i64)> = cuts.windows(2).rev().map(|w| (w[0], w[1])).collect();
-    while let Some((a, b)) = todo.pop() {
-        let (fa, fb) = (frame(a), frame(b));
-        let off = |s: i64| (fa + (fb - fa) * (s - a) as f64 / (b - a) as f64 - frame(s)).abs();
-        let quarter = (b - a) / 4;
-        if b - a > 64 && [1, 2, 3].iter().any(|i| off(a + i * quarter) > PATH_ERROR) {
-            let mid = a + (b - a) / 2;
-            todo.push((mid, b));
-            todo.push((a, mid));
-        } else {
-            out.push((b - s0, fb));
-        }
-    }
-    out.into()
+    pub voice: Voice,
 }
 
 impl ClipEvent {
+    fn source(&self) -> Source<'_> {
+        Source { left: self.data.channel(0), right: self.data.channel(1) }
+    }
+
+    fn at(&self, song: i64) -> At {
+        At { key: self.key, song, from: song - self.start }
+    }
+
     /// Fade gain at `i` samples from the clip start.
     pub fn envelope(&self, i: i64) -> f32 {
         let len = self.end - self.start;
@@ -150,56 +110,65 @@ pub fn warm_up() {
     LazyLock::force(&SINC);
 }
 
-/// Adds the clips (sorted, not overlapping) heard during `segments`, `share` being the envelope
-/// of their gain; `busy` tells where one plays.
+/// Adds the clips (sorted; neighbours may overlap) heard during `segments`, `share` being the
+/// envelope of their gain; `busy` tells where one plays.
 pub fn render_events(
     events: &[ClipEvent],
     share: Option<&Curve>,
     segments: &[Segment],
-    left: &mut [f32],
-    right: &mut [f32],
+    [left, right]: [&mut [f32]; 2],
     busy: &mut [bool],
+    stretchers: &mut Stretchers,
 ) {
     let sinc = &*SINC;
     let share = |s: i64| share.map_or(1.0, |c| c.value(s) as f32);
+    let mut buf = [[0.0f32; CHUNK]; 2];
     for seg in segments {
-        let (s0, s1) = (seg.song, seg.song + seg.n as i64);
-        let first = events.partition_point(|e| e.end <= s0);
-        for ev in &events[first..] {
-            if ev.start >= s1 {
-                break;
-            }
-            let (a, b) = (ev.start.max(s0), ev.end.min(s1));
-            let at = |s: i64| seg.offset + (s - s0) as usize;
-            busy[at(a)..at(b)].fill(true);
-            let (cl, cr) = (ev.data.channel(0), ev.data.channel(1));
-            if let Some(path) = &ev.path {
-                let mut k = path.partition_point(|p| p.0 <= a - ev.start).clamp(1, path.len() - 1);
-                for s in a..b {
-                    let i = s - ev.start;
-                    while k + 1 < path.len() && path[k].0 <= i {
-                        k += 1;
-                    }
-                    let ((i0, f0), (i1, f1)) = (path[k - 1], path[k]);
-                    let speed = (f1 - f0) / (i1 - i0) as f64;
-                    let pos = f0 + (i - i0) as f64 * speed;
-                    let g = ev.gain * share(s) * ev.envelope(i);
-                    let (l, r) = sinc.read_stereo(cl, cr, pos, speed);
-                    left[at(s)] += l * g;
-                    right[at(s)] += r * g;
+        let first = events.partition_point(|e| e.end <= seg.song);
+        for from in (0..seg.n).step_by(CHUNK) {
+            let (s0, offset) = (seg.song + from as i64, seg.offset + from);
+            let s1 = s0 + (seg.n - from).min(CHUNK) as i64;
+            for ev in events[first..].iter().take_while(|e| e.start < s1).filter(|e| e.end > s0) {
+                let (a, b) = (ev.start.max(s0), ev.end.min(s1));
+                let n = (b - a) as usize;
+                let [bl, br] = &mut buf;
+                ev.voice.render(sinc, &ev.source(), ev.at(a), stretchers, [&mut bl[..n], &mut br[..n]]);
+                let at = offset + (a - s0) as usize;
+                busy[at..at + n].fill(true);
+                for i in 0..n {
+                    let s = a + i as i64;
+                    let g = ev.gain * share(s) * ev.envelope(s - ev.start);
+                    left[at + i] += bl[i] * g;
+                    right[at + i] += br[i] * g;
                 }
-                continue;
             }
-            for s in a..b {
-                let i = s - ev.start;
-                let src = ev.src_start + i;
-                if src < 0 || src >= ev.data.frames as i64 {
-                    continue;
-                }
-                let g = ev.gain * share(s) * ev.envelope(i);
-                left[at(s)] += cl[src as usize] * g;
-                right[at(s)] += cr[src as usize] * g;
-            }
+        }
+    }
+}
+
+/// Gets the vocoders ready for the clips to come, while `n` samples up to `song` go by. `cycle`:
+/// where the song loops.
+pub fn prepare_events(
+    events: &[ClipEvent],
+    (song, n): (i64, usize),
+    cycle: Option<(i64, i64)>,
+    stretchers: &mut Stretchers,
+) {
+    let notice = stretchers.notice();
+    let mut prepare = |ev: &ClipEvent, at: i64| {
+        if let Voice::Stretch(s) = &ev.voice {
+            stretchers.prepare(s, &ev.source(), ev.at(at), n);
+        }
+    };
+    let coming = events.partition_point(|e| e.start < song);
+    let before = cycle.map_or(i64::MAX, |c| if song <= c.1 { c.1 } else { i64::MAX });
+    if let Some(e) = events.get(coming).filter(|e| e.start < before.min(song + notice)) {
+        prepare(e, e.start);
+    }
+    if let Some((a, b)) = cycle.filter(|c| song <= c.1 && song + notice > c.1) {
+        let k = events.partition_point(|e| e.end <= a);
+        if let Some(e) = events.get(k).filter(|e| e.start < b) {
+            prepare(e, e.start.max(a));
         }
     }
 }
@@ -209,6 +178,8 @@ pub fn render_events(
 pub struct Library {
     pub rate: u32,
     pub files: HashMap<AssetId, Arc<AudioData>>,
+    /// Their transients and pitch, in the frames of the original files.
+    pub analysis: HashMap<AssetId, Arc<Analysis>>,
     /// Loaded plug-ins.
     pub hosted: HostedDevices,
     /// Values of the parameters that clips modulate, where the document does not hold them.
@@ -271,7 +242,8 @@ fn clip_event(
     }
     let (asset, offset) = pl.clip.audio()?;
     let data = library.files.get(&asset)?.clone();
-    let file_rate = project.assets.get(&asset)?.rate;
+    let file = project.assets.get(&asset)?;
+    let file_rate = file.rate;
     let start = tempo.sample_at(pl.start, rate);
     let end = tempo.sample_at(pl.end(), rate);
     if end <= start {
@@ -286,23 +258,24 @@ fn clip_event(
     let fade_in = fade(tempo.sample_at(pl.start + f.fade_in, rate) - start, first);
     let fade_out = fade(end - tempo.sample_at(pl.end() - f.fade_out, rate), last);
     let before = first.map_or(0, |j| j.0);
-    let (start, end, src_start) = (start - before, end + last.map_or(0, |j| j.1), src_start - before);
+    let turn = Turn::Fixed(pl.clip.pitch.ratio());
+    let src_start = src_start - (before as f64 * pl.clip.speed()).round() as i64;
+    let (start, end) = (start - before, end + last.map_or(0, |j| j.1));
     let len = end - start;
+    let place = Place { tempo, rate, pl, k: rate as f64 / file_rate as f64, start, end };
+    let sounds = library.analysis.get(&asset).map(|a| &**a);
+    let voice = place.voice(&pl.clip, src_start, &data, sounds, (file_rate, file.frames), turn);
     Some(ClipEvent {
+        key: pl.id.0,
         start,
         end,
-        src_start,
+        voice,
         data,
         gain: pl.clip.gain(),
         fade_in: fade_in.min(len),
         fade_out: fade_out.min(len),
         in_curve: f.in_curve,
         out_curve: f.out_curve,
-        path: pl
-            .clip
-            .warp
-            .as_ref()
-            .map(|w| warp_path(tempo, rate, pl, w, rate as f64 / file_rate as f64, (start, end))),
     })
 }
 
@@ -327,9 +300,11 @@ fn crossfade(p: &Project, tempo: &TempoMap, rate: u32, l: &Placement, r: &Placem
     }
     let speed = |id: AssetId| p.assets.get(&id).map(|a| (a.frames as f64, f64::from(a.rate) / f64::from(rate)));
     let ((frames, k), (_, kr)) = (speed(al)?, speed(ar)?);
-    let end = nova_core::edit::frame_at(p, l, l.end());
+    // The very end of a loop is its start again.
+    let end = nova_core::edit::frame_at(p, l, l.end() - Ticks(1));
     let start = nova_core::edit::frame_at(p, r, r.start);
     // A warped clip may read at another speed; the sinc reads silence past the ends.
+    let (k, kr) = (k * l.clip.speed(), kr * r.clip.speed());
     let there = end + after as f64 * k <= frames + 1.0 && start - before as f64 * kr >= -1.0;
     there.then_some((before, after))
 }
