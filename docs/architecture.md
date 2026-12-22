@@ -8,7 +8,7 @@ Ce jeu de versions se résout et compile d'un bloc avec Rust 1.97 sous Ubuntu 24
 |---|---|---|
 | Interface | `eframe` 0.38, `egui_extras` 0.38, `egui-phosphor` 0.15 | Rendu `wgpu`. Utilise le `wgpu` réexporté par `eframe` (version 30), sans ajouter `wgpu` 31 |
 | Captures d'interface | `egui_kittest` 0.38 (`wgpu`, `snapshot`) | Marche sans écran ni GPU avec le paquet `mesa-vulkan-drivers` |
-| Audio | `cpal` 0.18 | WASAPI, CoreAudio, ALSA. Options `asio`, `jack`, `pipewire`, `realtime-dbus`. L'entrée et la sortie sont deux flux séparés, à relier par un anneau |
+| Audio | `cpal` 0.18 | WASAPI, CoreAudio, ALSA. Options `asio`, `jack`, `pipewire`, `realtime-dbus`. L'entrée et la sortie sont deux flux séparés, à relier par un anneau d'une période de réserve. Sous Linux, `jack` via PipeWire : `pipewire` exige libpipewire ≥ 0.3.53 (voir `decisions/0003`) |
 | MIDI | `midir` 0.11, `midly` 0.5 | Ports et fichiers `.mid` |
 | Décodage | `symphonia` 0.6 | `mp3`, `aac`, `isomp4`, `alac` et `aiff` ne sont pas dans les options par défaut |
 | WAV, conversion, FFT | `hound` 3.5, `rubato` 5, `realfft` 3.5 | |

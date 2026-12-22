@@ -11,6 +11,7 @@
 //!
 //! Run under PipeWire with a fixed quantum, e.g.
 //! `PIPEWIRE_QUANTUM=128/48000 pw-jack cargo run --release -- thru --seconds 600 --tone`.
+//! Add `--mute-input` to hear only the tone (the input still flows through the ring).
 
 use std::process::Command;
 use std::sync::Arc;
@@ -51,17 +52,19 @@ struct Args {
     mode: String,
     seconds: u64,
     tone: bool,
+    mute_input: bool,
     prefill: u64,
 }
 
 fn parse_args() -> Args {
     let mut it = std::env::args().skip(1);
     let mode = it.next().unwrap_or_else(|| "loopback".into());
-    let mut args = Args { mode, seconds: 10, tone: false, prefill: 1 };
+    let mut args = Args { mode, seconds: 10, tone: false, mute_input: false, prefill: 1 };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--seconds" => args.seconds = it.next().and_then(|s| s.parse().ok()).expect("--seconds N"),
             "--tone" => args.tone = true,
+            "--mute-input" => args.mute_input = true,
             "--prefill" => args.prefill = it.next().and_then(|s| s.parse().ok()).expect("--prefill N"),
             other => panic!("unknown argument {other}"),
         }
@@ -159,6 +162,7 @@ fn main() {
     let mut phase = 0.0f32;
     let mut last_cb: Option<Instant> = None;
     let tone = args.tone;
+    let mute_input = args.mute_input;
     let prefill_frames = period.max(64) as u64 * args.prefill;
     let impulse_every = rate as u64 / 2;
     let out_stream = output
@@ -208,7 +212,8 @@ fn main() {
                         s.max_fill.fetch_max(fill, Relaxed);
                         let avail = cons.slots().min(data.len());
                         for (i, v) in data.iter_mut().enumerate() {
-                            *v = if i < avail { cons.pop().unwrap_or(0.0) } else { 0.0 };
+                            let x = if i < avail { cons.pop().unwrap_or(0.0) } else { 0.0 };
+                            *v = if mute_input { 0.0 } else { x };
                         }
                         if avail < data.len() {
                             s.ring_underrun_frames.fetch_add(((data.len() - avail) / CHANNELS as usize) as u64, Relaxed);

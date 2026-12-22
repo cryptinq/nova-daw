@@ -4,7 +4,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 
 | Phase | Contenu | État |
 |---|---|---|
-| 0 | Socle et preuves de risque | à faire |
+| 0 | Socle et preuves de risque | presque finie : reste le test d'écoute de 10 min (à la main) |
 | 1 | Moteur, transport, rendu hors ligne | à faire |
 | 2 | Arrangement et clips audio | à faire |
 | 3 | Mixer, routing, compensation de latence | à faire |
@@ -28,6 +28,15 @@ Une phase est finie quand tous ses critères sont vérifiés par un test automat
 1. `spikes/plugins` : scan dans un processus séparé, chargement, traitement, ouverture d'un éditeur pendant que le son tourne.
 2. `spikes/canvas` : 50 pistes × 60 clips avec formes d'onde, zoom et défilement au trackpad, PNG généré sans écran.
 3. `spikes/audio` : entrée vers sortie en temps réel, latence aller-retour mesurée.
+
+État au 22/12/2026 (dernier commit : voir `git log`) :
+
+- Workspace, `cargo xtask check`, CI sur trois systèmes, bancs de plugins et captures sous Ubuntu 24.04 : faits.
+- Plugins (`decisions/0004`) : VST3 41/43 aux contrôles de l'hôte, VST2 39/39, éditeur ouvert 20 fois pendant le traitement sans bloc manqué.
+- Canevas (`decisions/0002`) : p95 1,73 ms par image pour 6 ms de budget.
+- Audio (`decisions/0003`) : backend JACK via PipeWire, latence estimée 8 ms à 128 échantillons sans câble, 10 min de boucle sans retard de callback hors compilation lourde.
+- Reste : dix minutes d'écoute à 128 échantillons sur ta machine.
+- Reporté en phase 1 : nom de client et taille de bloc JACK dans `cpal`, `mlockall`, affichage de la taille de bloc réelle. Reporté en phase 4 : coupure d'un plugin qui sort des NaN, notes MIDI dans le banc VST2.
 
 Critères :
 
