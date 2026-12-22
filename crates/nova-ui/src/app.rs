@@ -9,6 +9,7 @@ use egui::{Align, Layout, Ui};
 use nova_core::history::History;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
+use nova_engine::capture::Entry;
 use nova_engine::live::LiveEvent;
 use nova_engine::plan::{Compiler, PlanUpdate, RenderOptions, RenderPlan};
 use nova_engine::realtime::Command;
@@ -44,6 +45,8 @@ pub trait AudioPort {
     /// Names of the ports, by the numbers the engine knows them by.
     fn midi_names(&self) -> Arc<[String]>;
     fn want_midi(&mut self, wanted: &Wanted);
+    /// Next entry of the log of what was played.
+    fn next_logged(&mut self) -> Option<Entry>;
 }
 
 /// The user's audio choices. `None` is the system default.
@@ -131,6 +134,7 @@ pub struct Nova {
     pub clip_view: crate::clip_view::ClipViewState,
     pub notes: crate::note_editor::NoteEditor,
     pub live: crate::live::Live,
+    pub recorder: crate::record::Recorder,
     pub mixer: crate::strip::MixerView,
     pub device_view: crate::device_view::DeviceViewState,
     pub plugins: crate::plugins::PluginHost,
@@ -144,6 +148,7 @@ pub struct Nova {
     sent_media: u64,
     sent_rack: u64,
     sent_ports: Arc<[String]>,
+    sent_take: Option<u64>,
     styled: bool,
     /// History revision at the last save.
     pub saved_revision: u64,
@@ -165,6 +170,7 @@ impl Nova {
             clip_view: crate::clip_view::ClipViewState::default(),
             notes: Default::default(),
             live: Default::default(),
+            recorder: Default::default(),
             mixer: Default::default(),
             device_view: Default::default(),
             plugins: Default::default(),
@@ -178,6 +184,7 @@ impl Nova {
             sent_media: 0,
             sent_rack: 0,
             sent_ports: Default::default(),
+            sent_take: None,
             styled: false,
             saved_revision: 0,
         }
@@ -212,6 +219,7 @@ impl Nova {
 
     /// The device was reopened with a new engine, which knows nothing of the last plans.
     pub fn engine_replaced(&mut self) {
+        crate::record::engine_replaced(self);
         self.compiler.engine_replaced();
         self.sent_revision = None;
     }
@@ -230,6 +238,7 @@ impl Nova {
             && self.sent_rack == self.plugins.rack.version()
             && self.sent_options == opts
             && self.sent_ports == ports
+            && self.sent_take == self.recorder.version()
         {
             return;
         }
@@ -239,7 +248,9 @@ impl Nova {
         let mut library = self.media.library().clone();
         library.hosted = self.plugins.rack.hosted().clone();
         library.ports = ports.clone();
-        let update = self.compiler.compile(self.history.project(), rate, &library, opts);
+        let take = self.recorder.version();
+        let project = self.recorder.preview().map_or(self.history.project(), |p| p);
+        let update = self.compiler.compile(project, rate, &library, opts);
         if self.audio.send(Command::Plan(update.clone())) || self.audio.device().is_none() {
             self.compiler.sent(&update);
             self.sent_revision = Some(self.history.revision());
@@ -248,6 +259,7 @@ impl Nova {
             self.sent_rack = self.plugins.rack.version();
             self.sent_options = opts;
             self.sent_ports = ports;
+            self.sent_take = take;
         }
     }
 
@@ -261,8 +273,11 @@ impl Nova {
         let _ = now;
         match action {
             Action::PlayStop => {
-                let cmd = if self.status.playing { Command::Stop } else { Command::Play(self.view.insert) };
-                self.audio.send(cmd);
+                if self.status.playing {
+                    self.audio.send(Command::Stop);
+                } else {
+                    crate::record::play(self, self.view.insert, self.status.recording);
+                }
             }
             Action::Continue => {
                 let cmd = if self.status.playing { Command::Stop } else { Command::Resume };
@@ -314,6 +329,9 @@ impl Nova {
                 (self.device_view.open, self.clip_view.open) = (device, !device);
                 self.view.focus = if device { Context::Device } else { Context::Clip };
             }
+            Action::Record => crate::record::toggle(self, false),
+            Action::RecordOther => crate::record::toggle(self, true),
+            Action::CaptureMidi => crate::record::capture(self),
             Action::ComputerKeyboard => crate::live::toggle_keyboard(self),
             Action::PluginWindows => self.plugins.toggle_all_windows(),
             Action::ToggleMixer => self.mixer.open = !self.mixer.open,
@@ -359,6 +377,7 @@ impl Nova {
         }
         self.audio.collect();
         self.status = self.audio.status();
+        crate::record::update(self);
         crate::plugins::update(self, &ctx);
         self.arrange.start_frame();
         crate::strip::update(self, ctx.input(|i| i.stable_dt));

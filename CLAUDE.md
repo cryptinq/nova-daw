@@ -58,6 +58,8 @@ Chapitres utiles : `arrangement-view`, `tracks`, `clip-view`, `audio-clips-tempo
 - `cargo run --release -p nova-cli -- render projet.nova sortie.wav`
 - `cargo run --release -p nova-cli -- plugins --smoke`
 
+Sous Linux, toute commande `cargo` lourde (compilation, tests, bancs) passe par `tools/contained cargo …`. Elle tourne alors dans son propre cgroup, plafonné à 8 Go. Sinon, `systemd-oomd` tue le terminal avec elle quand la mémoire manque. `cargo xtask` le fait déjà.
+
 ## Règles non négociables
 
 1. Thread audio : aucune allocation ni libération, aucun verrou bloquant, aucun appel système, aucun log, aucun panic. En debug, `assert_no_alloc` entoure le callback.

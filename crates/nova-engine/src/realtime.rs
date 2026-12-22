@@ -7,12 +7,15 @@ use std::time::{Duration, Instant};
 
 use nova_core::time::Ticks;
 
+use crate::capture::Entry;
 use crate::live::{LiveEvent, OutEvent};
 use crate::plan::PlanUpdate;
 use crate::render::{Renderer, Status};
 
 const QUEUE: usize = 256;
 const MIDI_QUEUE: usize = 4_096;
+/// Minutes of playing: a hidden window reads nothing.
+const LOG_QUEUE: usize = 65_536;
 
 #[derive(Debug)]
 pub enum Command {
@@ -28,6 +31,27 @@ pub enum Command {
     },
     /// Repeats a range instead of the loop, until `None`.
     Slice(Option<(Ticks, Ticks)>),
+    /// Counts this long before the song starts; follows [`Command::Play`].
+    CountIn(Ticks),
+    Record(bool),
+}
+
+impl Command {
+    /// Does what it says. Returns the plan that is no longer used.
+    pub fn run(self, r: &mut Renderer) -> Option<PlanUpdate> {
+        match self {
+            Command::Plan(p) => return Some(r.set_plan(p)),
+            Command::Play(t) => r.play(t),
+            Command::Resume => r.resume(),
+            Command::Stop => r.stop(),
+            Command::Locate(t) => r.locate(t),
+            Command::Jump { at, to } => r.jump(at, to),
+            Command::Slice(s) => r.set_slice(s),
+            Command::CountIn(t) => r.count_in(t),
+            Command::Record(on) => r.record(on),
+        }
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -38,6 +62,7 @@ pub struct AudioEngine {
     status: triple_buffer::Input<Status>,
     live: rtrb::Consumer<LiveEvent>,
     midi_out: rtrb::Producer<OutEvent>,
+    log: rtrb::Producer<Entry>,
     /// Time between the start of a callback and its first sample being heard.
     pub output_latency: Duration,
 }
@@ -46,6 +71,7 @@ pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
     retired: rtrb::Consumer<PlanUpdate>,
     status: triple_buffer::Output<Status>,
+    log: rtrb::Consumer<Entry>,
     /// For whoever reads the MIDI ports.
     midi: Option<(rtrb::Producer<LiveEvent>, rtrb::Consumer<OutEvent>)>,
 }
@@ -62,6 +88,7 @@ pub fn engine(plan: PlanUpdate) -> (AudioEngine, EngineHandle) {
     let (rp, rc) = rtrb::RingBuffer::new(QUEUE);
     let (lp, lc) = rtrb::RingBuffer::new(MIDI_QUEUE);
     let (op, oc) = rtrb::RingBuffer::new(MIDI_QUEUE);
+    let (gp, gc) = rtrb::RingBuffer::new(LOG_QUEUE);
     let (si, so) = triple_buffer::triple_buffer(&Status::default());
     (
         AudioEngine {
@@ -71,9 +98,10 @@ pub fn engine(plan: PlanUpdate) -> (AudioEngine, EngineHandle) {
             status: si,
             live: lc,
             midi_out: op,
+            log: gp,
             output_latency: Duration::ZERO,
         },
-        EngineHandle { commands: cp, retired: rc, status: so, midi: Some((lp, oc)) },
+        EngineHandle { commands: cp, retired: rc, status: so, log: gc, midi: Some((lp, oc)) },
     )
 }
 
@@ -81,28 +109,20 @@ impl AudioEngine {
     /// The audio callback body. No allocation, no lock, no free.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
         let now = Instant::now();
+        let frames = out.len() / channels.max(1);
+        let rate = f64::from(self.renderer.plan().rate);
+        self.renderer.lag = frames as i64 + (self.output_latency.as_secs_f64() * rate).round() as i64;
         while let Ok(cmd) = self.commands.peek() {
             // A plan is only taken when the old one can be handed back.
             if matches!(cmd, Command::Plan(_)) && self.retired.is_full() {
                 break;
             }
             let Ok(cmd) = self.commands.pop() else { break };
-            match cmd {
-                Command::Plan(p) => {
-                    let old = self.renderer.set_plan(p);
-                    // Cannot fail: checked above.
-                    let _ = self.retired.push(old);
-                }
-                Command::Play(t) => self.renderer.play(t),
-                Command::Resume => self.renderer.resume(),
-                Command::Stop => self.renderer.stop(),
-                Command::Locate(t) => self.renderer.locate(t),
-                Command::Jump { at, to } => self.renderer.jump(at, to),
-                Command::Slice(r) => self.renderer.set_slice(r),
+            if let Some(old) = cmd.run(&mut self.renderer) {
+                // Cannot fail: checked above.
+                let _ = self.retired.push(old);
             }
         }
-        let frames = out.len() / channels.max(1);
-        let rate = f64::from(self.renderer.plan().rate);
         while self.renderer.can_play()
             && let Ok(e) = self.live.pop()
         {
@@ -112,6 +132,8 @@ impl AudioEngine {
             self.renderer.play_live(frame.min(frames.saturating_sub(1)), e);
         }
         self.renderer.process(out, channels);
+        let log = &mut self.log;
+        self.renderer.drain_log(|e| log.push(e).is_ok());
         let late = self.renderer.plan().graph.latency;
         for e in self.renderer.sent() {
             let at = now + self.output_latency + Duration::from_secs_f64((e.frame + late) as f64 / rate);
@@ -151,6 +173,11 @@ impl EngineHandle {
     /// Latest status from the audio thread.
     pub fn status(&mut self) -> Status {
         *self.status.read()
+    }
+
+    /// Next entry of the log of what was played.
+    pub fn next_logged(&mut self) -> Option<Entry> {
+        self.log.pop().ok()
     }
 
     /// Frees the plans the audio thread has handed back. Call once per frame.

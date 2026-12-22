@@ -637,6 +637,9 @@ struct NodeState {
     /// The notes of the track: those of its clips, then those that come in.
     player: NotePlayer,
     keys: HeldKeys<Source>,
+    /// Keys that reach the track, heard or not, and what is held of them.
+    logged: Vec<MidiEvent>,
+    taken: HeldKeys<Source>,
     /// What other tracks hold on the instrument.
     fed: HeldKeys<TrackId>,
     late_notes: NoteDelay,
@@ -726,6 +729,10 @@ pub struct Chunk {
     pub playing: bool,
     /// Song position of the first sample.
     pub song: i64,
+    /// Part of the song being recorded. Segments do not cross its ends.
+    pub recorded: Option<(i64, i64)>,
+    /// Clips of the armed tracks are replaced, not added to.
+    pub replace: bool,
 }
 
 impl Chunk {
@@ -733,6 +740,11 @@ impl Chunk {
     pub fn song_at(&self, offset: usize) -> Option<i64> {
         let s = self.segments().iter().find(|s| (s.offset..s.offset + s.n).contains(&offset))?;
         self.playing.then_some(s.song + (offset - s.offset) as i64)
+    }
+
+    /// Whether a sample of the song is being recorded.
+    pub fn records(&self, song: i64) -> bool {
+        self.recorded.is_some_and(|(a, b)| (a..b).contains(&song))
     }
 
     pub fn segments(&self) -> &[Segment] {
@@ -772,6 +784,8 @@ impl GraphState {
                 mean_square: [0.0; 2],
                 player: NotePlayer::default(),
                 keys: HeldKeys::default(),
+                logged: Vec::with_capacity(MAX_EVENTS + SPARE),
+                taken: HeldKeys::default(),
                 fed: HeldKeys::default(),
                 late_notes: NoteDelay::default(),
             })
@@ -836,6 +850,7 @@ impl GraphState {
             s.mean_square = o.mean_square;
             std::mem::swap(&mut s.player, &mut o.player);
             std::mem::swap(&mut s.keys, &mut o.keys);
+            std::mem::swap(&mut s.taken, &mut o.taken);
             std::mem::swap(&mut s.fed, &mut o.fed);
             std::mem::swap(&mut s.late_notes, &mut o.late_notes);
         }
@@ -885,7 +900,8 @@ impl GraphState {
         }
         // The track's own clips, late by as much as its inputs.
         s.busy[..n].fill(false);
-        s.player.play(&np.notes, chunk, np.clips_on, plan.chase);
+        let kept = |song: i64| np.clips_on && !(np.arm && chunk.replace && chunk.records(song));
+        s.player.play(&np.notes, chunk, kept, plan.chase);
         self.live_notes(np, chunk, s);
         let started = s.player.events.iter().filter_map(|e| match e.message {
             Message::On { velocity, .. } => Some(velocity),
@@ -1004,11 +1020,26 @@ impl GraphState {
 
     /// Adds to the notes of the track those it hears from outside.
     fn live_notes(&self, np: &NodePlan, chunk: &Chunk, s: &mut NodeState) {
-        let NodeState { keys, player, .. } = s;
+        let NodeState { keys, player, logged, taken, .. } = s;
+        logged.clear();
+        // What the track takes in, heard or not, for recording and Capture MIDI.
+        let captures = np.arm || np.monitor == Monitor::In;
+        let mut log = |from: Source, offset: usize, channel: u8, message: Message, open: bool| {
+            if is_panic(message) {
+                let gone = |f, c| f == from && c == channel;
+                taken.release(gone, |_, channel, message| {
+                    insert(logged, MidiEvent { offset, channel, message });
+                });
+            } else if matches!(message, Message::On { .. } | Message::Off { .. })
+                && taken.pass(from, channel, message, captures && open)
+            {
+                insert(logged, MidiEvent { offset, channel, message });
+            }
+        };
         let events = &mut player.events;
         let monitored = |offset: usize| match np.monitor {
             Monitor::In => true,
-            Monitor::Auto => np.arm && !chunk.song_at(offset).is_some_and(|t| np.notes.busy(t)),
+            Monitor::Auto => np.arm && chunk.song_at(offset).is_none_or(|t| chunk.records(t) || !np.notes.busy(t)),
             Monitor::Off => false,
         };
         let mut take = |from: Source, offset: usize, channel: u8, message: Message, open: bool| {
@@ -1032,6 +1063,10 @@ impl GraphState {
                     from => listens(from, e.channel, *offset),
                 };
                 take(e.from, *offset, e.channel, e.message, open);
+                if !matches!(e.from, Source::Preview(_)) {
+                    let taken = np.listen.hears(e.from) && np.channel.is_none_or(|c| c == e.channel);
+                    log(e.from, *offset, e.channel, e.message, taken);
+                }
             }
         }
         for e in np.edges.iter().filter(|e| e.kind == EdgeKind::Notes) {
@@ -1039,8 +1074,9 @@ impl GraphState {
             let from = Source::Track(e.src_id);
             for x in &src.player.events {
                 // A track that sends its output here is heard whatever the input menu says.
-                let open = e.gain > 0.0 && np.channel.is_none_or(|c| c == x.channel) && monitored(x.offset);
-                take(from, x.offset, x.channel, x.message, open);
+                let open = e.gain > 0.0 && np.channel.is_none_or(|c| c == x.channel);
+                take(from, x.offset, x.channel, x.message, open && monitored(x.offset));
+                log(from, x.offset, x.channel, x.message, open);
             }
         }
         let given = |id: TrackId| np.edges.iter().any(|e| e.kind == EdgeKind::Notes && e.src_id == id && e.gain > 0.0);
@@ -1073,6 +1109,14 @@ impl GraphState {
             live.clear();
             let room = live.capacity();
             live.extend(events.take(room));
+        }
+    }
+
+    /// Keys the tracks took in during the last chunk.
+    pub fn logged(&self, plan: &GraphPlan, mut f: impl FnMut(TrackId, &MidiEvent)) {
+        for (np, s) in plan.nodes.iter().zip(&self.nodes) {
+            let Ok(s) = s.try_read() else { continue };
+            s.logged.iter().for_each(|e| f(np.id, e));
         }
     }
 

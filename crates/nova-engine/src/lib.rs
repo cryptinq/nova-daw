@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio_data;
+pub mod capture;
 pub mod graph;
 pub mod live;
 pub mod notes;

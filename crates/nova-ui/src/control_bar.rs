@@ -2,7 +2,7 @@
 
 use egui::{Align, Layout, Ui};
 use egui_phosphor::regular as icon;
-use nova_core::project::{ClickDivision, Project, TickRange};
+use nova_core::project::{ClickDivision, CountIn, Project, RecordQuantization, TickRange};
 use nova_core::time::{MAX_BPM, MIN_BPM, Meter, Signature, Ticks};
 
 use crate::app::Nova;
@@ -12,6 +12,7 @@ use crate::theme::{self, Theme};
 use crate::widgets::{NumField, NumOutput, icon_button, stereo_meter, toggle};
 
 const DENOMINATORS: [u8; 5] = [1, 2, 4, 8, 16];
+const COUNT_INS: [u8; 3] = [1, 2, 4];
 const DIVISIONS: [u8; 5] = [1, 2, 4, 8, 16];
 /// Taps further apart than this start a new count.
 const TAP_RESET_SECONDS: f64 = 2.0;
@@ -180,6 +181,16 @@ fn metronome(nova: &mut Nova, ui: &mut Ui) {
             nova.history.edit(s::UNDO_METRONOME, |p| p.metronome.division = choice);
         }
         ui.separator();
+        ui.label(egui::RichText::new(s::COUNT_IN).color(th.text2));
+        let mut count = m.count_in;
+        ui.radio_value(&mut count, CountIn::None, s::COUNT_IN_NONE);
+        for n in COUNT_INS {
+            ui.radio_value(&mut count, CountIn::Bars(n), s::bars(n));
+        }
+        if count != m.count_in {
+            nova.history.edit(s::UNDO_METRONOME, |p| p.metronome.count_in = count);
+        }
+        ui.separator();
         let mut only = m.only_while_recording;
         if ui.checkbox(&mut only, s::ONLY_WHILE_RECORDING).changed() {
             nova.history.edit(s::UNDO_METRONOME, |p| p.metronome.only_while_recording = only);
@@ -223,15 +234,30 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let meter = nova.project().meter.clone();
     let labels = [s::POSITION_BAR, s::POSITION_BEAT, s::POSITION_SIXTEENTH];
-    let (new, _, _) = position_fields(ui, &meter, nova.shown_position(), labels, true);
-    if let Some(t) = new {
-        nova.locate(t);
+    match nova.status.count_in {
+        // Bars left, from -2.1.1 for two of them, then the start.
+        Some(left) => {
+            let sig = meter.signature_at(nova.shown_position());
+            let bar = sig.bar_len().0;
+            let bars = (left.0 + bar - 1) / bar;
+            let [_, beat, six] = length_parts(Ticks(bars * bar - left.0), sig);
+            for (label, v, chars) in [(labels[0], -bars, 4), (labels[1], beat + 1, 2), (labels[2], six + 1, 2)] {
+                let v = v as f64;
+                NumField::new(label, v, v, v).chars(chars).color(Some(th.solo)).enabled(false).show(ui);
+            }
+        }
+        None => {
+            let (new, _, _) = position_fields(ui, &meter, nova.shown_position(), labels, true);
+            if let Some(t) = new {
+                nova.locate(t);
+            }
+        }
     }
     ui.add_space(theme::GRID);
     let playing = nova.status.playing;
     let play_tip = tip(nova, s::PLAY, Action::PlayStop);
     if icon_button(ui, icon::PLAY, s::PLAY, playing.then_some(th.play), &play_tip).clicked() {
-        nova.audio.send(nova_engine::realtime::Command::Play(nova.view.insert));
+        crate::record::play(nova, nova.view.insert, nova.status.recording);
     }
     let stop_tip = tip(nova, s::STOP, Action::BackToStart);
     let r = icon_button(ui, icon::STOP, s::STOP, None, &stop_tip);
@@ -240,6 +266,42 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
     } else if r.clicked() {
         nova.audio.send(nova_engine::realtime::Command::Stop);
     }
+    let on = nova.status.recording;
+    let rec_tip = tip(nova, s::RECORD_TIP, Action::Record);
+    let r = icon_button(ui, icon::RECORD, s::RECORD, on.then_some(th.rec), &rec_tip);
+    if r.clicked() {
+        let shift = ui.input(|i| i.modifiers.shift);
+        nova.act(if shift { Action::RecordOther } else { Action::Record }, 0.0);
+    }
+    record_options(nova, ui);
+    let overdub = nova.project().overdub;
+    if toggle(ui, overdub, icon::PLUS, s::OVERDUB, th.rec, s::OVERDUB).clicked() {
+        nova.history.edit(s::UNDO_OVERDUB, |p| p.overdub = !overdub);
+    }
+    let capture = tip(nova, s::CAPTURE_TIP, Action::CaptureMidi);
+    if icon_button(ui, icon::CORNERS_OUT, s::CAPTURE_MIDI, None, &capture).clicked() {
+        nova.act(Action::CaptureMidi, 0.0);
+    }
+}
+
+fn record_options(nova: &mut Nova, ui: &mut Ui) {
+    let th = Theme::current(ui.ctx());
+    let r = icon_button(ui, icon::CARET_DOWN, s::RECORD_OPTIONS, None, s::RECORD_OPTIONS);
+    egui::Popup::menu(&r).show(|ui| {
+        ui.checkbox(&mut nova.recorder.starts_playback, s::START_WITH_RECORD);
+        ui.separator();
+        ui.label(egui::RichText::new(s::RECORD_QUANTIZATION).color(th.text2));
+        let now = nova.project().record_quantization;
+        // It cannot change during a take.
+        ui.add_enabled_ui(!nova.status.recording, |ui| {
+            for q in RecordQuantization::ALL {
+                if ui.radio(q == now, s::record_quantization(q)).clicked() {
+                    nova.history.edit(s::RECORD_QUANTIZATION, |p| p.record_quantization = q);
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 pub(crate) fn length_parts(len: Ticks, sig: Signature) -> [i64; 3] {
@@ -306,9 +368,14 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
         nova.history.edit(s::UNDO_PUNCH, |p| p.punch_out = !p.punch_out);
     }
     separator(ui);
-    if let Some(scale) = crate::note_tools::scale_fields(ui, p.scale, s::SONG_SCALE) {
-        nova.history.edit(s::UNDO_SCALE, |p| p.scale = scale);
-    }
+    // The fields are in a menu: the bar has no room for them.
+    let text = format!("{} {}", s::pitch_class(p.scale.root), p.scale.name());
+    let text = if p.scale.on { &text } else { s::SCALE };
+    crate::widgets::menu_button(ui, text, s::SONG_SCALE, 20.0 * theme::GRID, |ui| {
+        if let Some(scale) = crate::note_tools::scale_fields(ui, p.scale, s::SONG_SCALE) {
+            nova.history.edit(s::UNDO_SCALE, |p| p.scale = scale);
+        }
+    });
     separator(ui);
     let keys = tip(nova, s::COMPUTER_KEYBOARD, Action::ComputerKeyboard);
     if toggle(ui, nova.live.keyboard, icon::PIANO_KEYS, s::COMPUTER_KEYBOARD, th.accent, &keys).clicked() {

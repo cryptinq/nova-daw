@@ -50,6 +50,10 @@ pub enum Action {
     PluginWindows,
     /// The computer keyboard plays notes.
     ComputerKeyboard,
+    Record,
+    /// Records without starting playback, or the opposite.
+    RecordOther,
+    CaptureMidi,
     ToggleMixer,
     MixerIo,
     MixerSends,
@@ -210,6 +214,9 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Continue, SHIFT, Key::Space),
         bind(Action::Metronome, NONE, Key::O),
         bind(Action::ComputerKeyboard, NONE, Key::M),
+        bind(Action::Record, NONE, Key::F9),
+        bind(Action::RecordOther, SHIFT, Key::F9),
+        bind(Action::CaptureMidi, CMD_SHIFT, Key::C),
         bind(Action::Undo, CMD, Key::Z),
         bind(Action::Settings, CMD, Key::Comma),
         // On a Mac keyboard, Fn+Left sends Home.

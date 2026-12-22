@@ -119,6 +119,23 @@ impl Quantization {
     }
 }
 
+/// "Record Quantization": a grid, straight, with triplets, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RecordQuantization {
+    #[default]
+    None,
+    Straight(u8),
+    Triplet(u8),
+    Both(u8),
+}
+
+impl RecordQuantization {
+    pub const ALL: [RecordQuantization; 9] = {
+        use RecordQuantization::*;
+        [None, Straight(4), Straight(8), Triplet(8), Both(8), Straight(16), Triplet(16), Both(16), Straight(32)]
+    };
+}
+
 /// A named position in the song.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Locator {
@@ -170,12 +187,24 @@ pub struct Project {
     /// Taken by new MIDI clips.
     #[serde(default)]
     pub scale: crate::scale::Scale,
+    /// "MIDI Arrangement Overdub": recording adds to the clips instead of replacing them.
+    #[serde(default)]
+    pub overdub: bool,
+    /// Applied to what was just recorded.
+    #[serde(default)]
+    pub record_quantization: RecordQuantization,
     /// Next free id for tracks, placements and assets.
     #[serde(default)]
     pub next_id: u64,
 }
 
 impl Project {
+    /// Where recording starts and ends, when punched.
+    pub fn punch_range(&self) -> (Option<Ticks>, Option<Ticks>) {
+        let b = self.loop_brace;
+        (self.punch_in.then_some(b.start), self.punch_out.then_some(b.end()))
+    }
+
     pub fn alloc_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -244,6 +273,8 @@ impl Default for Project {
             song_start: Ticks::ZERO,
             quantization: default_quantization(),
             scale: Default::default(),
+            overdub: false,
+            record_quantization: RecordQuantization::None,
             next_id: 0,
         }
     }

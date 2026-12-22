@@ -213,6 +213,7 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
         Action::NextEdge | Action::PrevEdge => near_note(nova, &clips, action == Action::NextEdge),
         Action::NoteAbove | Action::NoteBelow => near_key(nova, &clips, action == Action::NoteAbove),
         // Moving.
+        Action::Left | Action::Right if crate::record::step(nova, action == Action::Right) => {}
         Action::Left | Action::Right if some => {
             let dt = if action == Action::Right { step } else { Ticks::ZERO - step };
             change(nova, s::UNDO_MOVE_NOTES, &clips, &picks, true, |m, ids, _| m.shift(ids, dt, 0, false));

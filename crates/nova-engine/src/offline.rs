@@ -947,6 +947,95 @@ mod tests {
         assert_eq!(hear(&mut r, &[(0, port, 3, panic)]), (vec![], 0));
     }
 
+    /// Everything logged so far, read like the interface does.
+    fn read_log(r: &mut Renderer, log: &mut crate::capture::Log) {
+        r.drain_log(|e| {
+            log.push(e);
+            true
+        });
+    }
+
+    #[test]
+    fn what_is_played_in_time_is_recorded_in_time() {
+        let q = Ticks::quarters;
+        // 48 kHz at 120 BPM: a quarter note is 24,000 samples. Loop of one bar, four clicks in.
+        let (mut p, t) = keys(TickRange { start: q(1), len: q(1) }, vec![note(60, q(0), q(1), 127)]);
+        track_mut(&mut p, t).unwrap().mixer.arm = true;
+        (p.loop_on, p.loop_brace) = (true, TickRange { start: q(0), len: q(4) });
+        for (block, overdub) in [(480, false), (1_000, true), (700, false)] {
+            p.overdub = overdub;
+            let (mut r, _) = live(&p, &Library::default());
+            let mut log = crate::capture::Log::default();
+            r.lag = 300;
+            r.record(true);
+            r.play(q(0));
+            r.count_in(q(4));
+            assert_eq!(r.take_status().count_in, Some(q(4)));
+            // A key pressed as the song is heard at beat 3, on the second pass, reaches the
+            // engine `lag` samples later.
+            let press = 96_000 + 96_000 + 48_000 + 300;
+            let mut heard = vec![];
+            let mut clock = 0;
+            while clock < 260_000 {
+                for (at, m) in [(press, ON), (press + 12_000, OFF)] {
+                    if (clock..clock + block as i64).contains(&at) {
+                        r.play_live((at - clock) as usize, played(Source::Computer, 0, m));
+                    }
+                }
+                let mut out = vec![0.0f32; 2 * block];
+                r.process(&mut out, 2);
+                heard.extend(starts(&out).0.iter().map(|i| *i as i64 + clock));
+                clock += block as i64;
+                read_log(&mut r, &mut log);
+            }
+            // The count-in clicks although the metronome is off, then the clip plays only when
+            // it is added to.
+            let clip = [96_000 + 24_000, 192_000 + 24_000];
+            assert_eq!(clip.map(|c| heard.contains(&c)), [overdub; 2], "{block}");
+            assert!(heard.contains(&press) && !heard.contains(&96_000));
+            assert!([0, 24_000, 48_000, 72_000].iter().all(|c| heard.contains(c)), "no count-in");
+            r.stop();
+            read_log(&mut r, &mut log);
+            let passes = log.take_passes(clock, 0, i64::MAX);
+            let got: Vec<_> = passes.iter().map(|p| (p.song, p.len)).collect();
+            assert_eq!(got, [(0, 96_000), (0, clock - 192_000 - 300)]);
+            let notes: Vec<_> = log.notes_of(t, &passes, 1).map(|(n, a, b)| (n.key, a, b)).collect();
+            assert_eq!(notes, [(50, 48_000, 60_000)]);
+        }
+    }
+
+    #[test]
+    fn punching_replaces_only_its_range() {
+        use nova_core::project::ClickDivision;
+        let q = Ticks::quarters;
+        let all = (0..8).map(|i| note(60, q(i), Ticks(q(1).0 / 2), 127)).collect();
+        let (mut p, t) = keys(TickRange { start: q(0), len: q(8) }, all);
+        track_mut(&mut p, t).unwrap().mixer.arm = true;
+        p.loop_brace = TickRange { start: q(2), len: q(3) };
+        (p.punch_in, p.punch_out) = (true, true);
+        let run = |p: &Project, record: bool| {
+            let (mut r, _) = live(p, &Library::default());
+            r.record(record);
+            r.play(q(0));
+            let mut out = vec![0.0f32; 2 * 190_000];
+            out.chunks_mut(2 * 333).for_each(|o| r.process(o, 2));
+            starts(&out).0
+        };
+        let at = |beats: &[usize]| beats.iter().map(|b| b * 24_000).collect::<Vec<_>>();
+        assert_eq!(run(&p, false), at(&[0, 1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(run(&p, true), at(&[0, 1, 5, 6, 7]));
+        // The metronome that is only for recording clicks inside the punch.
+        track_mut(&mut p, t).unwrap().active = false;
+        (p.metronome.on, p.metronome.only_while_recording) = (true, true);
+        p.metronome.division = ClickDivision::Note(4);
+        let onsets = |v: Vec<usize>| {
+            let mut last = None;
+            v.into_iter().filter(|i| last.replace(*i).is_none_or(|l: usize| i - l > 1_000)).collect::<Vec<_>>()
+        };
+        assert_eq!(onsets(run(&p, true)), at(&[2, 3, 4]));
+        assert!(run(&p, false).is_empty());
+    }
+
     #[test]
     fn a_track_plays_the_instrument_of_another() {
         use nova_core::arrangement::TrackKind;

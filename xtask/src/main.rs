@@ -47,8 +47,7 @@ fn check() -> Result<(), String> {
 }
 
 fn snap() -> Result<(), String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
+    let status = cargo_command()
         .args(["test", "--workspace", "--locked", "--test", "snapshots"])
         .env("UPDATE_SNAPSHOTS", "1")
         .current_dir(workspace_root())
@@ -72,13 +71,25 @@ fn snap() -> Result<(), String> {
 }
 
 fn cargo(args: &[&str]) -> Result<(), String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
+    let status = cargo_command()
         .args(args)
         .current_dir(workspace_root())
         .status()
         .map_err(|e| format!("cannot run cargo {}: {e}", args.join(" ")))?;
     if status.success() { Ok(()) } else { Err(format!("failed: cargo {}", args.join(" "))) }
+}
+
+/// Cargo, in its own memory-limited scope on Linux so that a heavy build cannot take the
+/// terminal down with it (see `tools/contained`).
+fn cargo_command() -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    if cfg!(target_os = "linux") {
+        let mut command = Command::new(workspace_root().join("tools/contained"));
+        command.arg(cargo);
+        command
+    } else {
+        Command::new(cargo)
+    }
 }
 
 fn workspace_root() -> PathBuf {

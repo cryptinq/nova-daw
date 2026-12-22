@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runs a command in its own systemd scope with a memory limit: tools/contained cargo test
+#
+# Without it, builds and tests share the scope of the terminal, and systemd-oomd kills that
+# whole scope, terminal included, when they fill the memory. Here only the command dies.
+# NOVA_MEMORY_MAX changes the limit. Without a systemd user session the command runs as is.
+set -eu
+if [ -z "${NOVA_CONTAINED:-}" ] && command -v systemd-run >/dev/null 2>&1 &&
+    systemd-run --user --scope --quiet true >/dev/null 2>&1; then
+    export NOVA_CONTAINED=1
+    exec systemd-run --user --scope --quiet --collect \
+        -p "MemoryMax=${NOVA_MEMORY_MAX:-8G}" -p MemorySwapMax=0 -- "$@"
+fi
+exec "$@"

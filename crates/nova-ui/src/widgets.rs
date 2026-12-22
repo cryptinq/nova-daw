@@ -33,6 +33,7 @@ pub struct NumField<'a> {
     pub enabled: bool,
     /// Shown instead of the number (used by the position fields).
     pub text: Option<String>,
+    pub color: Option<egui::Color32>,
 }
 
 /// What happened to a [`NumField`] this frame.
@@ -54,7 +55,19 @@ struct DragState {
 
 impl<'a> NumField<'a> {
     pub fn new(label: &'a str, value: f64, min: f64, max: f64) -> Self {
-        NumField { label, value, min, max, default: min, step: 1.0, decimals: 0, chars: 3, enabled: true, text: None }
+        NumField {
+            label,
+            value,
+            min,
+            max,
+            default: min,
+            step: 1.0,
+            decimals: 0,
+            chars: 3,
+            enabled: true,
+            text: None,
+            color: None,
+        }
     }
 
     pub fn default_value(mut self, v: f64) -> Self {
@@ -79,6 +92,11 @@ impl<'a> NumField<'a> {
 
     pub fn enabled(mut self, e: bool) -> Self {
         self.enabled = e;
+        self
+    }
+
+    pub fn color(mut self, c: Option<egui::Color32>) -> Self {
+        self.color = c;
         self
     }
 
@@ -207,7 +225,7 @@ impl<'a> NumField<'a> {
         };
         let p = ui.painter();
         p.rect(rect, theme::RADIUS, fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
-        let color = if self.enabled { th.text } else { th.text3 };
+        let color = self.color.unwrap_or(if self.enabled { th.text } else { th.text3 });
         p.text(rect.center(), Align2::CENTER_CENTER, &shown, font, color);
         out.response = r;
         out

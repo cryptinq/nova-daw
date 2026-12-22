@@ -16,34 +16,29 @@ use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus, Nova};
 struct StepPort {
     renderer: Renderer,
     sent: Vec<String>,
+    log: std::collections::VecDeque<nova_engine::capture::Entry>,
 }
 
 impl StepPort {
     fn new() -> StepPort {
         let plan = PlanUpdate::fresh(RenderPlan::compile(&Project::default(), 48_000));
-        StepPort { renderer: Renderer::new(plan), sent: Vec::new() }
+        StepPort { renderer: Renderer::new(plan), sent: Vec::new(), log: Default::default() }
     }
 }
 
 impl AudioPort for StepPort {
     fn send(&mut self, cmd: Command) -> bool {
         self.sent.push(format!("{cmd:?}").split('(').next().unwrap_or_default().to_owned());
-        match cmd {
-            Command::Plan(p) => {
-                self.renderer.set_plan(p);
-            }
-            Command::Play(t) => self.renderer.play(t),
-            Command::Resume => self.renderer.resume(),
-            Command::Stop => self.renderer.stop(),
-            Command::Locate(t) => self.renderer.locate(t),
-            Command::Jump { at, to } => self.renderer.jump(at, to),
-            Command::Slice(r) => self.renderer.set_slice(r),
-        }
+        cmd.run(&mut self.renderer);
         true
     }
     fn status(&mut self) -> Status {
         let mut buf = vec![0.0f32; 2048];
         self.renderer.process(&mut buf, 2);
+        self.renderer.drain_log(|e| {
+            self.log.push_back(e);
+            true
+        });
         self.renderer.take_status()
     }
     fn collect(&mut self) {}
@@ -85,6 +80,9 @@ impl AudioPort for StepPort {
     }
     fn midi_names(&self) -> std::sync::Arc<[String]> {
         ["Stage keys".into(), "Pads".into(), "Drum machine".into()].into()
+    }
+    fn next_logged(&mut self) -> Option<nova_engine::capture::Entry> {
+        self.log.pop_front()
     }
     fn want_midi(&mut self, _w: &nova_io::midi::Wanted) {}
 }
@@ -1259,4 +1257,191 @@ fn midi_routing_and_settings() {
     assert_named(&h);
     h.snapshot("settings_midi");
     results.extend_harness(&mut h);
+}
+
+/// Runs until the song is past `quarters`, on this pass of the loop.
+fn play_until(h: &mut Harness<'static, Nova>, quarters: f64) {
+    let at = |h: &Harness<'static, Nova>| h.state().status.position.as_quarters();
+    for _ in 0..2_000 {
+        if h.state().status.count_in.is_none() && at(h) >= quarters && at(h) < quarters + 0.5 {
+            return;
+        }
+        h.run_steps(1);
+    }
+    panic!("the song never reached {quarters}");
+}
+
+fn press(h: &mut Harness<'static, Nova>, key: egui::Key, down: bool) {
+    h.event(key_event(key, down, egui::Modifiers::NONE));
+    h.run_steps(1);
+}
+
+/// Keys, starts and lengths in quarter notes, rounded to hundredths, of a clip of the MIDI
+/// track.
+fn recorded(h: &Harness<'static, Nova>, clip: usize) -> Vec<(u8, f64, f64)> {
+    let c = &h.state().project().tracks[1].clips[clip];
+    let r = |t: Ticks| (t.as_quarters() * 100.0).round() / 100.0;
+    c.clip.midi().unwrap().notes.iter().map(|n| (n.key, r(n.start), r(n.len))).collect()
+}
+
+#[test]
+fn a_take_in_a_loop_with_overdub_quantization_and_undo() {
+    use egui::Key;
+    use nova_core::project::{CountIn, RecordQuantization, TickRange};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = playable();
+    let q = Ticks::quarters;
+    h.state_mut().history.edit("setup", |p| {
+        (p.loop_on, p.loop_brace) = (true, TickRange { start: q(12), len: q(4) });
+        p.metronome.count_in = CountIn::Bars(1);
+        p.record_quantization = RecordQuantization::Straight(4);
+        p.overdub = true;
+    });
+    h.state_mut().view.insert = q(12);
+    h.state_mut().live.keyboard = true;
+    h.key_press(Key::F9);
+    h.run_steps(2);
+    let st = h.state().status;
+    assert!(st.recording && st.count_in.is_some());
+    h.snapshot("count_in");
+    results.extend_harness(&mut h);
+    // C3 on the second beat, E3 held from the third, and on the next pass G3 on the first.
+    play_until(&mut h, 13.05);
+    press(&mut h, Key::A, true);
+    play_until(&mut h, 13.6);
+    press(&mut h, Key::A, false);
+    play_until(&mut h, 14.05);
+    press(&mut h, Key::D, true);
+    play_until(&mut h, 14.8);
+    h.snapshot("recording");
+    results.extend_harness(&mut h);
+    press(&mut h, Key::D, false);
+    // Nothing is in the document until the end.
+    assert!(!h.state().history.can_redo());
+    assert!(recorded(&h, 1).is_empty());
+    play_until(&mut h, 12.05);
+    press(&mut h, Key::G, true);
+    // The first pass is heard under the second.
+    play_until(&mut h, 12.6);
+    press(&mut h, Key::G, false);
+    play_until(&mut h, 13.3);
+    assert!(h.state().mixer.meter(h.state().project().tracks[1].id).rms[1] > 0.0);
+    h.key_press(Key::Space);
+    h.run_steps(4);
+    assert!(!h.state().status.recording && !h.state().status.playing);
+    let notes = recorded(&h, 1);
+    let places: Vec<_> = notes.iter().map(|n| (n.0, n.1)).collect();
+    assert_eq!(places, [(67, 0.0), (60, 1.0), (64, 2.0)], "{notes:?}");
+    assert_eq!(h.state().project().tracks[1].clips.len(), 2);
+    // Undone alone, the quantization leaves the take.
+    let label = |h: &Harness<'static, Nova>| h.state().history.undo_label();
+    assert_eq!(label(&h), Some("Record Quantization"));
+    h.state_mut().history.undo();
+    let notes = recorded(&h, 1);
+    assert_eq!(notes.len(), 3);
+    assert!(notes.iter().all(|n| n.1.fract() > 0.02), "{notes:?}");
+    assert_eq!(label(&h), Some("Record"));
+    h.state_mut().history.undo();
+    assert!(recorded(&h, 1).is_empty());
+}
+
+#[test]
+fn recording_waits_for_play_and_can_stop_while_the_song_goes_on() {
+    use egui::Key;
+    let mut h = playable();
+    h.state_mut().view.insert = Ticks::quarters(4);
+    h.state_mut().live.keyboard = true;
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F9);
+    h.run_steps(3);
+    assert!(h.state().status.recording && !h.state().status.playing);
+    h.key_press(Key::Space);
+    play_until(&mut h, 5.0);
+    press(&mut h, Key::A, true);
+    play_until(&mut h, 6.0);
+    h.key_press(Key::F9);
+    h.run_steps(3);
+    assert!(h.state().status.playing && !h.state().status.recording);
+    // The take cuts the clip it lands on, and a held note ends with it.
+    let clips = &h.state().project().tracks[1].clips;
+    let new = clips.iter().find(|c| c.start == Ticks::quarters(4)).unwrap();
+    let note = new.clip.midi().unwrap().notes[0];
+    assert_eq!((clips.len(), note.key, note.end()), (4, 60, new.len));
+}
+
+#[test]
+fn step_recording_adds_lengthens_and_deletes_held_notes() {
+    use egui::Key;
+    let mut h = playable();
+    let n = h.state_mut();
+    (n.live.keyboard, n.notes.preview) = (true, true);
+    let c = n.project().tracks[1].clips[0].id;
+    n.history.edit("setup", |p| {
+        nova_core::edit::edit_midi(p, c, |m| *m = nova_core::notes::Midi { notes: Default::default(), ..m.clone() });
+    });
+    h.run_steps(2);
+    let step = h.state().notes.step(&h.state().project().meter).as_quarters();
+    press(&mut h, Key::A, true);
+    press(&mut h, Key::ArrowRight, true);
+    press(&mut h, Key::D, true);
+    press(&mut h, Key::ArrowRight, true);
+    let r = |v: f64| (v * 100.0).round() / 100.0;
+    assert_eq!(recorded(&h, 0), [(60, 0.0, r(2.0 * step)), (64, r(step), r(step))]);
+    assert_eq!(h.state().notes.cursor.as_quarters(), 2.0 * step);
+    press(&mut h, Key::A, false);
+    press(&mut h, Key::ArrowLeft, true);
+    assert_eq!(recorded(&h, 0), [(60, 0.0, r(2.0 * step))]);
+    assert_eq!(h.state().notes.cursor.as_quarters(), step);
+    // Nothing held: the arrow moves.
+    press(&mut h, Key::D, false);
+    press(&mut h, Key::ArrowRight, true);
+    assert_eq!(recorded(&h, 0).len(), 1);
+}
+
+#[test]
+fn capture_midi_finds_the_tempo_of_an_empty_song() {
+    use egui::Key;
+    use nova_core::arrangement::{DeviceKind, Probe, TrackKind};
+    let mut h = harness(1.0, |n| {
+        n.history.edit("setup", |p| {
+            let t = nova_core::edit::add_track(p, TrackKind::Midi, None);
+            nova_core::edit::insert_device(p, t, 0, DeviceKind::Probe(Probe::Keys));
+            nova_core::edit::track_mut(p, t).unwrap().mixer.arm = true;
+        });
+        n.live.keyboard = true;
+    });
+    h.run_steps(3);
+    let capture = |h: &mut Harness<'static, Nova>| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::C);
+        h.run_steps(3);
+    };
+    capture(&mut h);
+    assert!(h.state().project().tracks[0].clips.is_empty());
+    // One bar of quarter notes at 100 BPM, ended on the first beat of the next.
+    let start = h.state().status.clock;
+    for beat in 0..5 {
+        while h.state().status.clock < start + beat * 28_800 {
+            h.run_steps(1);
+        }
+        press(&mut h, Key::A, true);
+        h.run_steps(5);
+        press(&mut h, Key::A, false);
+    }
+    capture(&mut h);
+    let p = h.state().project();
+    let clip = &p.tracks[0].clips[0];
+    assert!((p.tempo.bpm - 100.0).abs() < 1.5, "{}", p.tempo.bpm);
+    assert_eq!((clip.start, clip.len), (Ticks::ZERO, Ticks::quarters(4)));
+    let starts: Vec<f64> = clip.clip.midi().unwrap().notes.iter().map(|n| n.start.as_quarters()).collect();
+    assert!(starts.iter().enumerate().all(|(i, s)| (s - i as f64).abs() < 0.08), "{starts:?}");
+    assert!(h.state().status.playing);
+    // While it plays, more notes go into the same clip, and the tempo stays.
+    let bpm = p.tempo.bpm;
+    press(&mut h, Key::H, true);
+    h.run_steps(3);
+    press(&mut h, Key::H, false);
+    capture(&mut h);
+    let p = h.state().project();
+    let keys: Vec<u8> = p.tracks[0].clips[0].clip.midi().unwrap().notes.iter().map(|n| n.key).collect();
+    assert_eq!((p.tracks[0].clips.len(), p.tempo.bpm), (1, bpm));
+    assert_eq!(keys.iter().filter(|k| **k == 69).count(), 1, "{keys:?}");
 }

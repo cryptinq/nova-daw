@@ -11,6 +11,7 @@ pub mod note_ops;
 pub mod notes;
 pub mod plugin;
 pub mod project;
+pub mod record;
 pub mod scale;
 pub mod time;
 pub mod warp;

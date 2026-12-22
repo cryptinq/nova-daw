@@ -148,16 +148,22 @@ impl Default for NotePlayer {
 }
 
 impl NotePlayer {
-    /// Fills `events` with what happens during `chunk`. Allocates nothing.
-    pub fn play(&mut self, plan: &NotePlan, chunk: &Chunk, on: bool, chase: bool) {
+    /// Fills `events` with what happens during `chunk`. `on` tells whether the segment that
+    /// starts at a sample of the song plays. Allocates nothing.
+    pub fn play(&mut self, plan: &NotePlan, chunk: &Chunk, on: impl Fn(i64) -> bool, chase: bool) {
         self.events.clear();
-        if !chunk.playing || !on {
+        if !chunk.playing {
             self.release_all(0);
             self.next = None;
             return;
         }
         for (i, seg) in chunk.segments().iter().enumerate() {
             let (s0, s1) = (seg.song, seg.song + seg.n as i64);
+            if !on(s0) {
+                self.release_all(seg.offset);
+                self.next = None;
+                continue;
+            }
             if self.next != Some(s0) {
                 self.release_all(seg.offset);
                 self.pass += 1;

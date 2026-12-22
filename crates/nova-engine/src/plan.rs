@@ -15,8 +15,17 @@ use nova_core::time::{Meter, Signature, TempoMap, Ticks};
 /// Click length: 40 ms.
 const CLICK_SECONDS: f64 = 0.040;
 
+/// When the metronome is heard. A count-in always is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickOn {
+    Never,
+    Recording,
+    Always,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClickPlan {
+    pub on: ClickOn,
     /// Pre-rendered click sounds, accented (first beat of a bar) and normal.
     pub accent: Vec<f32>,
     pub normal: Vec<f32>,
@@ -30,8 +39,12 @@ pub struct RenderPlan {
     pub meter: Meter,
     /// Loop range on the song timeline, in samples from tick 0, when the loop is on.
     pub loop_samples: Option<(i64, i64)>,
-    pub click: Option<ClickPlan>,
+    pub click: ClickPlan,
     pub graph: GraphPlan,
+    /// Recording adds to the clips instead of replacing them.
+    pub overdub: bool,
+    /// Samples of the song that recording is limited to.
+    pub punch: (i64, i64),
 }
 
 /// One clip on the song timeline, in samples at the plan's rate.
@@ -386,15 +399,26 @@ impl RenderPlan {
             (tempo.sample_at(project.loop_brace.start, rate), tempo.sample_at(project.loop_brace.end(), rate))
         });
         let m = &project.metronome;
-        let click = (m.on && !m.only_while_recording).then(|| ClickPlan {
+        let click = ClickPlan {
+            on: match (m.on, m.only_while_recording) {
+                (false, _) => ClickOn::Never,
+                (_, true) => ClickOn::Recording,
+                _ => ClickOn::Always,
+            },
             accent: click_wave(rate, 1_760.0, 0.5),
             normal: click_wave(rate, 1_320.0, 0.35),
             division: m.division,
-        });
+        };
+        let punch = project.punch_range();
+        let punch = (
+            punch.0.map_or(i64::MIN, |t| tempo.sample_at(t, rate)),
+            punch.1.map_or(i64::MAX, |t| tempo.sample_at(t, rate)),
+        );
         let graph = GraphPlan::compile(project, rate, opts, &library.hosted, &library.ports, |t| {
             cache.events(project, t, &tempo, rate, library, opts)
         });
-        RenderPlan { rate, tempo, meter: project.meter.clone(), loop_samples, click, graph }
+        let meter = project.meter.clone();
+        RenderPlan { rate, tempo, meter, loop_samples, click, graph, overdub: project.overdub, punch }
     }
 
     /// Transport of a device that hears the song `late` samples behind the start of `chunk`.

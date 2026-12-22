@@ -524,18 +524,16 @@ pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: T
 
 /// A new, empty MIDI clip.
 pub fn add_midi_clip(p: &mut Project, track: TrackId, range: TickRange) -> Option<PlacementId> {
-    let t = p.track(track).filter(|t| t.kind == TrackKind::Midi && !range.is_empty())?;
-    let clip = Clip {
-        name: String::new(),
-        color: t.color,
-        active: true,
-        gain_db: 0.0,
-        fades: Fades::default(),
-        content: ClipContent::Midi(Midi { scale: p.scale, ..Midi::new(range.len) }),
-        warp: None,
-    };
-    let pl = Placement { id: PlacementId(0), start: range.start, len: range.len, clip: Arc::new(clip) };
-    Some(place(p, track, pl))
+    p.track(track).filter(|t| t.kind == TrackKind::Midi && !range.is_empty())?;
+    let midi = Midi { scale: p.scale, ..Midi::new(range.len) };
+    Some(place_midi(p, track, range, midi, String::new()))
+}
+
+/// Places notes as a new clip of a MIDI track, over what was there.
+pub(crate) fn place_midi(p: &mut Project, track: TrackId, range: TickRange, midi: Midi, name: String) -> PlacementId {
+    let color = p.track(track).map_or(0, |t| t.color);
+    let clip = crate::record::midi_clip(color, midi, name);
+    place(p, track, Placement { id: PlacementId(0), start: range.start, len: range.len, clip })
 }
 
 /// Changes the notes or the window of a MIDI clip.

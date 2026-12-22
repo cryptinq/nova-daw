@@ -7,9 +7,10 @@ use std::sync::Arc;
 use nova_core::arrangement::TrackId;
 use nova_core::time::Ticks;
 
+use crate::capture::{Entry, Logged, MAX_LOGGED};
 use crate::graph::{CHUNK, Chunk, GraphState, MAX_SEGMENTS, Segment};
 use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, SPARE, SentEvent};
-use crate::plan::{PlanUpdate, RenderPlan};
+use crate::plan::{ClickOn, PlanUpdate, RenderPlan};
 use crate::pool::Pool;
 
 const MAX_VOICES: usize = 8;
@@ -31,6 +32,21 @@ pub struct Status {
     /// Peak of the main output since the previous status, per channel (left, right).
     pub peak: [f32; 2],
     pub rate: u32,
+    /// Samples rendered since the engine started.
+    pub clock: i64,
+    /// How far the player hears the song behind the clock, in samples.
+    pub late: i64,
+    /// What is left of the count-in.
+    pub count_in: Option<Ticks>,
+    pub recording: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CountIn {
+    len: Ticks,
+    /// Samples left, and in all.
+    left: i64,
+    of: i64,
 }
 
 #[derive(Debug)]
@@ -57,6 +73,13 @@ pub struct Renderer {
     sent: Vec<SentEvent>,
     /// What the ports still hold, by track and port.
     held: HeldKeys<(TrackId, u16)>,
+    clock: i64,
+    count_in: Option<CountIn>,
+    recording: bool,
+    /// Time between a key being pressed and the frame it is played at, in samples, without
+    /// the latency of the graph.
+    pub lag: i64,
+    logged: Vec<Entry>,
 }
 
 impl Renderer {
@@ -80,6 +103,11 @@ impl Renderer {
             live: Vec::with_capacity(MAX_EVENTS),
             sent: Vec::with_capacity(MAX_EVENTS + SPARE),
             held: HeldKeys::default(),
+            clock: 0,
+            count_in: None,
+            recording: false,
+            lag: 0,
+            logged: Vec::with_capacity(MAX_LOGGED),
         }
     }
 
@@ -132,16 +160,70 @@ impl Renderer {
         (self.since_move, self.before_move) = (0, self.song_sample);
         self.voices = [None; MAX_VOICES];
         self.jump = None;
+        self.count_in = None;
         self.playing = true;
+        self.log_move();
+    }
+
+    /// Counts this long before the song starts. Call right after [`Renderer::play`].
+    pub fn count_in(&mut self, len: Ticks) {
+        let bpm = self.plan.tempo.bpm_at(self.plan.tempo.ticks_at_seconds(self.song_sample as f64 / self.rate()));
+        let of = (len.as_quarters() * 60.0 / bpm * self.rate()).round() as i64;
+        self.count_in = (of > 0).then_some(CountIn { len, left: of, of });
+        self.log_move();
+    }
+
+    /// Starts or ends a take. While the song plays, both take effect at what is heard now.
+    pub fn record(&mut self, on: bool) {
+        if self.recording != on {
+            self.recording = on;
+            let late = if self.running() { self.late() } else { 0 };
+            self.log(self.clock - late, Logged::Record(on));
+        }
+    }
+
+    fn rate(&self) -> f64 {
+        f64::from(self.plan.rate)
+    }
+
+    fn late(&self) -> i64 {
+        self.lag + self.plan.graph.latency as i64
+    }
+
+    /// The song moves: playing, and past the count-in.
+    fn running(&self) -> bool {
+        self.playing && self.count_in.is_none()
+    }
+
+    fn log(&mut self, clock: i64, what: Logged) {
+        // Full: nobody reads the log.
+        if self.logged.len() < self.logged.capacity() {
+            self.logged.push(Entry { clock, what });
+        }
+    }
+
+    fn log_move(&mut self) {
+        let song = self.running().then_some(self.song_sample);
+        self.log(self.clock, Logged::Move(song));
+    }
+
+    /// Hands the log over, as long as `take` accepts.
+    pub fn drain_log(&mut self, mut take: impl FnMut(Entry) -> bool) {
+        let n = self.logged.iter().take_while(|e| take(**e)).count();
+        self.logged.drain(..n);
     }
 
     /// Resumes from the current position.
     pub fn resume(&mut self) {
         self.playing = true;
+        self.log_move();
     }
 
     pub fn stop(&mut self) {
+        self.record(false);
         self.playing = false;
+        self.count_in = None;
+        self.log_move();
         self.jump = None;
         self.slice = None;
         self.voices = [None; MAX_VOICES];
@@ -155,6 +237,9 @@ impl Renderer {
     fn move_to(&mut self, sample: i64) {
         (self.since_move, self.before_move) = (0, self.song_sample);
         self.song_sample = sample;
+        if self.running() {
+            self.log_move();
+        }
     }
 
     /// Jumps to `to` when playback reaches `at`; at once if that is already past.
@@ -187,6 +272,10 @@ impl Renderer {
             position: self.position(),
             peak: self.peak,
             rate: self.plan.rate,
+            clock: self.clock,
+            late: self.late(),
+            count_in: self.count_in.map(|c| Ticks((c.len.0 as f64 * c.left as f64 / c.of as f64).ceil() as i64)),
+            recording: self.recording,
         };
         self.peak = [0.0; 2];
         s
@@ -213,7 +302,17 @@ impl Renderer {
         let mut start = None;
         let mut count = 0;
         let mut done = 0;
-        while done < frames && self.playing && count < MAX_SEGMENTS {
+        let running = self.running();
+        let frames = match self.count_in {
+            Some(c) => frames.min(c.left as usize),
+            None => frames,
+        };
+        if self.count_in.is_some() {
+            self.continue_voices(0, frames);
+            self.count(frames);
+        }
+        let punch = self.plan.punch;
+        while done < frames && running && count < MAX_SEGMENTS {
             let pos = self.song_sample;
             // Up to the next point where the position moves: a pending jump first, then the
             // scrub slice, which replaces the loop while it lasts.
@@ -233,13 +332,26 @@ impl Renderer {
             if let Some((_, le)) = wrap {
                 n = n.min(le - pos);
             }
+            for edge in [punch.0, punch.1] {
+                if self.recording && edge > pos {
+                    n = n.min(edge - pos);
+                }
+            }
             let n = n as usize;
             self.continue_voices(done, done + n);
-            self.start_clicks(done, n);
+            let click = match self.plan.click.on {
+                ClickOn::Never => false,
+                ClickOn::Recording => self.recording && (punch.0..punch.1).contains(&pos),
+                ClickOn::Always => true,
+            };
+            if click {
+                self.start_clicks(done, n);
+            }
             start.get_or_insert(pos);
             segments[count] = Segment { offset: done, n, song: pos };
             count += 1;
             self.song_sample += n as i64;
+            self.clock += n as i64;
             self.since_move += n as i64;
             if let Some((ls, le)) = wrap
                 && self.song_sample == le
@@ -250,13 +362,32 @@ impl Renderer {
             done += n;
         }
         // Stopped: the graph still runs, for the delays and the devices to empty.
-        let frames = if self.playing { done } else { frames };
-        let chunk =
-            Chunk { list: segments, count, frames, playing: self.playing, song: start.unwrap_or(self.song_sample) };
+        let frames = if running { done } else { frames };
+        let clock = if running { self.clock - frames as i64 } else { self.clock };
+        if !running {
+            self.clock += frames as i64;
+        }
+        let chunk = Chunk {
+            list: segments,
+            count,
+            frames,
+            playing: running,
+            song: start.unwrap_or(self.song_sample),
+            recorded: self.recording.then_some(punch),
+            replace: !self.plan.overdub,
+        };
         let now = self.live.iter().filter(|(f, _)| (first..first + frames).contains(f));
         self.state.set_live(now.map(|(f, e)| (f - first, *e)));
         self.pool.run(&self.plan, &self.state, chunk);
         self.collect_sent(first);
+        self.collect_log(clock);
+        if let Some(c) = &mut self.count_in {
+            c.left -= frames as i64;
+            if c.left <= 0 {
+                self.count_in = None;
+                self.log_move();
+            }
+        }
         let graph = &self.plan.graph;
         let out = &mut out[..frames * channels];
         out.fill(0.0);
@@ -274,6 +405,41 @@ impl Renderer {
             self.peak[1] = self.peak[0];
         }
         frames
+    }
+
+    /// Logs the keys of the chunk that started at `clock`.
+    fn collect_log(&mut self, clock: i64) {
+        let late = self.late();
+        let logged = &mut self.logged;
+        self.state.logged(&self.plan.graph, |track, e| {
+            if logged.len() < logged.capacity() {
+                let what = Logged::Key { track, channel: e.channel, message: e.message };
+                logged.push(Entry { clock: clock + e.offset as i64 - late, what });
+            }
+        });
+    }
+
+    /// Starts the clicks of the next `n` samples of the count-in: whole bars, the first beat
+    /// of each accented.
+    fn count(&mut self, n: usize) {
+        let Some(c) = self.count_in else { return };
+        let plan = &*self.plan;
+        let at = plan.tempo.ticks_at_seconds(self.song_sample as f64 / self.rate());
+        let sig = plan.meter.signature_at(at);
+        let (step, bar) = (RenderPlan::click_step(plan.click.division, sig).0.max(1), sig.bar_len().0);
+        let done = c.of - c.left;
+        let mut t = 0;
+        while t < c.len.0 {
+            let s = (t as f64 * c.of as f64 / c.len.0 as f64).round() as i64 - done;
+            if (0..n as i64).contains(&s)
+                && let Some(slot) = self.voices.iter_mut().find(|v| v.is_none())
+            {
+                *slot = Some(Voice { accent: t % bar == 0, pos: 0 });
+                Self::render_voice(&mut self.mix, &plan.click, slot, s as usize, n);
+            }
+            // Each bar starts the count again.
+            t = (t + step).min((t / bar + 1) * bar);
+        }
     }
 
     fn collect_sent(&mut self, first: usize) {
@@ -302,7 +468,7 @@ impl Renderer {
     /// which maps to mix offsets `[offset, offset + n)`.
     fn start_clicks(&mut self, offset: usize, n: usize) {
         let plan = &*self.plan;
-        let Some(click) = &plan.click else { return };
+        let click = &plan.click;
         let rate = plan.rate;
         let (s0, s1) = (self.song_sample, self.song_sample + n as i64);
         let mut t = plan.tempo.ticks_at_seconds(s0 as f64 / rate as f64);
@@ -340,10 +506,7 @@ impl Renderer {
 
     /// Continues the voices started in earlier segments into `mix[from..to]`.
     fn continue_voices(&mut self, from: usize, to: usize) {
-        let Some(click) = &self.plan.click else {
-            self.voices = [None; MAX_VOICES];
-            return;
-        };
+        let click = &self.plan.click;
         for slot in &mut self.voices {
             Self::render_voice(&mut self.mix, click, slot, from, to);
         }

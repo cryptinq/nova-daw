@@ -24,6 +24,11 @@ impl Ticks {
         Ticks(PPQ * 4 / denominator as i64)
     }
 
+    /// The nearest tick.
+    pub fn from_quarters(q: f64) -> Ticks {
+        Ticks((q * PPQ as f64).round() as i64)
+    }
+
     pub fn as_quarters(self) -> f64 {
         self.0 as f64 / PPQ as f64
     }

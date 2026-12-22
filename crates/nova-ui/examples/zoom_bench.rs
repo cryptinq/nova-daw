@@ -65,6 +65,9 @@ impl AudioPort for NoAudio {
     fn midi_names(&self) -> std::sync::Arc<[String]> {
         Default::default()
     }
+    fn next_logged(&mut self) -> Option<nova_engine::capture::Entry> {
+        None
+    }
     fn want_midi(&mut self, _w: &nova_io::midi::Wanted) {}
 }
 

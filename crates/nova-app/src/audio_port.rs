@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use nova_engine::capture::Entry;
 use nova_engine::live::LiveEvent;
 use nova_engine::plan::PlanUpdate;
 use nova_engine::realtime::{Command, EngineHandle, engine};
@@ -145,6 +146,10 @@ impl AudioPort for LiveAudio {
 
     fn midi_names(&self) -> Arc<[String]> {
         self.midi.names()
+    }
+
+    fn next_logged(&mut self) -> Option<Entry> {
+        self.handle.as_mut()?.next_logged()
     }
 
     fn want_midi(&mut self, wanted: &Wanted) {

@@ -578,7 +578,8 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     let th = Theme::current(ui.ctx());
     let resp = ui.interact(lanes, ui.scope_id().with("lanes"), Sense::click_and_drag());
     let painter = ui.painter_at(lanes);
-    let project = nova.project().clone();
+    // With the take in progress.
+    let project = nova.recorder.preview().map_or_else(|| nova.project().clone(), |p| (**p).clone());
     let st = &nova.arrange;
     let rws = rows(st, &project, lanes.top());
 

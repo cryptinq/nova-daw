@@ -24,5 +24,11 @@ unimplemented = "deny"
 [profile.release]
 debug = "line-tables-only"
 
+# Full debug information made each link take up to 1.9 GB, enough to fill the memory when
+# several run at once. Line tables keep the backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false

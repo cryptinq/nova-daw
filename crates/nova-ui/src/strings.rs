@@ -156,7 +156,7 @@ pub const UNDO_DELETE_SIGNATURE: &str = "Delete Time Signature Change";
 pub const UNDO_MOVE_SIGNATURE: &str = "Move Time Signature Change";
 
 pub fn bars(n: u8) -> String {
-    format!("{n} Bars")
+    if n == 1 { "1 Bar".to_owned() } else { format!("{n} Bars") }
 }
 
 pub fn locator(name: &str) -> String {
@@ -225,6 +225,34 @@ pub const NOTE_EDITOR: &str = "Note Editor";
 pub const LANE_VELOCITY: &str = "Velocity";
 pub const LANE_CHANCE: &str = "Chance";
 pub const LANE_RELEASE: &str = "Release";
+pub const RECORD: &str = "Record";
+pub const RECORD_TIP: &str = "Record on the armed tracks. With Shift, does not start playback";
+pub const RECORD_OPTIONS: &str = "Record options";
+pub const START_WITH_RECORD: &str = "Start Playback with Record";
+pub const RECORD_QUANTIZATION: &str = "Record Quantization";
+pub const OVERDUB: &str = "MIDI Arrangement Overdub";
+pub const CAPTURE_MIDI: &str = "Capture MIDI";
+pub const CAPTURE_TIP: &str = "Capture MIDI: make a clip of what was just played";
+pub const COUNT_IN: &str = "Count-In";
+pub const COUNT_IN_NONE: &str = "None";
+pub const NOTHING_ARMED: &str = "No MIDI track is armed";
+pub const NOTHING_TO_CAPTURE: &str = "Nothing was played on an armed or monitored track";
+pub const UNDO_RECORD: &str = "Record";
+pub const UNDO_RECORD_QUANTIZATION: &str = "Record Quantization";
+pub const UNDO_OVERDUB: &str = "MIDI Arrangement Overdub";
+pub const UNDO_CAPTURE: &str = "Capture MIDI";
+pub const UNDO_STEP: &str = "Step Recording";
+
+pub fn record_quantization(q: nova_core::project::RecordQuantization) -> String {
+    use nova_core::project::RecordQuantization::*;
+    match q {
+        None => "None".to_owned(),
+        Straight(n) => format!("1/{n}"),
+        Triplet(n) => format!("1/{n} T"),
+        Both(n) => format!("1/{n} + 1/{n} T"),
+    }
+}
+
 pub const PREVIEW: &str = "Preview";
 pub const PREVIEW_TIP: &str = "Preview: hear notes that are clicked, added or moved";
 pub const COMPUTER_KEYBOARD: &str = "Computer MIDI Keyboard";
