@@ -3,8 +3,9 @@
 
 use egui::{Align2, Color32, CursorIcon, Rect, Role, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 use egui_phosphor::regular as icon;
-use nova_core::arrangement::{COLORS, ClipContent, MAX_CLIP_GAIN_DB, MIN_CLIP_GAIN_DB, Placement, PlacementId};
+use nova_core::arrangement::{COLORS, MAX_CLIP_GAIN_DB, MIN_CLIP_GAIN_DB, Placement, PlacementId};
 use nova_core::edit::{self, Edge};
+use nova_core::notes::Window;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{Meter, SignatureChange, Ticks};
 use nova_core::warp::{MAX_CLIP_BPM, MIN_CLIP_BPM};
@@ -170,7 +171,10 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
 
     let p = nova.project().clone();
     let ids = commands::clips_in_selection(nova);
-    let clips: Vec<Placement> = ids.iter().filter_map(|id| edit::find(&p, *id)).map(|(_, c)| c.clone()).collect();
+    let mut clips: Vec<Placement> = ids.iter().filter_map(|id| edit::find(&p, *id)).map(|(_, c)| c.clone()).collect();
+    // Audio and MIDI clips have different properties: those like the first one are shown.
+    let midi = clips.first().is_some_and(|c| c.clip.midi().is_some());
+    clips.retain(|c| c.clip.midi().is_some() == midi);
     let Some(first) = clips.first().cloned() else {
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, s::NO_CLIP, theme::body(theme::SIZE_BODY), th.text3);
         return;
@@ -232,6 +236,12 @@ fn properties(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement]) {
         }
     });
 
+    if let Some(m) = first.clip.midi() {
+        if clips.len() == 1 {
+            window_rows(nova, ui, p, first, m.window);
+        }
+        return;
+    }
     if clips.len() == 1 {
         let (a, b) = edit::source_region(p, first);
         for (edge, frame) in [(Edge::Start, a), (Edge::End, b)] {
@@ -260,9 +270,8 @@ fn properties(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement]) {
         }
     });
 
-    let ClipContent::Audio { asset, .. } = first.clip.content;
     if clips.len() == 1
-        && let Some(a) = p.assets.get(&asset)
+        && let Some(a) = first.clip.audio().and_then(|(a, _)| p.assets.get(&a))
     {
         let file = std::path::Path::new(&a.path).file_name().map(|f| f.to_string_lossy().into_owned());
         let font = theme::body(theme::SIZE_SMALL);
@@ -319,8 +328,7 @@ fn row_label(ui: &mut Ui, text: &str) {
 
 /// Start or End of an unwarped clip, in minutes, seconds and milliseconds of its file.
 fn edge_row(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge: Edge, frame: i64) {
-    let ClipContent::Audio { asset, .. } = c.clip.content;
-    let rate = p.assets.get(&asset).map_or(48_000, |a| a.rate) as f64;
+    let rate = c.clip.audio().and_then(|(a, _)| p.assets.get(&a)).map_or(48_000, |a| a.rate) as f64;
     let (title, names) = match edge {
         Edge::Start => (s::CLIP_START, s::CLIP_START_FIELDS),
         Edge::End => (s::CLIP_END, s::CLIP_END_FIELDS),
@@ -391,6 +399,66 @@ fn beat_edge_row(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge:
     });
 }
 
+/// Start, end and loop of a MIDI clip.
+fn window_rows(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, w: Window) {
+    let meter = clip_meter(p, c);
+    let change = |nova: &mut Nova, (began, ended): (bool, bool), new: Option<Window>| {
+        if began {
+            nova.history.begin_gesture(s::UNDO_CLIP_LOOP);
+        }
+        if let Some(new) = new {
+            nova.history.edit(s::UNDO_CLIP_LOOP, |p| edit::set_window(p, c.id, new));
+        }
+        if ended {
+            nova.history.end_gesture();
+        }
+    };
+    if w.looped {
+        ui.horizontal(|ui| {
+            row_label(ui, s::CLIP_START);
+            let (new, began, ended) =
+                crate::control_bar::position_fields(ui, &meter, w.start, s::CLIP_START_BEATS, true);
+            // Past the loop's end, the loop would never play.
+            let new = new.map(|t| Window { start: t.min(w.brace.end() - Ticks(1)), ..w });
+            change(nova, (began, ended), new);
+        });
+    } else {
+        for edge in [Edge::Start, Edge::End] {
+            beat_edge_row(nova, ui, p, c, edge, w.start);
+        }
+    }
+    ui.horizontal(|ui| {
+        let b = egui::Button::selectable(w.looped, s::CLIP_LOOP)
+            .frame_when_inactive(true)
+            .min_size(vec2(LABEL_WIDTH, theme::CONTROL_HEIGHT));
+        let r = ui.add(b);
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, s::CLIP_LOOP_TIP));
+        if r.on_hover_text(s::CLIP_LOOP_TIP).clicked() {
+            change(nova, (false, false), Some(Window { looped: !w.looped, ..w }));
+        }
+    });
+    ui.horizontal(|ui| {
+        row_label(ui, s::CLIP_LOOP_START);
+        let (new, began, ended) =
+            crate::control_bar::position_fields(ui, &meter, w.brace.start, s::CLIP_LOOP_START_BEATS, true);
+        change(nova, (began, ended), new.map(|start| Window { brace: TickRange { start, ..w.brace }, ..w }));
+    });
+    ui.horizontal(|ui| {
+        row_label(ui, s::CLIP_LOOP_LEN);
+        let sig = meter.signature_at(Ticks::ZERO);
+        let unit = [sig.bar_len(), Ticks::beat(sig.denominator), Ticks::beat(16)];
+        let parts = crate::control_bar::length_parts(w.brace.len, sig);
+        for i in 0..3 {
+            let out = NumField::new(s::CLIP_LOOP_LENGTH[i], parts[i] as f64, 0.0, 9_999.0).chars([4, 2, 2][i]).show(ui);
+            let new = out.value.map(|v| {
+                let len = Ticks(w.brace.len.0 + (v as i64 - parts[i]) * unit[i].0).max(Ticks::beat(32));
+                Window { brace: TickRange { len, ..w.brace }, ..w }
+            });
+            change(nova, (out.began, out.ended), new);
+        }
+    });
+}
+
 /// Warp switch and, for a warped clip, its tempo and mode.
 fn warp_row(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids: &[PlacementId]) {
     let th = Theme::current(ui.ctx());
@@ -403,8 +471,8 @@ fn warp_row(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids:
             nova.history.edit(s::UNDO_WARP, |p| ids.iter().for_each(|id| edit::set_warp(p, *id, !on)));
         }
         let first = &clips[0];
-        let ClipContent::Audio { asset, .. } = first.clip.content;
-        let (Some(w), Some(a), true) = (&first.clip.warp, p.assets.get(&asset), on) else { return };
+        let info = first.clip.audio().and_then(|(a, _)| p.assets.get(&a));
+        let (Some(w), Some(a), true) = (&first.clip.warp, info, on) else { return };
         let bpm = w.map.bpm(a.rate);
         let set = |nova: &mut Nova, bpm: f64| {
             nova.history.edit(s::UNDO_CLIP_BPM, |p| ids.iter().for_each(|id| edit::set_clip_bpm(p, *id, bpm)));
@@ -480,7 +548,7 @@ fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placeme
     let painter = ui.painter_at(r);
     painter.rect_filled(ruler, 0.0, th.raised);
     painter.rect_filled(wave, 0.0, th.lane);
-    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let Some((asset, _)) = c.clip.audio() else { return };
     let Some(info) = p.assets.get(&asset) else { return };
     let file_frames = info.frames as f64;
     let rate = info.rate as f64;

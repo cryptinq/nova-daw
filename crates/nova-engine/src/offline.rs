@@ -168,7 +168,8 @@ mod tests {
         (p, lib, t)
     }
 
-    const NO_FADES: RenderOptions = RenderOptions { edge_fades: false, solo_in_place: false, compensation: true };
+    const NO_FADES: RenderOptions =
+        RenderOptions { edge_fades: false, solo_in_place: false, compensation: true, chase_notes: true };
 
     /// A two-bar click loop at 120 BPM (one-sample pulses on each beat) and a tone file.
     fn warped(frames: Vec<f32>, bpm: f64) -> (Project, Library) {
@@ -723,5 +724,233 @@ mod tests {
             let helped = run(Some(crate::pool::eager(n)));
             assert!(alone.iter().zip(&helped).all(|(a, b)| a.to_bits() == b.to_bits()), "{n} helpers");
         }
+    }
+
+    /// A MIDI track played by the probe instrument, with one clip.
+    fn keys(range: TickRange, notes: Vec<nova_core::notes::Note>) -> (Project, TrackId) {
+        use nova_core::arrangement::{DeviceKind, Probe, TrackKind};
+        use nova_core::edit;
+        let mut p = Project::default();
+        let t = edit::add_track(&mut p, TrackKind::Midi, None);
+        edit::insert_device(&mut p, t, 0, DeviceKind::Probe(Probe::Keys)).unwrap();
+        let c = edit::add_midi_clip(&mut p, t, range).unwrap();
+        edit::edit_midi(&mut p, c, |m| m.put(notes));
+        (p, t)
+    }
+
+    fn note(key: u8, start: Ticks, len: Ticks, velocity: u8) -> nova_core::notes::Note {
+        nova_core::notes::Note::new(key, start, len, velocity)
+    }
+
+    /// Frames where notes start, and how many are held at the end.
+    fn starts(out: &[f32]) -> (Vec<usize>, i32) {
+        let on = out.chunks(2).enumerate().filter(|(_, f)| f[0] != 0.0).map(|(i, _)| i).collect();
+        (on, (out[out.len() - 1] * 100.0).round() as i32)
+    }
+
+    #[test]
+    fn notes_start_and_end_on_their_sample() {
+        let q = Ticks::quarters;
+        let s = Ticks::beat(16);
+        // A clip at 2.1.1 whose one-bar loop plays twice and a half.
+        let (mut p, _) =
+            keys(TickRange { start: q(4), len: q(4) }, vec![note(60, q(0), s, 127), note(64, q(1) + s, q(1), 64)]);
+        let c = p.tracks[0].clips[0].id;
+        nova_core::edit::resize(&mut p, c, nova_core::edit::Edge::End, q(14), Ticks(1));
+        for block in [64, 480, 512, 2_048] {
+            let out = render(&p, 48_000, block, Ticks::ZERO, 500_000);
+            let beats = [4.0, 5.25, 8.0, 9.25, 12.0, 13.25];
+            assert_eq!(starts(&out), (beats.map(|b| (b * 24_000.0) as usize).to_vec(), 0), "block {block}");
+            let held = |beat: f64| (out[(beat * 24_000.0) as usize * 2 + 1] * 100.0).round();
+            assert_eq!(
+                [held(4.0), held(4.2499), held(4.25), held(5.25), held(6.2499), held(6.25)],
+                [1., 1., 0., 1., 1., 0.]
+            );
+            // The clip ends in the middle of the last note.
+            assert_eq!([held(13.9999), held(14.0)], [1.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn notes_follow_the_tempo_and_the_song_loop() {
+        let q = Ticks::quarters;
+        let all = (0..8).map(|i| note(60, q(i), q(1), 100)).collect();
+        let (mut p, _) = keys(TickRange { start: q(0), len: q(8) }, all);
+        p.tempo.points =
+            vec![TempoPoint { at: Ticks::ZERO, bpm: 97.0 }, TempoPoint { at: Ticks::quarters(8), bpm: 133.0 }];
+        let at = |b: i64| p.tempo.sample_at(q(b), 48_000) as usize;
+        let straight: Vec<usize> = (0..8).map(at).collect();
+        assert_eq!(starts(&render(&p, 48_000, 333, Ticks::ZERO, at(8) + 10)).0, straight);
+        p.loop_on = true;
+        p.loop_brace = TickRange { start: q(2), len: q(3) };
+        let turn = at(5) - at(2);
+        let mut expected: Vec<usize> = (0..5).map(at).collect();
+        expected.extend([2, 3, 4].map(|b| at(b) + turn));
+        expected.extend([2, 3, 4].map(|b| at(b) + 2 * turn));
+        let out = render(&p, 48_000, 333, Ticks::ZERO, at(5) + 2 * turn);
+        assert_eq!(starts(&out), (expected, 1));
+    }
+
+    #[test]
+    fn a_note_already_started_is_chased() {
+        let q = Ticks::quarters;
+        let (p, _) = keys(TickRange { start: q(0), len: q(8) }, vec![note(60, q(0), q(4), 100)]);
+        let out = render(&p, 48_000, 512, q(2), 60_000);
+        assert_eq!(starts(&out), (vec![0], 0));
+        let library = Library { rate: 48_000, ..Default::default() };
+        let opts = RenderOptions { chase_notes: false, ..Default::default() };
+        assert!(starts(&render_with(&p, &library, opts, 512, q(2), 60_000)).0.is_empty());
+    }
+
+    #[test]
+    fn notes_wait_for_a_late_sidechain() {
+        use nova_core::arrangement::{DeviceKind, Probe, SideChain, TrackKind};
+        use nova_core::edit;
+        use nova_core::mixer::Tap;
+        let q = Ticks::quarters;
+        let (mut p, t) = keys(TickRange { start: q(0), len: q(4) }, vec![note(60, q(1), q(1), 127)]);
+        let late = edit::add_track(&mut p, TrackKind::Audio, None);
+        edit::insert_device(&mut p, late, 0, DeviceKind::Probe(Probe::Delay(700))).unwrap();
+        let d = p.track(t).unwrap().chain[0].id;
+        edit::device_mut(&mut p, d).unwrap().sidechain = Some(SideChain::new(late, Tap::PostFx));
+        // `render` leaves out the latency of the graph.
+        let out = render(&p, 48_000, 256, Ticks::ZERO, 60_000);
+        assert_eq!(starts(&out), (vec![24_000], 0));
+    }
+
+    #[test]
+    fn probability_and_groups_draw_again_on_each_pass() {
+        use nova_core::notes::GroupMode;
+        let q = Ticks::quarters;
+        let s = Ticks::beat(64);
+        let half = (0..800).map(|i| nova_core::notes::Note { probability: 50, ..note(60, Ticks(s.0 * i), s, 100) });
+        let (p, _) = keys(TickRange { start: q(0), len: q(50) }, half.collect());
+        let n = starts(&render(&p, 48_000, 512, Ticks::ZERO, 1_200_000)).0.len();
+        assert!((330..470).contains(&n), "{n}");
+        // One note out of three, each beat of a looped clip.
+        let any = (0..3).map(|i| nova_core::notes::Note { group: Some(1), ..note(60 + i, q(0), s, 40 * (i + 1)) });
+        let (mut p, _) = keys(TickRange { start: q(0), len: q(1) }, any.collect());
+        let c = p.tracks[0].clips[0].id;
+        nova_core::edit::resize(&mut p, c, nova_core::edit::Edge::End, q(60), Ticks(1));
+        nova_core::edit::edit_midi(&mut p, c, |m| m.groups = vec![(1, GroupMode::PlayOne)]);
+        let out = render(&p, 48_000, 512, Ticks::ZERO, 24_000 * 60);
+        assert_eq!(starts(&out).0.len(), 60);
+        let mut seen = [0; 3];
+        for f in out.chunks(2).filter(|f| f[0] != 0.0) {
+            seen[(f[0] * 127.0 / 40.0).round() as usize - 1] += 1;
+        }
+        assert!(seen.iter().all(|n| *n > 8), "{seen:?}");
+    }
+
+    #[test]
+    fn a_note_ends_when_its_clip_goes_or_changes() {
+        use crate::plan::Compiler;
+        use nova_core::edit;
+        let q = Ticks::quarters;
+        let (p, t) = keys(TickRange { start: q(0), len: q(8) }, vec![note(60, q(0), q(8), 100)]);
+        let c = p.track(t).unwrap().clips[0].id;
+        let library = Library { rate: 48_000, ..Default::default() };
+        let gone = |change: &dyn Fn(&mut Project)| {
+            let mut compiler = Compiler::default();
+            let first = compiler.compile(&p, 48_000, &library, RenderOptions::default());
+            compiler.sent(&first);
+            let mut r = Renderer::new(first);
+            r.play(q(0));
+            let mut out = vec![0.0f32; 2_000];
+            r.process(&mut out, 2);
+            assert_eq!(starts(&out).1, 1);
+            let mut p = p.clone();
+            change(&mut p);
+            r.set_plan(compiler.compile(&p, 48_000, &library, RenderOptions::default()));
+            r.process(&mut out, 2);
+            starts(&out)
+        };
+        let ended = (vec![], 0);
+        assert_eq!(gone(&|p| edit::delete(p, &[t], TickRange { start: q(0), len: q(8) })), ended);
+        assert_eq!(gone(&|p| edit::update_clips(p, &[c], |c, _| c.active = false)), ended);
+        let empty = |p: &mut nova_core::project::Project| {
+            edit::edit_midi(p, c, |m| m.notes = Default::default());
+        };
+        assert_eq!(gone(&empty), ended);
+        // One that only gets another colour goes on.
+        assert_eq!(gone(&|p| edit::update_clips(p, &[c], |c, _| c.color = 3)), (vec![], 1));
+    }
+
+    /// Whatever is done while playing, every note that starts ends.
+    #[test]
+    fn no_note_hangs() {
+        use crate::plan::Compiler;
+        use nova_core::arrangement::{DeviceKind, Probe};
+        use nova_core::edit;
+        let q = Ticks::quarters;
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let notes =
+            (0..200).map(|i| note(40 + (i % 40) as u8, Ticks(Ticks::beat(16).0 * i), q(1 + i % 5), 100)).collect();
+        let (mut p, t) = keys(TickRange { start: q(0), len: q(50) }, notes);
+        let original = p.clone();
+        let library = Library { rate: 48_000, ..Default::default() };
+        let mut compiler = Compiler::default();
+        let first = compiler.compile(&p, 48_000, &library, RenderOptions::default());
+        compiler.sent(&first);
+        let mut r = Renderer::new(first);
+        let mut out = vec![0.0f32; 2 * 700];
+        let held = |out: &[f32]| (out[out.len() - 1] * 100.0).round() as i32;
+        let mut heard = 0;
+        for step in 0..3_000 {
+            let clip = p.track(t).unwrap().clips.first().map(|c| c.id);
+            match (rnd(12), clip) {
+                (0, _) => r.play(q(rnd(48) as i64)),
+                (1, _) => r.locate(q(rnd(48) as i64)),
+                (2, _) => r.jump(q(rnd(48) as i64), q(rnd(48) as i64)),
+                (3, Some(c)) => {
+                    edit::edit_midi(&mut p, c, |m| {
+                        let ids: Vec<_> = m.notes.iter().map(|n| n.id).filter(|_| rnd(3) == 0).collect();
+                        m.take(&ids);
+                    });
+                }
+                (4, Some(c)) => {
+                    edit::edit_midi(&mut p, c, |m| {
+                        let ids: Vec<_> = m.notes.iter().map(|n| n.id).collect();
+                        let by = Ticks(rnd(1_000_000) as i64);
+                        m.update(&ids, |n| (n.start, n.key) = (n.start + by, (n.key + 1) % 128));
+                    });
+                }
+                (5, Some(c)) => edit::update_clips(&mut p, &[c], |c, _| c.active = !c.active),
+                (6, _) => p.tempo = TempoMap::constant(60.0 + rnd(100) as f64),
+                (7, Some(c)) => {
+                    let at = edit::find(&p, c).unwrap().1.start + q(rnd(9) as i64);
+                    edit::split(&mut p, &[t], at);
+                }
+                (8, _) => edit::track_mut(&mut p, t).unwrap().mixer.solo = rnd(2) == 0,
+                (9, _) => p = original.clone(),
+                (10, _) => {
+                    p.loop_on = !p.loop_on;
+                    p.loop_brace = TickRange { start: q(rnd(20) as i64), len: Ticks(rnd(5_000_000) as i64 + 100) };
+                }
+                (11, _) => {
+                    // A delay in front changes the latency, hence the state of the graph.
+                    if edit::track_mut(&mut p, t).unwrap().chain.len() < 3 {
+                        let n = rnd(900) as u32;
+                        edit::insert_device(&mut p, t, 9, DeviceKind::Probe(Probe::Delay(n)));
+                    }
+                }
+                _ => {}
+            }
+            let update = compiler.compile(&p, 48_000, &library, RenderOptions::default());
+            compiler.sent(&update);
+            r.set_plan(update);
+            r.process(&mut out, 2);
+            heard += held(&out);
+            if step % 10 == 9 {
+                r.stop();
+                (0..4).for_each(|_| r.process(&mut out, 2));
+                assert_eq!(held(&out), 0, "step {step}");
+            }
+        }
+        assert!(heard > 1_000);
     }
 }

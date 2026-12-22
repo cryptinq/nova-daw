@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use nova_core::plugin::{Blob, PluginFormat, PluginId};
 use nova_engine::graph::{Block, CHUNK, Hosted, Processor, Transport};
+use nova_engine::notes::MAX_EVENTS;
 use vst::api::{SmpteFrameRate, TimeInfo, TimeInfoFlags};
 use vst::buffer::SendEventBuffer;
 use vst::editor::Editor;
@@ -18,7 +19,7 @@ use vst::host::{Host, HostBuffer, PluginInstance, PluginLoader};
 use vst::plugin::{Category, Plugin, PluginParameters};
 
 use crate::catalog::Entry;
-use crate::instance::{Gesture, Instance, Link, News, Param, silence};
+use crate::instance::{Gesture, Held, Instance, Link, News, Param, silence};
 use crate::preset::{self, Content, Preset};
 
 /// What the plug-in calls back, from any thread: only atomics and queues.
@@ -134,6 +135,7 @@ struct Audio {
     outputs: Vec<Vec<f32>>,
     pointers: HostBuffer<f32>,
     notes: SendEventBuffer,
+    held: Held,
 }
 
 struct Shared {
@@ -172,9 +174,13 @@ impl Hosted for Handle {
 impl Processor for Handle {
     fn process(&mut self, [l, r]: [&mut [f32]; 2], block: Block<'_>) {
         let (host, n) = (&self.0.host, l.len());
-        let Ok(mut guard) = self.0.audio.try_lock() else { return silence([l, r], block.aux) };
+        let miss = |out, aux| {
+            host.link.missed.store(true, Release);
+            silence(out, aux);
+        };
+        let Ok(mut guard) = self.0.audio.try_lock() else { return miss([l, r], block.aux) };
         let Some(a) = guard.as_mut().filter(|_| !host.link.fault.load(Acquire)) else {
-            return silence([l, r], block.aux);
+            return miss([l, r], block.aux);
         };
         // Inputs by pairs: the main one, then the side-chain. A single one gets the sum.
         let mono = a.inputs.len() == 1;
@@ -196,16 +202,26 @@ impl Processor for Handle {
             ch.fill(0.0);
         }
         host.set_time(&block.transport);
-        if !block.notes.is_empty() {
-            a.notes.store_events(block.notes.iter().map(|e| MidiEvent {
-                data: [(if e.on { 0x90 } else { 0x80 }) | (e.channel & 0x0F), e.key & 0x7F, e.velocity & 0x7F],
-                delta_frames: e.offset as i32,
+        let again = block.fresh || host.link.missed.swap(false, AcqRel);
+        if again || !block.notes.is_empty() {
+            let event = |status: u8, channel: u8, key: u8, velocity: u8, offset: usize| MidiEvent {
+                data: [status | (channel & 0x0F), key & 0x7F, velocity & 0x7F],
+                delta_frames: offset as i32,
                 live: false,
                 note_length: None,
                 note_offset: None,
                 detune: 0,
-                note_off_velocity: if e.on { 0 } else { e.velocity },
-            }));
+                note_off_velocity: if status == 0x80 { velocity } else { 0 },
+            };
+            let mut held = if again { std::mem::take(&mut a.held) } else { Held::default() };
+            let ends = held.release();
+            let ends = ends.map(|(c, k)| event(0x80, c, k, 0, 0));
+            block.notes.iter().for_each(|e| a.held.note(e));
+            let notes = block
+                .notes
+                .iter()
+                .map(|e| event(if e.on { 0x90 } else { 0x80 }, e.channel, e.key, e.velocity, e.offset));
+            a.notes.store_events(ends.chain(notes));
             a.plugin.process_events(a.notes.events());
         }
         // Every channel has `n` samples: `bind` cannot panic.
@@ -325,7 +341,8 @@ pub(crate) fn load(entry: &Entry, rate: u32) -> Result<Box<dyn Instance>, String
         inputs: vec![vec![0.0; CHUNK]; inputs],
         outputs: vec![vec![0.0; CHUNK]; outputs],
         pointers: HostBuffer::new(inputs, outputs),
-        notes: SendEventBuffer::new(1_024),
+        notes: SendEventBuffer::new(MAX_EVENTS + 2_048),
+        held: Held::default(),
     };
     Ok(Box::new(Vst2 {
         name: entry.id.name.clone(),

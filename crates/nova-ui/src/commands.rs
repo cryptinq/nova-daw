@@ -210,10 +210,15 @@ pub fn run(nova: &mut Nova, action: Action) {
                 });
             }
         }
-        Action::NewAudioTrack => {
+        Action::NewMidiClip => crate::midi_clip::insert(nova),
+        Action::NewAudioTrack | Action::NewMidiTrack => {
+            let (kind, label) = match action {
+                Action::NewMidiTrack => (TrackKind::Midi, s::INSERT_MIDI_TRACK),
+                _ => (TrackKind::Audio, s::INSERT_AUDIO_TRACK),
+            };
             let after = nova.arrange.selection.tracks(&p).iter().filter_map(|t| p.track_index(*t)).max();
             let mut id = TrackId(0);
-            nova.history.edit(s::UNDO_NEW_TRACK, |p| id = edit::add_track(p, TrackKind::Audio, after.map(|i| i + 1)));
+            nova.history.edit(label, |p| id = edit::add_track(p, kind, after.map(|i| i + 1)));
             nova.arrange.selection = Selection::Tracks(vec![id]);
         }
         Action::NewReturn => {
@@ -489,7 +494,8 @@ fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: S
     for &id in ids {
         let Some((_, c)) = edit::find(&p, id) else { continue };
         let c = c.clone();
-        let ClipContent::Audio { asset, .. } = c.clip.content;
+        // Only audio has samples to rewrite.
+        let Some((asset, _)) = c.clip.audio() else { continue };
         let src = source_audio(nova, asset)?;
         let region = edit::source_region(&p, &c);
         let clamp = |f: i64| f.clamp(0, src.frames as i64) as usize;
@@ -525,6 +531,9 @@ fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: S
         });
         written.push((aid, new));
     }
+    if written.is_empty() {
+        return Ok(());
+    }
     for (aid, d) in &written {
         nova.media.insert(*aid, d);
     }
@@ -557,6 +566,10 @@ fn consolidate(nova: &mut Nova) -> Result<(), String> {
     let mut new_ids = Vec::new();
     for tid in tracks {
         let Some(track) = p0.track(tid) else { continue };
+        if track.kind == TrackKind::Midi {
+            new_ids.extend(crate::midi_clip::consolidate(&mut p, tid, range));
+            continue;
+        }
         let Some(first) = track.clips.iter().find(|c| c.end() > range.start && c.start < range.end()) else { continue };
         let name = first.clip.name.clone();
         let a = p0.tempo.sample_at(range.start, rate);

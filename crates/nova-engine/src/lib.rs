@@ -3,6 +3,7 @@
 
 pub mod audio_data;
 pub mod graph;
+pub mod notes;
 pub mod offline;
 pub mod plan;
 pub mod pool;

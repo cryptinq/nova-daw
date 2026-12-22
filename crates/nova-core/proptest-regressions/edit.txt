@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc e4915f444d97533eaef5ba8da17a7087b06ddb31e3262ef0c953d6077ac4a801 # shrinks to ops = [InsertTime(10, 3), Move(3, -4, -1, true), Delete(0, 14, 1), Resize(6, false, 0)]
 cc 74ebeb7450ded64c0e9882f8baa787eb0ef3acfebdd3759eec5e3b7540991e95 # shrinks to ops = [Warp(1, true), Resize(1, true, 10), Split(0, 24), Bpm(1, 52)]
+cc 02c4ac4e28941c400a24ccfac9f5d601f53c42a6528ab9142fcccf99b1443768 # shrinks to ops = [Stretch(2, true, 28)]

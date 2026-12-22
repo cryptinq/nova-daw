@@ -324,7 +324,7 @@ fn clip_view_crops_and_reverses_the_played_part() {
     let clip = |h: &Harness<'static, Nova>| h.state().project().tracks[1].clips[1].clone();
     let before = clip(&h);
     let source = |h: &Harness<'static, Nova>| {
-        let nova_core::arrangement::ClipContent::Audio { asset, offset } = clip(h).clip.content;
+        let (asset, offset) = clip(h).clip.audio().unwrap();
         (h.state().media.library().files[&asset].clone(), offset as usize)
     };
     let (file, offset) = source(&h);
@@ -902,4 +902,83 @@ fn plugin_settings() {
         h.snapshot(format!("settings_plugins_x{scale}"));
         results.extend_harness(&mut h);
     }
+}
+
+/// The harness takes a quarter of a second per event: too slow for a double-click as set.
+fn double_click(h: &mut Harness<'static, Nova>, at: egui::Pos2) {
+    h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 2.0);
+    for _ in 0..2 {
+        h.drag_at(at);
+        h.drop_at(at);
+    }
+    h.run_steps(3);
+}
+
+/// A MIDI track with a looped clip of a few notes, stretched to twice its loop, and an empty one.
+fn midi_harness(scale: f32) -> Harness<'static, Nova> {
+    use nova_core::arrangement::TrackKind;
+    use nova_core::notes::Note;
+    use nova_core::project::TickRange;
+    let mut h = arrangement_harness(scale);
+    h.state_mut().history.edit("setup", |p| {
+        let t = nova_core::edit::add_track(p, TrackKind::Midi, Some(1));
+        let q = Ticks::quarters;
+        let c = nova_core::edit::add_midi_clip(p, t, TickRange { start: q(0), len: q(4) }).unwrap();
+        nova_core::edit::update_clips(p, &[c], |c, _| c.name = "Bass line".into());
+        nova_core::edit::edit_midi(p, c, |m| {
+            let s = Ticks::beat(16);
+            m.put([(36, 0, 3), (36, 4, 2), (43, 6, 2), (48, 8, 4), (46, 12, 1), (43, 13, 3)].map(|(k, at, len)| {
+                Note { on: k != 46, ..Note::new(k, Ticks(s.0 * at), Ticks(s.0 * len), (30 + at * 7) as u8) }
+            }));
+        });
+        nova_core::edit::resize(p, c, nova_core::edit::Edge::End, q(10), Ticks(1));
+        nova_core::edit::add_midi_clip(p, t, TickRange { start: q(12), len: q(4) });
+    });
+    let c = h.state().project().tracks[1].clips[0].id;
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Clips(vec![c]);
+    h.state_mut().clip_view.open = true;
+    h.set_size(egui::vec2(1280.0, 720.0));
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn midi_clips() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = midi_harness(scale);
+        assert_named(&h);
+        h.snapshot(format!("midi_clips_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn midi_tracks_and_clips_are_made_from_the_keyboard_and_the_mouse() {
+    use nova_core::arrangement::TrackKind;
+    let mut h = harness(1.0, |_| {});
+    h.set_size(egui::vec2(1440.0, 700.0));
+    h.run_steps(2);
+    let cmd_shift = egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND };
+    h.key_press_modifiers(cmd_shift, egui::Key::T);
+    h.run_steps(2);
+    assert_eq!(h.state().project().tracks[0].kind, TrackKind::Midi);
+    h.key_press_modifiers(cmd_shift, egui::Key::M);
+    h.run_steps(2);
+    let clips = |h: &Harness<'static, Nova>| -> Vec<(Ticks, Ticks)> {
+        h.state().project().tracks[0].clips.iter().map(|c| (c.start, c.len)).collect()
+    };
+    assert_eq!(clips(&h), [(Ticks::ZERO, Ticks::quarters(4))]);
+    // Double-click in the empty lane: one bar from there.
+    let lanes = h.state().arrange.lanes();
+    let x = lanes.left() + h.state().arrange.px_per_quarter * 6.0;
+    let at = egui::pos2(x + 1.0, lanes.top() + 40.0);
+    double_click(&mut h, at);
+    assert_eq!(clips(&h)[1], (Ticks::quarters(6), Ticks::quarters(4)));
+    // Consolidated, the two become one that writes its notes out.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::J);
+    h.run_steps(2);
+    assert_eq!(clips(&h), [(Ticks::ZERO, Ticks::quarters(10))]);
 }

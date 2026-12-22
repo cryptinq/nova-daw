@@ -14,6 +14,7 @@ use nova_core::arrangement::{DeviceId, DeviceKind, Probe, TrackId, TrackKind};
 use nova_core::mixer::{self, EdgeKind, Monitor, Output, Tap, db_gain};
 use nova_core::project::Project;
 
+use crate::notes::{NoteDelay, NotePlan, NotePlayer};
 use crate::plan::{ClipEvent, RenderOptions, RenderPlan, render_events};
 
 /// Largest number of frames the graph processes at once.
@@ -95,6 +96,13 @@ impl PartialEq for HostedRef {
     }
 }
 
+/// What a track's clips play.
+#[derive(Debug, Clone, Default)]
+pub struct TrackEvents {
+    pub clips: Arc<[ClipEvent]>,
+    pub notes: NotePlan,
+}
+
 #[derive(Debug, Clone)]
 pub struct NodePlan {
     pub id: TrackId,
@@ -103,7 +111,10 @@ pub struct NodePlan {
     /// Latency of the node's inputs, applied to its own clips.
     pub clip_delay: usize,
     pub events: Arc<[ClipEvent]>,
-    /// Clips heard: not silenced by a solo elsewhere or by monitoring the input.
+    pub notes: NotePlan,
+    /// The track's own sound is not silenced by a solo elsewhere.
+    pub heard: bool,
+    /// Clips play: heard, and not replaced by the input.
     pub clips_on: bool,
     pub monitor: Monitor,
     pub arm: bool,
@@ -133,6 +144,8 @@ pub struct GraphPlan {
     pub latency: usize,
     /// Smoothing length of the gains, in samples.
     pub ramp: u32,
+    /// Starting in the middle of a note plays it.
+    pub chase: bool,
     /// RMS smoothing per sample.
     pub rms: f32,
     /// Node of a track, sorted by track.
@@ -176,7 +189,7 @@ impl GraphPlan {
         rate: u32,
         opts: RenderOptions,
         hosted: &HostedDevices,
-        mut events: impl FnMut(&nova_core::arrangement::Track) -> Arc<[ClipEvent]>,
+        mut events: impl FnMut(&nova_core::arrangement::Track) -> TrackEvents,
     ) -> GraphPlan {
         let tracks: Vec<_> = p.all_tracks().collect();
         let mut index: Vec<(TrackId, usize)> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
@@ -278,12 +291,15 @@ impl GraphPlan {
             aux_at.extend(extra);
             let volume = if t.active { db_gain(t.mixer.volume_db) } else { 0.0 };
             let heard = solo.as_ref().is_none_or(|s| s.sources.contains(&t.id));
+            let TrackEvents { clips, notes } = if t.kind.has_clips() { events(t) } else { TrackEvents::default() };
             nodes[v] = Some(NodePlan {
                 id: t.id,
                 edges,
                 devices,
                 clip_delay: start as usize,
-                events: if t.kind == TrackKind::Audio { events(t) } else { Arc::from([]) },
+                events: clips,
+                notes,
+                heard,
                 clips_on: heard && t.routing.monitor != Monitor::In,
                 monitor: t.routing.monitor,
                 arm: t.mixer.arm,
@@ -312,6 +328,7 @@ impl GraphPlan {
             levels: ends,
             outs: outs.into_iter().map(|(o, at)| OutPlan { delay: (latency - at) as usize, ..o }).collect(),
             latency: latency as usize,
+            chase: opts.chase_notes,
             ramp: (RAMP_SECONDS * rate as f64) as u32,
             rms: 1.0 - (-1.0 / (RMS_SECONDS * rate as f64)).exp() as f32,
             index,
@@ -439,6 +456,8 @@ pub struct Block<'a> {
     pub transport: Transport,
     /// Notes for this block, in order.
     pub notes: &'a [NoteEvent],
+    /// The device was off until now: notes it may still hold must end.
+    pub fresh: bool,
     /// Extra outputs, to fill.
     pub aux: &'a mut [Stereo<f32>],
 }
@@ -466,16 +485,34 @@ enum ProbeState {
     Delay(DelayLine),
     Invert,
     Subtract,
+    Keys(u32),
 }
 
 impl Processor for ProbeState {
     fn process(&mut self, [l, r]: [&mut [f32]; 2], block: Block<'_>) {
+        if let ProbeState::Keys(held) = self {
+            l.fill(0.0);
+            let mut done = 0;
+            for e in block.notes {
+                r[done..e.offset].fill(*held as f32 * 0.01);
+                done = e.offset;
+                if e.on {
+                    l[e.offset] += e.velocity as f32 / 127.0;
+                    *held += 1;
+                } else {
+                    *held -= 1;
+                }
+            }
+            r[done..].fill(*held as f32 * 0.01);
+            return;
+        }
         let side = |c: usize, i: usize| block.side.map_or(0.0, |s| s[c][i]);
         for i in 0..l.len() {
             (l[i], r[i]) = match self {
                 ProbeState::Delay(d) => d.next(l[i], r[i]),
                 ProbeState::Invert => (-l[i], -r[i]),
                 ProbeState::Subtract => (l[i] - side(0, i), r[i] - side(1, i)),
+                ProbeState::Keys(_) => (l[i], r[i]),
             };
         }
     }
@@ -498,6 +535,7 @@ fn build(d: &DevicePlan) -> Box<dyn Processor> {
         DeviceKind::Probe(Probe::Delay(n)) => ProbeState::Delay(DelayLine::new(*n as usize)),
         DeviceKind::Probe(Probe::Invert) => ProbeState::Invert,
         DeviceKind::Probe(Probe::Subtract) => ProbeState::Subtract,
+        DeviceKind::Probe(Probe::Keys) => ProbeState::Keys(0),
     })
 }
 
@@ -511,6 +549,7 @@ struct EdgeState {
 struct DeviceState {
     delay: DelayLine,
     processor: Box<dyn Processor>,
+    fresh: bool,
     aux: Vec<Stereo<f32>>,
 }
 
@@ -532,6 +571,8 @@ struct NodeState {
     input_gain: Ramp,
     matrix: [Ramp; 4],
     mean_square: [f32; 2],
+    player: NotePlayer,
+    late_notes: NoteDelay,
 }
 
 /// Levels of one track, written by the audio threads and read by the interface.
@@ -630,6 +671,7 @@ impl GraphState {
             let device = |d: &DevicePlan| DeviceState {
                 delay: DelayLine::new(d.delay),
                 processor: build(d),
+                fresh: true,
                 aux: (0..d.extra_outputs()).map(|_| stereo()).collect(),
             };
             RwLock::new(NodeState {
@@ -647,6 +689,8 @@ impl GraphState {
                 input_gain: Ramp::new(if n.monitor == Monitor::In || n.arm { 1.0 } else { 0.0 }),
                 matrix: n.matrix.map(Ramp::new),
                 mean_square: [0.0; 2],
+                player: NotePlayer::default(),
+                late_notes: NoteDelay::default(),
             })
         };
         GraphState {
@@ -699,12 +743,15 @@ impl GraphState {
             for (d, ds) in n.devices.iter().zip(&mut s.devices) {
                 if let Some(j) = on.devices.iter().position(|x| x.same_processor(d)) {
                     std::mem::swap(&mut ds.processor, &mut o.devices[j].processor);
+                    ds.fresh = o.devices[j].fresh;
                     ds.delay.take_over(&mut o.devices[j].delay);
                 }
             }
             s.clip_delay.take_over(&mut o.clip_delay);
             (s.clip_gain, s.input_gain, s.matrix) = (o.clip_gain, o.input_gain, o.matrix);
             s.mean_square = o.mean_square;
+            std::mem::swap(&mut s.player, &mut o.player);
+            std::mem::swap(&mut s.late_notes, &mut o.late_notes);
         }
         if let (Ok(mut s), Ok(mut o)) = (self.outs.try_write(), old.outs.try_write()) {
             s.click.take_over(&mut o.click);
@@ -752,8 +799,12 @@ impl GraphState {
         }
         // The track's own clips, late by as much as its inputs.
         s.busy[..n].fill(false);
-        s.clip_gain.aim(if np.clips_on { 1.0 } else { 0.0 }, plan.ramp);
-        let has_clips = !np.events.is_empty() || np.clip_delay > 0;
+        s.player.play(&np.notes, chunk, np.clips_on, plan.chase);
+        let instrument = np.devices.iter().position(|d| d.kind.is_instrument());
+        // The gain of the track's own sound: its clips, or its instrument.
+        let own = if instrument.is_some() { np.heard } else { np.clips_on };
+        s.clip_gain.aim(if own { 1.0 } else { 0.0 }, plan.ramp);
+        let has_clips = instrument.is_none() && (!np.events.is_empty() || np.clip_delay > 0);
         if has_clips {
             let [l, r] = &mut s.fx;
             l[..n].fill(0.0);
@@ -812,13 +863,25 @@ impl GraphState {
                     s.side[1][f] = s.side[1][f] * dp.mix + r[f] * (1.0 - dp.mix);
                 }
             }
+            let plays = instrument == Some(k);
+            if plays {
+                s.late_notes.run(&s.player.events, dp.at, n);
+            }
             let block = Block {
                 side: fed.then_some([&s.side[0][..n], &s.side[1][..n]]),
                 transport: render.transport(chunk, dp.at),
-                notes: &[],
+                notes: if plays { &s.late_notes.out } else { &[] },
+                fresh: std::mem::take(&mut d.fresh),
                 aux: &mut d.aux,
             };
             d.processor.process([&mut l[..n], &mut r[..n]], block);
+            if plays {
+                for f in 0..n {
+                    let g = s.clip_gain.next();
+                    l[f] *= g;
+                    r[f] *= g;
+                }
+            }
             chain.devices[k].1.raise_all(&s.fx, n);
         }
         for (g, t) in s.matrix.iter_mut().zip(np.matrix) {

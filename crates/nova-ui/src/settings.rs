@@ -172,6 +172,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
         ui.checkbox(&mut nova.view.compensation, s::DELAY_COMPENSATION);
         ui.checkbox(&mut nova.view.edge_fades, s::CLIP_EDGE_FADES);
+        ui.checkbox(&mut nova.view.chase_notes, s::CHASE_NOTES);
     });
     if let Some(c) = apply {
         let project = nova.project().clone();

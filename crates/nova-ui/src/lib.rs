@@ -11,6 +11,7 @@ pub mod files;
 pub mod grid;
 pub mod keymap;
 pub mod media;
+pub mod midi_clip;
 pub mod mixer_view;
 pub mod nav;
 pub mod plugins;

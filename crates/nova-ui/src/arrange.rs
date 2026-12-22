@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use nova_core::arrangement::{ClipContent, Placement, PlacementId, Track, TrackId, TrackKind};
+use nova_core::arrangement::{Placement, PlacementId, Track, TrackId, TrackKind};
 use nova_core::edit::{self, Clipboard, Edge};
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{PPQ, Ticks};
@@ -658,8 +658,10 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     // Fade handles of the hovered clip.
     if let Some((id, cr)) = hovered_clip
         && let Some((_, c)) = edit::find(&project, id)
+        && c.clip.audio().is_some()
         && cr.height() - TITLE_HEIGHT >= FADE_HANDLE_MIN_HEIGHT
     {
+        // MIDI clips have no fades.
         for (pos, _) in fade_handles(&nova.arrange.xform(), lanes, c, cr) {
             painter.rect(
                 Rect::from_center_size(pos, vec2(HANDLE, HANDLE)),
@@ -737,19 +739,21 @@ fn draw_clip(
     let (title, body, wave) = clip_colors(&th, c.clip.color, c.clip.active, selected);
     let r = theme::RADIUS;
     let title_rect = Rect::from_min_max(cr.min, pos2(cr.right(), (cr.top() + TITLE_HEIGHT).min(cr.bottom())));
-    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let audio = c.clip.audio().map(|a| a.0);
     let st = &nova.arrange;
     let rms_col = theme::mix(wave, Color32::WHITE, 0.25);
     let ppp = painter.ctx().pixels_per_point();
-    let asset_info = project.assets.get(&asset);
+    let asset_info = audio.and_then(|a| project.assets.get(&a));
     // Source frames per point, from the part of the file the clip plays.
     let (offset, region_end) = edit::source_region(project, c);
     let frames_per_px = (region_end - offset).max(1) as f64 / cr.width().max(1.0) as f64;
     let gain = c.clip.gain() * st.wave_zoom;
     let on_gpu = match gpu {
-        Some((list, upload, canvas)) => match (upload.index.get(&asset), asset_info) {
-            (Some(&source), Some(a)) => {
+        Some((list, upload, canvas)) => match (audio.map_or(Some(&0), |a| upload.index.get(&a)), audio.is_none()) {
+            (Some(&source), midi) if midi || asset_info.is_some() => {
                 let folded = row_h <= FOLDED_HEIGHT;
+                // Without a length, only the body and the title are drawn.
+                let frames = asset_info.filter(|_| !folded).map_or(0.0, |a| a.frames as f32);
                 list.push(crate::wave_gpu::Instance {
                     rect: [
                         (cr.left() - canvas.left()) * ppp,
@@ -762,7 +766,7 @@ fn draw_clip(
                     source,
                     peak_color: crate::wave_gpu::pack(wave),
                     rms_color: crate::wave_gpu::pack(rms_col),
-                    source_len: if folded { 0.0 } else { a.frames as f32 },
+                    source_len: frames,
                     title_color: crate::wave_gpu::pack(title),
                     body_color: crate::wave_gpu::pack(body),
                     title_h: title_rect.height() * ppp,
@@ -780,18 +784,27 @@ fn draw_clip(
         painter.rect_filled(title_rect, egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, title);
     }
     let text_col = if c.clip.active { th.on_accent } else { th.lane };
-    let galley_rect = title_rect.shrink2(vec2(theme::GRID, 0.0));
-    painter.with_clip_rect(galley_rect.intersect(painter.clip_rect())).text(
-        galley_rect.left_center(),
-        Align2::LEFT_CENTER,
-        &c.clip.name,
-        theme::body(theme::SIZE_SMALL),
-        text_col,
-    );
+    let name_rect = title_rect.shrink2(vec2(theme::GRID, 0.0));
+    if name_rect.width() > theme::GRID && !c.clip.name.is_empty() {
+        let text = painter.layout_no_wrap(c.clip.name.clone(), theme::body(theme::SIZE_SMALL), text_col);
+        let at = Align2::LEFT_CENTER.anchor_size(name_rect.left_center(), text.size()).min;
+        // A clip rectangle of its own costs a draw call: only for names that need it.
+        if text.size().x > name_rect.width() {
+            painter.with_clip_rect(name_rect.intersect(painter.clip_rect())).galley(at, text, text_col);
+        } else {
+            painter.galley(at, text, text_col);
+        }
+    }
     if row_h <= FOLDED_HEIGHT {
         return;
     }
     let band = Rect::from_min_max(pos2(cr.left(), title_rect.bottom()), cr.max);
+    if let Some(m) = c.clip.midi() {
+        let off = theme::mix(body, wave, 0.4);
+        painter.add(crate::midi_clip::notes_mesh(c, m, cr, band, band.intersect(painter.clip_rect()), wave, off));
+        return;
+    }
+    let Some(asset) = audio else { return };
     let Some(peaks) = nova.media.peaks(asset) else {
         let msg = match nova.media.error(asset) {
             Some(e) => e.to_owned(),
@@ -924,7 +937,7 @@ fn lane_input(
     let hit = |pos: Pos2| -> Hit {
         let Some((id, cr)) = hovered.filter(|(_, cr)| cr.contains(pos)) else { return Hit::Empty };
         let Some((_, c)) = edit::find(&project, id) else { return Hit::Empty };
-        if cr.height() - TITLE_HEIGHT >= FADE_HANDLE_MIN_HEIGHT {
+        if c.clip.audio().is_some() && cr.height() - TITLE_HEIGHT >= FADE_HANDLE_MIN_HEIGHT {
             for (hp, (fin, curve)) in fade_handles(&xf, lanes, c, cr) {
                 if hp.distance(pos) <= HANDLE {
                     return Hit::Fade(id, fin, curve);
@@ -976,7 +989,8 @@ fn lane_input(
                 Drag::Move { ids, base, grab_t: t, grab_track: track_i, anchor, copy: mods.command }
             }
             Hit::Edge(id, edge) => {
-                let warped = edit::find(&project, id).is_some_and(|(_, c)| c.clip.warp.is_some());
+                let warped =
+                    edit::find(&project, id).is_some_and(|(_, c)| c.clip.warp.is_some() || c.clip.midi().is_some());
                 let stretch = mods.shift && warped;
                 nova.history.begin_gesture(if stretch { s::UNDO_STRETCH } else { s::UNDO_RESIZE_CLIP });
                 Drag::Resize { id, edge, base, stretch }
@@ -1059,6 +1073,13 @@ fn lane_input(
             }
             Some(Drag::Slide { id, base, grab_x }) => {
                 let Some((_, c)) = edit::find(&base, id) else { return };
+                if c.clip.midi().is_some() {
+                    let by = Ticks::quarters(1).0 as f64 * ((pos.x - grab_x) / nova.arrange.px_per_quarter) as f64;
+                    let at = nova.arrange.snap(&base, c.start + Ticks(by.round() as i64), free, &[]);
+                    let by = at - c.start;
+                    nova.history.edit(s::UNDO_SLIDE, |p| crate::midi_clip::slide(p, &base, id, by));
+                    return;
+                }
                 let (a, b) = edit::source_region(&base, c);
                 let width = (c.len.as_quarters() * nova.arrange.px_per_quarter as f64).max(1.0);
                 let frames = ((grab_x - pos.x) as f64 * (b - a) as f64 / width).round() as i64;
@@ -1140,12 +1161,21 @@ fn lane_input(
             }
         }
     }
-    // Double-clicking a clip's title opens the Clip View.
+    // Double-clicking a clip's title opens the Clip View; the empty lane of a MIDI track gets a
+    // new clip.
     if resp.double_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
-        && matches!(hit(pos), Hit::Title(_))
     {
-        nova.clip_view.open = true;
+        match hit(pos) {
+            Hit::Title(_) => nova.clip_view.open = true,
+            Hit::Empty => {
+                let track = row_at(rws, pos.y).map(|i| &project.tracks[i]).filter(|t| t.kind == TrackKind::Midi);
+                if let Some(t) = track {
+                    crate::midi_clip::insert_at(nova, t.id, nova.view.insert);
+                }
+            }
+            _ => {}
+        }
     }
     if resp.secondary_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
@@ -1461,7 +1491,11 @@ fn track_name(nova: &mut Nova, ui: &mut Ui, t: &Track) {
 
 fn insert_menu(nova: &mut Nova, ui: &mut Ui) {
     use crate::keymap::Action as A;
-    for (label, action) in [(s::INSERT_AUDIO_TRACK, A::NewAudioTrack), (s::INSERT_RETURN, A::NewReturn)] {
+    for (label, action) in [
+        (s::INSERT_AUDIO_TRACK, A::NewAudioTrack),
+        (s::INSERT_MIDI_TRACK, A::NewMidiTrack),
+        (s::INSERT_RETURN, A::NewReturn),
+    ] {
         let shortcut = nova.keymap.shortcut(action).unwrap_or_default();
         if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
             crate::commands::run(nova, action);
@@ -1478,7 +1512,7 @@ pub fn track_menu(nova: &mut Nova, resp: &egui::Response, t: &Track) {
     }
     resp.context_menu(|ui| {
         let mut items = vec![(s::RENAME, A::Rename)];
-        if matches!(t.kind, TrackKind::Audio | TrackKind::Group) {
+        if t.kind.has_clips() || t.kind == TrackKind::Group {
             items.push((s::DUPLICATE_TRACK, A::Duplicate));
             items.push((s::GROUP_TRACKS, A::GroupTracks));
         }
@@ -1503,7 +1537,7 @@ pub fn track_menu(nova: &mut Nova, resp: &egui::Response, t: &Track) {
 /// The clips inside a group, in small on the group's row.
 fn group_summary(nova: &Nova, painter: &egui::Painter, p: &Project, i: usize, lanes: Rect, top: f32, h: f32) {
     let th = Theme::current(painter.ctx());
-    let inside: Vec<_> = p.tracks[i + 1..p.subtree_end(i)].iter().filter(|t| t.kind == TrackKind::Audio).collect();
+    let inside: Vec<_> = p.tracks[i + 1..p.subtree_end(i)].iter().filter(|t| t.kind.has_clips()).collect();
     let step = (h - 2.0) / inside.len().max(1) as f32;
     for (k, t) in inside.iter().enumerate() {
         let y = top + 1.0 + k as f32 * step;
@@ -1578,7 +1612,7 @@ impl ArrangeState {
                     self.heights.insert(t.id, DEFAULT_TRACK_HEIGHT);
                 }
             }
-            TrackKind::Audio => self.toggle_fold(t.id),
+            TrackKind::Audio | TrackKind::Midi => self.toggle_fold(t.id),
         }
     }
 

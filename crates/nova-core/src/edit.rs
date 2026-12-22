@@ -9,6 +9,7 @@ use crate::arrangement::{
     Track, TrackId, TrackKind,
 };
 use crate::mixer::{Input, MAX_RETURNS, Output, Tap, clean_references, try_edit};
+use crate::notes::{Midi, Window};
 use crate::project::{Locator, Project, TickRange};
 use crate::time::{Meter, Signature, SignatureChange, Ticks};
 use crate::warp::{Warp, WarpMap, WarpMode};
@@ -36,7 +37,7 @@ fn clamp_fades(f: Fades, len: Ticks) -> Fades {
 
 /// Frame of the file that an audio clip plays at `t` (beyond its edges too).
 pub fn frame_at(p: &Project, c: &Placement, t: Ticks) -> f64 {
-    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let Some((asset, offset)) = c.clip.audio() else { return 0.0 };
     match &c.clip.warp {
         Some(w) => w.map.frame_at(t - c.start + w.start),
         None => (offset + source_frames(p, asset, c.start, t)) as f64,
@@ -45,7 +46,7 @@ pub fn frame_at(p: &Project, c: &Placement, t: Ticks) -> f64 {
 
 /// Position where an audio clip plays, or would play, a frame of its file.
 pub fn tick_of_frame(p: &Project, c: &Placement, frame: f64) -> Ticks {
-    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let Some((asset, offset)) = c.clip.audio() else { return c.start };
     match &c.clip.warp {
         Some(w) => c.start - w.start + w.map.time_at(frame),
         None => {
@@ -58,8 +59,10 @@ pub fn tick_of_frame(p: &Project, c: &Placement, frame: f64) -> Ticks {
 /// The placement with its start moved to `t`; the content stays where it was in time.
 pub fn trim_start(p: &Project, pl: &Placement, t: Ticks) -> Placement {
     let mut clip = (*pl.clip).clone();
-    let ClipContent::Audio { asset, .. } = clip.content;
-    clip.content = ClipContent::Audio { asset, offset: frame_at(p, pl, t).round() as i64 };
+    match &mut clip.content {
+        ClipContent::Audio { offset, .. } => *offset = frame_at(p, pl, t).round() as i64,
+        ClipContent::Midi(m) => m.window = m.window.moved(t - pl.start),
+    }
     if let Some(w) = &mut clip.warp {
         w.start = w.start + (t - pl.start);
     }
@@ -115,10 +118,10 @@ pub fn clear(p: &mut Project, track: TrackId, range: TickRange) {
     }
 }
 
-/// Puts a clip on a lane, replacing what it covers. Returns its id. Only audio tracks hold
-/// clips.
+/// Puts a clip on a lane, replacing what it covers. Returns its id. A track only
+/// holds clips of its kind.
 pub fn place(p: &mut Project, track: TrackId, mut pl: Placement) -> PlacementId {
-    if pl.len <= Ticks::ZERO || !p.track(track).is_some_and(|t| t.kind == TrackKind::Audio) {
+    if pl.len <= Ticks::ZERO || !p.track(track).is_some_and(|t| t.kind.holds(&pl.clip)) {
         return pl.id;
     }
     clear(p, track, TickRange { start: pl.start, len: pl.len });
@@ -143,12 +146,12 @@ pub fn add_asset(p: &mut Project, asset: Asset) -> AssetId {
     id
 }
 
-/// Adds an audio track at `index` (the end when `None`).
+/// Adds an audio or MIDI track at `index` (the end when `None`).
 pub fn add_track(p: &mut Project, kind: TrackKind, index: Option<usize>) -> TrackId {
     let id = TrackId(p.alloc_id());
     let n = p.tracks.len();
     let color = ((n as u64 * 7) % COLORS as u64) as u8;
-    let name = format!("{} Audio", n + 1);
+    let name = format!("{} {}", n + 1, if kind == TrackKind::Midi { "MIDI" } else { "Audio" });
     let at = index.unwrap_or(n).min(n);
     let mut t = Track::new(id, kind, name, color);
     // Between two tracks of a group, the new one joins it.
@@ -234,10 +237,19 @@ pub fn device_mut(p: &mut Project, id: DeviceId) -> Option<&mut Device> {
     Some(Arc::make_mut(&mut track_mut(p, t)?.chain[i]))
 }
 
-/// Whether a device can sit on a track. Instruments need notes, which no track carries yet.
+/// Whether a device can sit on a track. Instruments need notes.
 pub fn accepts(t: &Track, kind: &DeviceKind) -> bool {
-    let _ = t;
-    !matches!(kind, DeviceKind::Plugin(p) if p.instrument)
+    t.kind == TrackKind::Midi || !kind.is_instrument()
+}
+
+/// A track has one instrument, before its audio effects: `new` ones replace the one there.
+fn settle_instrument(chain: &mut Vec<Arc<Device>>, new: &[DeviceId]) {
+    let instrument = |d: &Arc<Device>| d.kind.is_instrument();
+    let keep =
+        chain.iter().rev().find(|d| instrument(d) && new.contains(&d.id)).or(chain.iter().find(|d| instrument(d)));
+    let Some(keep) = keep.map(|d| d.id) else { return };
+    chain.retain(|d| d.id == keep || !instrument(d));
+    chain.sort_by_key(|d| d.id != keep);
 }
 
 /// Puts a new device at `index` of a track's chain. `None` when the track refuses it.
@@ -248,6 +260,9 @@ pub fn insert_device(p: &mut Project, track: TrackId, index: usize, kind: Device
     let id = DeviceId(p.alloc_id());
     let chain = &mut track_mut(p, track)?.chain;
     chain.insert(index.min(chain.len()), Arc::new(Device { id, on: true, kind, sidechain: None }));
+    settle_instrument(chain, &[id]);
+    // What listened to a replaced instrument.
+    follow_devices(p);
     Some(id)
 }
 
@@ -276,6 +291,9 @@ pub fn place_devices(p: &mut Project, ids: &[DeviceId], track: TrackId, index: u
             if let Some(t) = track_mut(p, track) {
                 t.chain.insert(before + k, d);
             }
+        }
+        if let Some(t) = track_mut(p, track) {
+            settle_instrument(&mut t.chain, &placed);
         }
         // An input that listens to an extra output follows its device.
         follow_devices(p);
@@ -307,6 +325,10 @@ pub fn paste_devices(p: &mut Project, devices: &[Arc<Device>], track: TrackId, i
             });
         }
         placed.push(id);
+    }
+    if let Some(t) = track_mut(p, track) {
+        settle_instrument(&mut t.chain, &placed);
+        placed.retain(|id| t.chain.iter().any(|d| d.id == *id));
     }
     follow_devices(p);
     placed
@@ -483,6 +505,34 @@ pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: T
     Some(Placement { id: PlacementId(0), start, len: end - start, clip: Arc::new(clip) })
 }
 
+/// A new, empty MIDI clip.
+pub fn add_midi_clip(p: &mut Project, track: TrackId, range: TickRange) -> Option<PlacementId> {
+    let t = p.track(track).filter(|t| t.kind == TrackKind::Midi && !range.is_empty())?;
+    let clip = Clip {
+        name: String::new(),
+        color: t.color,
+        active: true,
+        gain_db: 0.0,
+        fades: Fades::default(),
+        content: ClipContent::Midi(Midi::new(range.len)),
+        warp: None,
+    };
+    let pl = Placement { id: PlacementId(0), start: range.start, len: range.len, clip: Arc::new(clip) };
+    Some(place(p, track, pl))
+}
+
+/// Changes the notes or the window of a MIDI clip.
+pub fn edit_midi<R>(p: &mut Project, id: PlacementId, f: impl FnOnce(&mut Midi) -> R) -> Option<R> {
+    let (tid, _) = find(p, id)?;
+    let c = track_mut(p, tid)?.clips.iter_mut().find(|c| c.id == id)?;
+    Arc::make_mut(&mut c.clip).midi_mut().map(f)
+}
+
+/// Which part of its content a MIDI clip plays.
+pub fn set_window(p: &mut Project, id: PlacementId, window: Window) {
+    edit_midi(p, id, |m| m.window = window);
+}
+
 /// Imports a file as a clip on `track` at `start`; the track takes the file's name while its
 /// name is automatic.
 pub fn import_audio(p: &mut Project, track: TrackId, asset: Asset, start: Ticks, name: &str) -> Option<PlacementId> {
@@ -557,7 +607,12 @@ pub fn paste(p: &mut Project, clip: &Clipboard, first_track: TrackId, at: Ticks)
     let Some(base) = p.track_index(first_track) else { return Vec::new() };
     let mut written = Vec::new();
     for (i, lane) in clip.lanes.iter().enumerate() {
-        let Some(tid) = p.tracks.get(base + i).map(|t| t.id) else { break };
+        let Some(t) = p.tracks.get(base + i) else { break };
+        // Audio does not go on a MIDI track, nor notes on an audio track.
+        if lane.iter().any(|c| !t.kind.holds(&c.clip)) {
+            continue;
+        }
+        let tid = t.id;
         clear(p, tid, TickRange { start: at, len: clip.len });
         for pl in lane {
             let mut pl = pl.clone();
@@ -629,9 +684,10 @@ pub fn move_clips(p: &mut Project, ids: &[PlacementId], dt: Ticks, dtrack: isize
     let (lo, hi) = moving.iter().fold((usize::MAX, 0), |(lo, hi), (i, _)| (lo.min(*i), hi.max(*i)));
     let n = p.tracks.len() as isize;
     let dtrack = dtrack.clamp(-(lo as isize), n - 1 - hi as isize);
-    // Groups hold no clips: a clip aimed at one stays on its track.
-    let on_audio = |i: usize| p.tracks.get((i as isize + dtrack) as usize).is_some_and(|t| t.kind == TrackKind::Audio);
-    let dtrack = if moving.iter().all(|(i, _)| on_audio(*i)) { dtrack } else { 0 };
+    // A clip aimed at a group, or at a track of another kind, stays on its track.
+    let fits =
+        |i: usize, c: &Placement| p.tracks.get((i as isize + dtrack) as usize).is_some_and(|t| t.kind.holds(&c.clip));
+    let dtrack = if moving.iter().all(|(i, c)| fits(*i, c)) { dtrack } else { 0 };
     if !copy {
         for (idx, c) in &moving {
             let tid = p.tracks[*idx].id;
@@ -665,7 +721,17 @@ pub fn resize(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: 
     let c = c.clone();
     // A clip already shorter than the minimum is not stretched, maybe past its file.
     let min_len = min_len.min(c.len);
-    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let Some((asset, offset)) = c.clip.audio() else {
+        let new = match edge {
+            Edge::Start => trim_start(p, &c, to.max(Ticks::ZERO).min(c.end() - min_len)),
+            Edge::End => trim_end(&c, to.max(c.start + min_len)),
+        };
+        if let Some(t) = track_mut(p, tid) {
+            t.clips.retain(|x| x.id != id);
+        }
+        place(p, tid, new);
+        return;
+    };
     let frames = p.assets.get(&asset).map_or(0, |a| a.frames);
     let new = match edge {
         Edge::Start => {
@@ -707,7 +773,7 @@ fn rewarp(p: &mut Project, id: PlacementId, map: Option<(WarpMap, WarpMode)>, fi
     let mut c = c.clone();
     let (a, b) = (frame_at(p, &c, c.start), frame_at(p, &c, c.end()));
     let old_len = c.len;
-    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let Some((asset, _)) = c.clip.audio() else { return };
     let frames = p.assets.get(&asset).map_or(0, |x| x.frames);
     let clip = Arc::make_mut(&mut c.clip);
     clip.warp = map.map(|(map, mode)| Warp { start: map.time_at(a), map, mode });
@@ -744,7 +810,7 @@ pub fn set_warp(p: &mut Project, id: PlacementId, on: bool) {
     if c.clip.warp.is_some() == on {
         return;
     }
-    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let Some((asset, _)) = c.clip.audio() else { return };
     let Some(a) = p.assets.get(&asset) else { return };
     let map = on.then(|| (WarpMap::constant(a.frames, a.rate, p.tempo.bpm_at(c.start)), WarpMode::RePitch));
     rewarp(p, id, map, Edge::Start);
@@ -753,17 +819,32 @@ pub fn set_warp(p: &mut Project, id: PlacementId, on: bool) {
 /// Tempo of a warped clip's file. The clip gets longer or shorter in beats.
 pub fn set_clip_bpm(p: &mut Project, id: PlacementId, bpm: f64) {
     let Some((_, c)) = find(p, id) else { return };
-    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let Some((asset, _)) = c.clip.audio() else { return };
     let (Some(w), Some(a)) = (&c.clip.warp, p.assets.get(&asset)) else { return };
     let map = (w.map.with_bpm(a.rate, bpm), w.mode);
     rewarp(p, id, Some(map), Edge::Start);
 }
 
-/// Moves one edge of a warped clip and stretches its audio to fit. Does nothing on an
-/// unwarped clip.
+/// Moves one edge of a MIDI or warped clip and stretches its content to fit. Does nothing on
+/// an unwarped clip.
 pub fn stretch(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: Ticks) {
-    let Some((_, c)) = find(p, id) else { return };
-    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let Some((tid, c)) = find(p, id) else { return };
+    if let Some(m) = c.clip.midi() {
+        let (start, end) = match edge {
+            Edge::Start => (to.max(Ticks::ZERO).min(c.end() - min_len.min(c.len)), c.end()),
+            Edge::End => (c.start, to.max(c.start + min_len.min(c.len))),
+        };
+        let mut c = c.clone();
+        let content = ClipContent::Midi(m.stretched((end - start).0 as f64 / c.len.0 as f64));
+        Arc::make_mut(&mut c.clip).content = content;
+        (c.start, c.len) = (start, end - start);
+        if let Some(t) = track_mut(p, tid) {
+            t.clips.retain(|x| x.id != id);
+        }
+        place(p, tid, c);
+        return;
+    }
+    let Some((asset, _)) = c.clip.audio() else { return };
     let (Some(w), Some(a)) = (&c.clip.warp, p.assets.get(&asset)) else { return };
     let (len, fixed) = match edge {
         Edge::Start => (c.end() - to.max(Ticks::ZERO), Edge::End),
@@ -791,7 +872,7 @@ pub fn set_source_edge(p: &mut Project, id: PlacementId, edge: Edge, frame: i64)
 pub fn replace_asset(p: &mut Project, id: PlacementId, new: AssetId) {
     let Some((tid, c)) = find(p, id) else { return };
     let mut c = c.clone();
-    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let Some((asset, offset)) = c.clip.audio() else { return };
     let (Some(old), Some(a)) = (p.assets.get(&asset), p.assets.get(&new)) else { return };
     let same = old.frames as i128 * a.rate as i128 == a.frames as i128 * old.rate as i128;
     let warp = c.clip.warp.as_ref().filter(|_| same);
@@ -822,7 +903,7 @@ pub fn replace_asset(p: &mut Project, id: PlacementId, new: AssetId) {
 /// Slides the audio inside a clip (`Ctrl+Shift+drag`), within the file.
 pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
     let Some((tid, c)) = find(p, id) else { return };
-    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let Some((asset, offset)) = c.clip.audio() else { return };
     let Some(a) = p.assets.get(&asset) else { return };
     let moved = c.clip.warp.as_ref().map(|w| {
         // In clip time, so that the clip keeps its length in beats.
@@ -858,8 +939,11 @@ pub fn update_clips(p: &mut Project, ids: &[PlacementId], mut f: impl FnMut(&mut
     }
 }
 
-/// Sets a fade, clamped so the two fades of a clip never overlap.
+/// Sets a fade of an audio clip, clamped so its two fades never overlap.
 pub fn set_fade(p: &mut Project, id: PlacementId, fade_in: bool, len: Ticks, curve: f32) {
+    if find(p, id).is_none_or(|(_, c)| c.clip.midi().is_some()) {
+        return;
+    }
     update_clips(p, &[id], |c, clip_len| {
         let curve = curve.clamp(-1.0, 1.0);
         if fade_in {
@@ -1396,6 +1480,10 @@ mod tests {
             let t1 = add_track(&mut p0, TrackKind::Audio, None);
             let asset = Asset { path: "b.wav".into(), rate: 44_100, channels: 1, frames: 200_000 };
             import_audio(&mut p0, t1, asset, Ticks::quarters(1), "b");
+            let t2 = add_track(&mut p0, TrackKind::Midi, None);
+            let c = add_midi_clip(&mut p0, t2, TickRange { start: Ticks::quarters(2), len: Ticks::quarters(5) }).unwrap();
+            let note = |i: i64| crate::notes::Note::new(60, Ticks::quarters(i), Ticks::quarters(1), 100);
+            edit_midi(&mut p0, c, |m| m.put((0..5).map(note)));
             let _ = t0;
             let mut h = History::new(p0.clone());
             let mut steps = 0;
@@ -1404,6 +1492,8 @@ mod tests {
                 h.edit("op", |p| apply(p, op));
                 prop_assert!(lanes_are_valid(h.project()), "after {op:?}");
                 prop_assert!(tree_is_valid(h.project()), "groups after {op:?}");
+                let fits = h.project().tracks.iter().all(|t| t.clips.iter().all(|c| t.kind.holds(&c.clip)));
+                prop_assert!(fits, "clip on the wrong track after {op:?}");
                 prop_assert!(fades_are_valid(h.project()), "fades after {op:?}");
                 prop_assert!(regions_are_in_files(h.project()), "region after {op:?}");
                 if h.revision() != before {
@@ -1424,7 +1514,7 @@ mod tests {
 
     fn regions_are_in_files(p: &Project) -> bool {
         p.tracks.iter().flat_map(|t| t.clips.iter()).all(|c| {
-            let ClipContent::Audio { asset, offset } = c.clip.content;
+            let Some((asset, offset)) = c.clip.audio() else { return c.clip.midi().unwrap().is_valid() };
             let (a, b) = source_region(p, c);
             // An unwarped clip may be off by the rounding of one frame when it is moved.
             a >= -1 && b <= p.assets[&asset].frames + 1 && a == offset

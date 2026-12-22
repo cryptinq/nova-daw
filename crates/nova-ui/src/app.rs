@@ -87,6 +87,8 @@ pub struct ViewState {
     pub solo_in_place: bool,
     /// Delay compensation (a setting).
     pub compensation: bool,
+    /// "Chase MIDI Notes" (an option): notes already started sound when playback starts.
+    pub chase_notes: bool,
     /// Area that receives the keyboard: the last one clicked.
     pub focus: crate::keymap::Context,
 }
@@ -104,6 +106,7 @@ impl Default for ViewState {
             edge_fades: true,
             solo_in_place: false,
             compensation: true,
+            chase_notes: true,
             focus: crate::keymap::Context::Arrangement,
         }
     }
@@ -186,6 +189,7 @@ impl Nova {
             edge_fades: self.view.edge_fades,
             solo_in_place: self.view.solo_in_place,
             compensation: self.view.compensation,
+            chase_notes: self.view.chase_notes,
         }
     }
 

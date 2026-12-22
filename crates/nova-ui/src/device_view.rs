@@ -860,13 +860,14 @@ fn add_button(nova: &mut Nova, ui: &mut Ui) {
         }
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let words: Vec<String> = nova.device_view.search.split_whitespace().map(str::to_lowercase).collect();
-        // Instruments wait for MIDI tracks.
+        // Instruments go on MIDI tracks only.
+        let midi = shown_track(nova).and_then(|t| nova.project().track(t)).is_some_and(|t| t.kind == TrackKind::Midi);
         let found: Vec<_> = nova
             .plugins
             .catalog
             .entries()
             .into_iter()
-            .filter(|e| !e.instrument)
+            .filter(|e| midi || !e.instrument)
             .filter(|e| {
                 let kinds = e.categories.join(" ");
                 let text = format!("{} {} {} {kinds}", e.id.name, e.id.vendor, e.id.format.name()).to_lowercase();

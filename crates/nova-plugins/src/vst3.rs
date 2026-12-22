@@ -17,11 +17,12 @@ use vst3_host::midi::{MidiChannel, MidiEvent};
 use vst3_host::plugin::{ControlLink, ParameterEdit, ParameterEditKind, Plugin, ProcessMode, TransportPosition};
 
 use crate::catalog::Entry;
-use crate::instance::{Gesture, Instance, Link, News, Param, silence};
+use crate::instance::{Gesture, Held, Instance, Link, News, Param, silence};
 
 struct Audio {
     plugin: Arc<Mutex<Plugin>>,
     buffers: BusAudioBuffers,
+    held: Held,
 }
 
 struct Shared {
@@ -56,11 +57,15 @@ impl Processor for Handle {
     fn process(&mut self, [l, r]: [&mut [f32]; 2], block: Block<'_>) {
         let link = &self.0.link;
         // Refused only while the interface restores a state or ends the plug-in.
-        let Ok(mut guard) = self.0.audio.try_lock() else { return silence([l, r], block.aux) };
-        let Some(Audio { plugin, buffers }) = guard.as_mut() else { return silence([l, r], block.aux) };
-        let Ok(mut plugin) = plugin.try_lock() else { return silence([l, r], block.aux) };
+        let miss = |out, aux| {
+            link.missed.store(true, Release);
+            silence(out, aux);
+        };
+        let Ok(mut guard) = self.0.audio.try_lock() else { return miss([l, r], block.aux) };
+        let Some(Audio { plugin, buffers, held }) = guard.as_mut() else { return miss([l, r], block.aux) };
+        let Ok(mut plugin) = plugin.try_lock() else { return miss([l, r], block.aux) };
         if link.fault.load(Acquire) {
-            return silence([l, r], block.aux);
+            return miss([l, r], block.aux);
         }
         let n = l.len();
         for (b, bus) in buffers.inputs.iter_mut().enumerate() {
@@ -98,7 +103,15 @@ impl Processor for Handle {
         while let Some((id, v)) = link.sets.pop() {
             let _ = plugin.set_parameter_at(id, v, 0);
         }
+        if block.fresh || link.missed.swap(false, AcqRel) {
+            for (channel, note) in held.release() {
+                if let Some(channel) = MidiChannel::from_index(channel) {
+                    let _ = plugin.send_midi_event_at(MidiEvent::NoteOff { channel, note, velocity: 0 }, 0);
+                }
+            }
+        }
         for e in block.notes {
+            held.note(e);
             let Some(channel) = MidiChannel::from_index(e.channel) else { continue };
             let event = if e.on {
                 MidiEvent::NoteOn { channel, note: e.key, velocity: e.velocity }
@@ -228,7 +241,7 @@ pub(crate) fn load(entry: &Entry, rate: u32) -> Result<Box<dyn Instance>, String
     link.extra.store(buffers.outputs.len().saturating_sub(1), Release);
     let side_input = buffers.inputs.len() > 1;
     let plugin = Arc::new(Mutex::new(plugin));
-    let audio = Mutex::new(Some(Audio { plugin: plugin.clone(), buffers }));
+    let audio = Mutex::new(Some(Audio { plugin: plugin.clone(), buffers, held: Held::default() }));
     Ok(Box::new(Vst3 {
         name: entry.id.name.clone(),
         shared: Arc::new(Shared { link, audio }),

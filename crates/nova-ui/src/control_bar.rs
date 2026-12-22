@@ -242,7 +242,7 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
     }
 }
 
-fn length_parts(len: Ticks, sig: Signature) -> [i64; 3] {
+pub(crate) fn length_parts(len: Ticks, sig: Signature) -> [i64; 3] {
     let bar = sig.bar_len().0;
     let beat = Ticks::beat(sig.denominator).0;
     let six = Ticks::beat(16).0;

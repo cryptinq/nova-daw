@@ -224,7 +224,7 @@ impl Feed {
                 bpm: 120.0,
                 signature: (4, 4),
             };
-            let block = Block { side: None, transport, notes: &notes, aux: &mut self.aux };
+            let block = Block { side: None, transport, notes: &notes, fresh: false, aux: &mut self.aux };
             nova_dsp::denormals::flush_to_zero(|| self.processor.process([&mut l, &mut r], block));
             out[0].extend(l);
             out[1].extend(r);

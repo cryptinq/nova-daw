@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use nova_core::arrangement::{AssetId, ClipContent, EDGE_FADE_SECONDS, Placement, Track, TrackId};
+use nova_core::arrangement::{AssetId, EDGE_FADE_SECONDS, Placement, Track, TrackId};
 use nova_core::project::{ClickDivision, Project};
 
 use crate::audio_data::AudioData;
-use crate::graph::{Chunk, GraphPlan, GraphState, HostedDevices, Segment, Transport};
+use crate::graph::{Chunk, GraphPlan, GraphState, HostedDevices, Segment, TrackEvents, Transport};
+use crate::notes::NotePlan;
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
 
 /// Click length: 40 ms.
@@ -197,11 +198,13 @@ pub struct RenderOptions {
     pub solo_in_place: bool,
     /// Delay compensation. Track delays need it.
     pub compensation: bool,
+    /// "Chase MIDI Notes": starting in the middle of a note plays it.
+    pub chase_notes: bool,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { edge_fades: true, solo_in_place: false, compensation: true }
+        RenderOptions { edge_fades: true, solo_in_place: false, compensation: true, chase_notes: true }
     }
 }
 
@@ -229,7 +232,7 @@ fn clip_event(
     if !pl.clip.active {
         return None;
     }
-    let ClipContent::Audio { asset, offset } = pl.clip.content;
+    let (asset, offset) = pl.clip.audio()?;
     let data = library.files.get(&asset)?.clone();
     let file_rate = project.assets.get(&asset)?.rate;
     let start = tempo.sample_at(pl.start, rate);
@@ -265,7 +268,7 @@ struct Cache {
     tempo: TempoMap,
     rate: u32,
     edge_fades: bool,
-    tracks: HashMap<TrackId, (Vec<Placement>, Arc<[ClipEvent]>)>,
+    tracks: HashMap<TrackId, (Vec<Placement>, TrackEvents)>,
 }
 
 impl Cache {
@@ -277,10 +280,8 @@ impl Cache {
         rate: u32,
         library: &Library,
         opts: RenderOptions,
-    ) -> Arc<[ClipEvent]> {
-        if library.rate != rate {
-            return Arc::from([]);
-        }
+    ) -> TrackEvents {
+        let library = (library.rate == rate).then_some(library);
         if (self.rate, self.edge_fades) != (rate, opts.edge_fades) || self.tempo != *tempo {
             self.tracks.clear();
             (self.tempo, self.rate, self.edge_fades) = (tempo.clone(), rate, opts.edge_fades);
@@ -293,8 +294,14 @@ impl Cache {
             return events.clone();
         }
         let edge = if opts.edge_fades { (EDGE_FADE_SECONDS * rate as f64).round() as i64 } else { 0 };
-        let events: Arc<[ClipEvent]> =
-            t.clips.iter().filter_map(|pl| clip_event(project, tempo, rate, library, pl, edge)).collect();
+        let clip = |pl| clip_event(project, tempo, rate, library?, pl, edge);
+        let events = TrackEvents {
+            clips: t.clips.iter().filter_map(clip).collect(),
+            notes: NotePlan::compile(&t.clips, tempo, rate),
+        };
+        if library.is_none() {
+            return events;
+        }
         self.tracks.insert(t.id, (t.clips.clone(), events.clone()));
         events
     }

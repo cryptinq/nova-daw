@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use crossbeam_queue::ArrayQueue;
 use nova_core::plugin::Blob;
-use nova_engine::graph::Hosted;
+use nova_engine::graph::{Hosted, NoteEvent};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
@@ -83,6 +83,24 @@ pub(crate) fn silence(out: [&mut [f32]; 2], aux: &mut [[Vec<f32>; 2]]) {
     aux.iter_mut().flatten().for_each(|c| c.fill(0.0));
 }
 
+/// Keys a plug-in holds, a bit each, by channel.
+#[derive(Debug, Default)]
+pub(crate) struct Held([u128; 16]);
+
+impl Held {
+    pub fn note(&mut self, e: &NoteEvent) {
+        let bit = 1u128 << (e.key & 127);
+        let keys = &mut self.0[(e.channel & 15) as usize];
+        if e.on { *keys |= bit } else { *keys &= !bit }
+    }
+
+    /// Lets go of every key: channel and key.
+    pub fn release(&mut self) -> impl Iterator<Item = (u8, u8)> {
+        let all = std::mem::take(&mut self.0);
+        (0..16u8).flat_map(move |c| (0..128u8).filter(move |k| all[c as usize] & (1 << k) != 0).map(move |k| (c, k)))
+    }
+}
+
 /// The part both threads see. Everything goes through queues and flags.
 #[derive(Debug)]
 pub(crate) struct Link {
@@ -94,6 +112,8 @@ pub(crate) struct Link {
     pub latency: AtomicUsize,
     pub extra: AtomicUsize,
     pub fault: AtomicBool,
+    /// A block was not processed: the plug-in may have missed the end of a note.
+    pub missed: AtomicBool,
     /// Something waits for the interface thread.
     pub attention: AtomicBool,
 }
@@ -107,6 +127,7 @@ impl Link {
             latency: AtomicUsize::new(0),
             extra: AtomicUsize::new(0),
             fault: AtomicBool::new(false),
+            missed: AtomicBool::new(false),
             attention: AtomicBool::new(false),
         }
     }

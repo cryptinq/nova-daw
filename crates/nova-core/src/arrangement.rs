@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::mixer::{Mixer, Routing, Tap};
+use crate::notes::Midi;
 use crate::plugin::Plugin;
 use crate::time::Ticks;
 use crate::warp::Warp;
@@ -36,6 +37,7 @@ pub struct Asset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
+    Midi,
     /// Sums the tracks whose `parent` it is.
     Group,
     Return,
@@ -84,6 +86,16 @@ pub enum DeviceKind {
     Plugin(Box<Plugin>),
 }
 
+impl DeviceKind {
+    /// Turns notes into sound.
+    pub fn is_instrument(&self) -> bool {
+        match self {
+            DeviceKind::Probe(p) => *p == Probe::Keys,
+            DeviceKind::Plugin(p) => p.instrument,
+        }
+    }
+}
+
 impl Device {
     pub fn plugin(&self) -> Option<&Plugin> {
         match &self.kind {
@@ -108,6 +120,9 @@ pub enum Probe {
     Invert,
     /// Its input minus its side-chain.
     Subtract,
+    /// An instrument: left, an impulse as high as the velocity when a note starts; right,
+    /// how many notes are held, in hundredths.
+    Keys,
 }
 
 /// Number of track colours (`docs/design-ui.md`: 24 OKLCH hues).
@@ -196,7 +211,43 @@ pub struct Clip {
     pub warp: Option<Warp>,
 }
 
+impl TrackKind {
+    /// Whether the track has clips of its own.
+    pub fn has_clips(self) -> bool {
+        matches!(self, TrackKind::Audio | TrackKind::Midi)
+    }
+
+    pub fn holds(self, clip: &Clip) -> bool {
+        match clip.content {
+            ClipContent::Audio { .. } => self == TrackKind::Audio,
+            ClipContent::Midi(_) => self == TrackKind::Midi,
+        }
+    }
+}
+
 impl Clip {
+    /// The file of an audio clip, and the frame played at its start.
+    pub fn audio(&self) -> Option<(AssetId, i64)> {
+        match self.content {
+            ClipContent::Audio { asset, offset } => Some((asset, offset)),
+            ClipContent::Midi(_) => None,
+        }
+    }
+
+    pub fn midi(&self) -> Option<&Midi> {
+        match &self.content {
+            ClipContent::Midi(m) => Some(m),
+            ClipContent::Audio { .. } => None,
+        }
+    }
+
+    pub fn midi_mut(&mut self) -> Option<&mut Midi> {
+        match &mut self.content {
+            ClipContent::Midi(m) => Some(m),
+            ClipContent::Audio { .. } => None,
+        }
+    }
+
     /// Linear gain; the bottom of the range is silence.
     pub fn gain(&self) -> f32 {
         if self.gain_db <= MIN_CLIP_GAIN_DB { 0.0 } else { 10f32.powf(self.gain_db / 20.0) }
@@ -207,7 +258,11 @@ impl Clip {
 pub enum ClipContent {
     /// The file plays from `offset`, its frame at the placement's start. Unwarped, at its own
     /// speed; warped, [`Clip::warp`] rules and `offset` is the nearest whole frame.
-    Audio { asset: AssetId, offset: i64 },
+    Audio {
+        asset: AssetId,
+        offset: i64,
+    },
+    Midi(Midi),
 }
 
 /// Highest clip gain (`docs/spec/04-audio-warp.md` §2).
