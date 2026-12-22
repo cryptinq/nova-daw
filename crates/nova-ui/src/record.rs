@@ -331,7 +331,7 @@ pub fn step(nova: &mut Nova, forward: bool) -> bool {
     }
     let clips = editor::clips(nova);
     let Some(c) = editor::active(nova, &clips).map(|i| &clips[i]).filter(|c| c.editable) else { return false };
-    let Some(track) = edit::find(nova.project(), c.id).map(|(t, _)| t) else { return false };
+    let Some(track) = edit::find_on_track(nova.project(), c.id).map(|(t, _)| t) else { return false };
     if !nova.project().track(track).is_some_and(|t| t.mixer.arm) {
         return false;
     }

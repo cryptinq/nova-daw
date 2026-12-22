@@ -224,6 +224,16 @@ impl Project {
         self.all_tracks().find(|t| t.id == id)
     }
 
+    /// The track that has this lane, main or not, and the clips of the lane.
+    pub fn lane(&self, id: TrackId) -> Option<(&Arc<Track>, &Vec<crate::arrangement::Placement>)> {
+        self.tracks.iter().find_map(|t| t.lane(id).map(|c| (t, c)))
+    }
+
+    /// Every lane of the tracks, from top to bottom.
+    pub fn lane_ids(&self) -> Vec<TrackId> {
+        self.tracks.iter().flat_map(|t| t.all_lanes().map(|l| l.0)).collect()
+    }
+
     /// Tracks, then returns, then Main.
     pub fn all_tracks(&self) -> impl Iterator<Item = &Arc<Track>> {
         self.tracks.iter().chain(&self.returns).chain([&self.main])

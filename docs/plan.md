@@ -11,7 +11,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 4 | Plugins VST3 et VST2 | fait |
 | 5 | MIDI | fait |
 | 6 | Automation | fait |
-| 7 | Enregistrement et comping | à faire |
+| 7 | Enregistrement et comping | fait |
 | 8 | Warp | à faire |
 | 9 | Devices natifs et racks | à faire |
 | 10 | Navigateur, projets, export | à faire |
@@ -183,6 +183,14 @@ Critères :
 - Avec un périphérique simulé qui renvoie la sortie sur l'entrée en déclarant ses latences, une impulsion enregistrée retombe à l'échantillon près sur l'originale.
 - Quatre passes en boucle créent quatre take lanes.
 - Tuer l'application pendant un enregistrement ne perd pas plus d'une seconde de son.
+
+État au 22/12/2026 :
+
+- Bouclage simulé, à l'échantillon près : `what_comes_back_is_recorded_where_it_was_played` (moteur) et `audio_is_recorded_where_it_was_heard` (interface et fichiers). Vrais flux : `nova-cli audio-loopback` sur un serveur JACK `dummy` dont la sortie est câblée sur l'entrée, de 128 à 1 024 échantillons, 44,1 et 48 kHz : aucune perte, écart égal aux latences déclarées que ce câblage saute (trois périodes).
+- Quatre passes, quatre take lanes, puis les gestes du comping : `four_loop_passes_make_four_take_lanes_to_comp`, capture `take_lanes_x1`.
+- Processus tué par `SIGKILL` pendant une prise : `a_killed_take_loses_less_than_a_second`.
+- Deux clips voisins ont un vrai fondu enchaîné : `neighbours_crossfade_without_a_dip`. Décision `0019`.
+- Reporté, absent de l'interface : fichiers AIFF ; warp des prises quand le tempo n'a pas changé (phase 8) ; take lanes de pistes liées (phase 11).
 
 ## Phase 8 : warp
 

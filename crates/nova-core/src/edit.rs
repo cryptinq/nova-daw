@@ -89,16 +89,22 @@ pub fn track_mut(p: &mut Project, id: TrackId) -> Option<&mut Track> {
     p.all_tracks_mut().find(|t| t.id == id).map(Arc::make_mut)
 }
 
+/// Clips of the main lane of a track or of a take lane.
+pub fn clips_mut(p: &mut Project, lane: TrackId) -> Option<&mut Vec<Placement>> {
+    let t = p.tracks.iter_mut().find(|t| t.lane(lane).is_some())?;
+    Arc::make_mut(t).all_lanes_mut().find(|l| l.0 == lane).map(|l| l.1)
+}
+
 /// Removes everything in `range` from a lane, cutting the clips at its edges.
 pub fn clear(p: &mut Project, track: TrackId, range: TickRange) {
     if range.is_empty() {
         return;
     }
-    let Some(t) = p.track(track) else { return };
-    if !t.clips.iter().any(|c| c.start < range.end() && c.end() > range.start) {
+    let Some((_, clips)) = p.lane(track) else { return };
+    if !clips.iter().any(|c| c.start < range.end() && c.end() > range.start) {
         return;
     }
-    let old = t.clips.clone();
+    let old = clips.clone();
     let mut out = Vec::with_capacity(old.len() + 1);
     for c in &old {
         if c.end() <= range.start || c.start >= range.end() {
@@ -116,15 +122,15 @@ pub fn clear(p: &mut Project, track: TrackId, range: TickRange) {
             out.push(right);
         }
     }
-    if let Some(t) = track_mut(p, track) {
-        t.clips = out;
+    if let Some(clips) = clips_mut(p, track) {
+        *clips = out;
     }
 }
 
 /// Puts a clip on a lane, replacing what it covers. Returns its id. A track only
 /// holds clips of its kind.
 pub fn place(p: &mut Project, track: TrackId, mut pl: Placement) -> PlacementId {
-    if pl.len <= Ticks::ZERO || !p.track(track).is_some_and(|t| t.kind.holds(&pl.clip)) {
+    if pl.len <= Ticks::ZERO || !p.lane(track).is_some_and(|(t, _)| t.kind.holds(&pl.clip)) {
         return pl.id;
     }
     clear(p, track, TickRange { start: pl.start, len: pl.len });
@@ -132,9 +138,9 @@ pub fn place(p: &mut Project, track: TrackId, mut pl: Placement) -> PlacementId 
         pl.id = PlacementId(p.alloc_id());
     }
     let id = pl.id;
-    if let Some(t) = track_mut(p, track) {
-        let at = t.clips.partition_point(|c| c.start < pl.start);
-        t.clips.insert(at, pl);
+    if let Some(clips) = clips_mut(p, track) {
+        let at = clips.partition_point(|c| c.start < pl.start);
+        clips.insert(at, pl);
     }
     id
 }
@@ -190,7 +196,14 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
         t.parent = t.parent.map(renamed);
         t.mixer.solo = false;
         t.mixer.arm = false;
-        for c in &mut t.clips {
+        for l in &mut t.lanes {
+            let new = TrackId(p.alloc_id());
+            if t.audition == Some(l.id) {
+                t.audition = Some(new);
+            }
+            l.id = new;
+        }
+        for c in t.all_lanes_mut().flat_map(|l| l.1) {
             c.id = PlacementId(p.alloc_id());
         }
         // Routes between copied tracks stay between the copies.
@@ -236,7 +249,12 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
         };
         t.automation = std::mem::take(&mut t.automation).into_iter().map(|(k, e)| (rename(k), e)).collect();
         t.suspended = std::mem::take(&mut t.suspended).into_iter().map(rename).collect();
-        for c in t.clips.iter_mut().filter(|c| c.clip.envelopes.all.keys().any(|k| k.target().is_some())) {
+        for c in t
+            .clips
+            .iter_mut()
+            .chain(t.lanes.iter_mut().flat_map(|l| &mut l.clips))
+            .filter(|c| c.clip.envelopes.all.keys().any(|k| k.target().is_some()))
+        {
             let clip = Arc::make_mut(&mut c.clip);
             let all = std::mem::take(&mut clip.envelopes.all).into_iter();
             let to = |k: ClipParam| k.target().map_or(k, |id| ClipParam::Track(rename(id)));
@@ -529,7 +547,7 @@ pub fn tree_is_valid(p: &Project) -> bool {
 
 /// A new audio clip covering the whole file from `start`.
 pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: Ticks, name: &str) -> Option<Placement> {
-    let color = p.track(track)?.color;
+    let color = p.lane(track)?.0.color;
     let end = audio_end_limit(p, asset, start, 0);
     let clip = Clip {
         name: name.to_owned(),
@@ -546,14 +564,14 @@ pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: T
 
 /// A new, empty MIDI clip.
 pub fn add_midi_clip(p: &mut Project, track: TrackId, range: TickRange) -> Option<PlacementId> {
-    p.track(track).filter(|t| t.kind == TrackKind::Midi && !range.is_empty())?;
+    p.lane(track).filter(|(t, _)| t.kind == TrackKind::Midi && !range.is_empty())?;
     let midi = Midi { scale: p.scale, ..Midi::new(range.len) };
     Some(place_midi(p, track, range, midi, String::new()))
 }
 
 /// Places notes as a new clip of a MIDI track, over what was there.
 pub fn place_midi(p: &mut Project, track: TrackId, range: TickRange, midi: Midi, name: String) -> PlacementId {
-    let color = p.track(track).map_or(0, |t| t.color);
+    let color = p.lane(track).map_or(0, |(t, _)| t.color);
     let clip = crate::record::midi_clip(color, midi, name);
     place(p, track, Placement { id: PlacementId(0), start: range.start, len: range.len, clip })
 }
@@ -561,7 +579,7 @@ pub fn place_midi(p: &mut Project, track: TrackId, range: TickRange, midi: Midi,
 /// Changes the notes or the window of a MIDI clip.
 pub fn edit_midi<R>(p: &mut Project, id: PlacementId, f: impl FnOnce(&mut Midi) -> R) -> Option<R> {
     let (tid, _) = find(p, id)?;
-    let c = track_mut(p, tid)?.clips.iter_mut().find(|c| c.id == id)?;
+    let c = clips_mut(p, tid)?.iter_mut().find(|c| c.id == id)?;
     Arc::make_mut(&mut c.clip).midi_mut().map(f)
 }
 
@@ -587,15 +605,15 @@ pub fn import_audio(p: &mut Project, track: TrackId, asset: Asset, start: Ticks,
 /// Cuts every clip of `tracks` that crosses `at`.
 pub fn split(p: &mut Project, tracks: &[TrackId], at: Ticks) {
     for &tid in tracks {
-        let Some(t) = p.track(tid) else { continue };
-        let Some(c) = t.clips.iter().find(|c| c.start < at && c.end() > at).cloned() else { continue };
+        let Some((_, clips)) = p.lane(tid) else { continue };
+        let Some(c) = clips.iter().find(|c| c.start < at && c.end() > at).cloned() else { continue };
         let left = trim_end(&c, at);
         let mut right = trim_start(p, &c, at);
         right.id = PlacementId(p.alloc_id());
-        if let Some(t) = track_mut(p, tid) {
-            let i = t.clips.iter().position(|x| x.id == c.id).unwrap_or(0);
-            t.clips[i] = left;
-            t.clips.insert(i + 1, right);
+        if let Some(clips) = clips_mut(p, tid) {
+            let i = clips.iter().position(|x| x.id == c.id).unwrap_or(0);
+            clips[i] = left;
+            clips.insert(i + 1, right);
         }
     }
 }
@@ -621,8 +639,8 @@ pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
     let mut lanes = Vec::new();
     for &tid in tracks {
         let mut lane = Vec::new();
-        if let Some(t) = p.track(tid) {
-            for c in t.clips.iter().filter(|c| c.start < range.end() && c.end() > range.start) {
+        if let Some((_, clips)) = p.lane(tid) {
+            for c in clips.iter().filter(|c| c.start < range.end() && c.end() > range.start) {
                 let mut piece = c.clone();
                 if piece.start < range.start {
                     piece = trim_start(p, &piece, range.start);
@@ -642,18 +660,21 @@ pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
     Clipboard { len: range.len, lanes, signatures: Vec::new(), automation }
 }
 
-/// Pastes at `at`, the first lane on `first_track` and the next ones below it. Returns the
-/// tracks written to.
+/// Pastes at `at`, the first lane on `first_track` and the next ones below it: the take lanes of
+/// its track when it is one, else tracks. Returns the lanes written to.
 pub fn paste(p: &mut Project, clip: &Clipboard, first_track: TrackId, at: Ticks) -> Vec<TrackId> {
-    let Some(base) = p.track_index(first_track) else { return Vec::new() };
+    let below = |ids: Vec<TrackId>| ids.into_iter().skip_while(|t| *t != first_track).collect::<Vec<_>>();
+    let to = match p.lane(first_track) {
+        Some((t, _)) if t.id != first_track => below(t.lanes.iter().map(|l| l.id).collect()),
+        _ => below(p.tracks.iter().map(|t| t.id).collect()),
+    };
     let mut written = Vec::new();
     for (i, lane) in clip.lanes.iter().enumerate() {
-        let Some(t) = p.tracks.get(base + i) else { break };
+        let Some((&tid, (t, _))) = to.get(i).and_then(|t| Some((t, p.lane(*t)?))) else { break };
         // Audio does not go on a MIDI track, nor notes on an audio track.
         if lane.iter().any(|c| !t.kind.holds(&c.clip)) {
             continue;
         }
-        let tid = t.id;
         clear(p, tid, TickRange { start: at, len: clip.len });
         for pl in lane {
             let mut pl = pl.clone();
@@ -695,9 +716,9 @@ pub fn delete(p: &mut Project, tracks: &[TrackId], range: TickRange) {
 /// Keeps only the part of each clip inside the range, on the clips the range touches.
 pub fn crop(p: &mut Project, tracks: &[TrackId], range: TickRange) {
     for &tid in tracks {
-        let Some(t) = p.track(tid) else { continue };
+        let Some((_, clips)) = p.lane(tid) else { continue };
         let touched: Vec<Placement> =
-            t.clips.iter().filter(|c| c.start < range.end() && c.end() > range.start).cloned().collect();
+            clips.iter().filter(|c| c.start < range.end() && c.end() > range.start).cloned().collect();
         for c in touched {
             clear(p, tid, TickRange { start: c.start, len: c.len });
             let mut keep = c.clone();
@@ -713,18 +734,37 @@ pub fn crop(p: &mut Project, tracks: &[TrackId], range: TickRange) {
     }
 }
 
-/// Finds a placement: its track and the placement.
+/// Finds a placement: the lane it is on, which is a track's own or a take lane, and itself.
 pub fn find(p: &Project, id: PlacementId) -> Option<(TrackId, &Placement)> {
-    p.tracks.iter().find_map(|t| t.clips.iter().find(|c| c.id == id).map(|c| (t.id, c)))
+    p.tracks.iter().flat_map(|t| t.all_lanes()).find_map(|(t, l)| l.iter().find(|c| c.id == id).map(|c| (t, c)))
+}
+
+/// Finds a placement and the track that has it, on any of its lanes.
+pub fn find_on_track(p: &Project, id: PlacementId) -> Option<(TrackId, &Placement)> {
+    find(p, id).and_then(|(lane, c)| Some((p.lane(lane)?.0.id, c)))
 }
 
 /// Moves (or copies) clips by `dt` and `dtrack` tracks. Clips that would leave the track
 /// list or start before zero are clamped. Returns the ids of the moved or new clips.
 pub fn move_clips(p: &mut Project, ids: &[PlacementId], dt: Ticks, dtrack: isize, copy: bool) -> Vec<PlacementId> {
+    let rows: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
+    move_clips_among(p, &rows, ids, dt, dtrack, copy)
+}
+
+/// The same with the lanes that are shown, from top to bottom.
+pub fn move_clips_among(
+    p: &mut Project,
+    rows: &[TrackId],
+    ids: &[PlacementId],
+    dt: Ticks,
+    dtrack: isize,
+    copy: bool,
+) -> Vec<PlacementId> {
     let mut moving: Vec<(usize, Placement)> = Vec::new();
     for &id in ids {
-        if let Some((tid, pl)) = find(p, id) {
-            let idx = p.track_index(tid).unwrap_or(0);
+        if let Some((tid, pl)) = find(p, id)
+            && let Some(idx) = rows.iter().position(|r| *r == tid)
+        {
             moving.push((idx, pl.clone()));
         }
     }
@@ -734,44 +774,49 @@ pub fn move_clips(p: &mut Project, ids: &[PlacementId], dt: Ticks, dtrack: isize
     let min_start = moving.iter().map(|(_, c)| c.start).min().unwrap_or(Ticks::ZERO);
     let dt = dt.max(Ticks::ZERO - min_start);
     let (lo, hi) = moving.iter().fold((usize::MAX, 0), |(lo, hi), (i, _)| (lo.min(*i), hi.max(*i)));
-    let n = p.tracks.len() as isize;
+    let n = rows.len() as isize;
     let dtrack = dtrack.clamp(-(lo as isize), n - 1 - hi as isize);
     // A clip aimed at a group, or at a track of another kind, stays on its track.
-    let fits =
-        |i: usize, c: &Placement| p.tracks.get((i as isize + dtrack) as usize).is_some_and(|t| t.kind.holds(&c.clip));
+    let to = |i: usize| rows.get((i as isize + dtrack) as usize).copied().unwrap_or(TrackId(0));
+    let fits = |i: usize, c: &Placement| p.lane(to(i)).is_some_and(|(t, _)| t.kind.holds(&c.clip));
     let dtrack = if moving.iter().all(|(i, c)| fits(*i, c)) { dtrack } else { 0 };
-    // Automation goes with the clips: all is taken before anything is written.
+    let to = |i: usize| rows.get((i as isize + dtrack) as usize).copied().unwrap_or(TrackId(0));
+    // Automation goes with the clips of main lanes: all is taken before anything is written.
     let under = |c: &Placement| TickRange { start: c.start, len: c.len };
     let follows = !p.lock_envelopes && (dt != Ticks::ZERO || dtrack != 0);
     let carried: Vec<automation::Lanes> = moving
         .iter()
-        .map(|(i, c)| if follows { automation::copy(&p.tracks[*i], under(c)) } else { Vec::new() })
+        .map(|(i, c)| match p.track(rows[*i]) {
+            Some(t) if follows && p.track(to(*i)).is_some() => automation::copy(t, under(c)),
+            _ => Vec::new(),
+        })
         .collect();
     if !copy {
         for ((i, c), _) in moving.iter().zip(&carried).filter(|(_, l)| !l.is_empty()) {
-            automation::clear(Arc::make_mut(&mut p.tracks[*i]), under(c));
+            if let Some(t) = track_mut(p, rows[*i]) {
+                automation::clear(t, under(c));
+            }
         }
     }
     for ((i, c), lanes) in moving.iter().zip(&carried).filter(|(_, l)| !l.is_empty()) {
-        let to = TickRange { start: c.start + dt, len: c.len };
-        automation::paste(Arc::make_mut(&mut p.tracks[(*i as isize + dtrack) as usize]), to, lanes);
+        if let Some(t) = track_mut(p, to(*i)) {
+            automation::paste(t, TickRange { start: c.start + dt, len: c.len }, lanes);
+        }
     }
     if !copy {
         for (idx, c) in &moving {
-            let tid = p.tracks[*idx].id;
-            if let Some(t) = track_mut(p, tid) {
-                t.clips.retain(|x| x.id != c.id);
+            if let Some(clips) = clips_mut(p, rows[*idx]) {
+                clips.retain(|x| x.id != c.id);
             }
         }
     }
     let mut out = Vec::new();
     for (idx, mut c) in moving {
-        let tid = p.tracks[(idx as isize + dtrack) as usize].id;
         c.start = c.start + dt;
         if copy {
             c.id = PlacementId(0);
         }
-        out.push(place(p, tid, c));
+        out.push(place(p, to(idx), c));
     }
     out
 }
@@ -794,8 +839,8 @@ pub fn resize(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: 
             Edge::Start => trim_start(p, &c, to.max(Ticks::ZERO).min(c.end() - min_len)),
             Edge::End => trim_end(&c, to.max(c.start + min_len)),
         };
-        if let Some(t) = track_mut(p, tid) {
-            t.clips.retain(|x| x.id != id);
+        if let Some(clips) = clips_mut(p, tid) {
+            clips.retain(|x| x.id != id);
         }
         place(p, tid, new);
         return;
@@ -823,8 +868,8 @@ pub fn resize(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: 
             trim_end(&c, to.min(limit).max(c.start + min_len))
         }
     };
-    if let Some(t) = track_mut(p, tid) {
-        t.clips.retain(|x| x.id != id);
+    if let Some(clips) = clips_mut(p, tid) {
+        clips.retain(|x| x.id != id);
     }
     place(p, tid, new);
 }
@@ -869,8 +914,8 @@ fn rewarp(p: &mut Project, id: PlacementId, map: Option<(WarpMap, WarpMode)>, fi
     if fixed == Edge::End {
         c.start = (c.start + (old_len - c.len)).max(Ticks::ZERO);
     }
-    if let Some(t) = track_mut(p, tid) {
-        t.clips.retain(|x| x.id != id);
+    if let Some(clips) = clips_mut(p, tid) {
+        clips.retain(|x| x.id != id);
     }
     place(p, tid, c);
 }
@@ -913,8 +958,8 @@ pub fn stretch(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len:
         clip.content = content;
         clip.envelopes.stretch(k);
         (c.start, c.len) = (start, end - start);
-        if let Some(t) = track_mut(p, tid) {
-            t.clips.retain(|x| x.id != id);
+        if let Some(clips) = clips_mut(p, tid) {
+            clips.retain(|x| x.id != id);
         }
         place(p, tid, c);
         return;
@@ -956,7 +1001,7 @@ pub fn replace_asset(p: &mut Project, id: PlacementId, new: AssetId) {
         let clip = Arc::make_mut(&mut c.clip);
         clip.content = ClipContent::Audio { asset: new, offset };
         clip.warp = Some(w);
-        if let Some(x) = track_mut(p, tid).and_then(|t| t.clips.iter_mut().find(|x| x.id == id)) {
+        if let Some(x) = clips_mut(p, tid).and_then(|c| c.iter_mut().find(|x| x.id == id)) {
             *x = c;
         }
         return;
@@ -970,7 +1015,7 @@ pub fn replace_asset(p: &mut Project, id: PlacementId, new: AssetId) {
     clip.content = ClipContent::Audio { asset: new, offset };
     clip.warp = None;
     let c = trim_end(&c, end);
-    if let Some(x) = track_mut(p, tid).and_then(|t| t.clips.iter_mut().find(|x| x.id == id)) {
+    if let Some(x) = clips_mut(p, tid).and_then(|c| c.iter_mut().find(|x| x.id == id)) {
         *x = c;
     }
 }
@@ -993,8 +1038,8 @@ pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
         None => (offset + frames).clamp(0, (a.frames - used).max(0)),
     };
     let by = tick_of_frame(p, c, new as f64) - c.start;
-    if let Some(t) = track_mut(p, tid)
-        && let Some(x) = t.clips.iter_mut().find(|x| x.id == id)
+    if let Some(clips) = clips_mut(p, tid)
+        && let Some(x) = clips.iter_mut().find(|x| x.id == id)
     {
         let clip = Arc::make_mut(&mut x.clip);
         clip.content = ClipContent::Audio { asset, offset: new };
@@ -1007,10 +1052,10 @@ pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
 /// Applies `f` to the clips with these ids.
 pub fn update_clips(p: &mut Project, ids: &[PlacementId], mut f: impl FnMut(&mut Clip, Ticks)) {
     for t in p.tracks.iter_mut() {
-        if !t.clips.iter().any(|c| ids.contains(&c.id)) {
+        if !t.all_lanes().flat_map(|l| l.1).any(|c| ids.contains(&c.id)) {
             continue;
         }
-        for c in Arc::make_mut(t).clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+        for c in Arc::make_mut(t).all_lanes_mut().flat_map(|l| l.1).filter(|c| ids.contains(&c.id)) {
             let len = c.len;
             f(Arc::make_mut(&mut c.clip), len);
         }
@@ -1040,12 +1085,12 @@ pub fn insert_time(p: &mut Project, at: Ticks, len: Ticks) {
     if len <= Ticks::ZERO {
         return;
     }
-    let ids: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
+    let ids = p.lane_ids();
     split(p, &ids, at);
     automation::for_all(p, |e| e.insert_time(at, len));
     for t in p.tracks.iter_mut() {
-        if t.clips.iter().any(|c| c.start >= at) {
-            for c in Arc::make_mut(t).clips.iter_mut().filter(|c| c.start >= at) {
+        if t.all_lanes().flat_map(|l| l.1).any(|c| c.start >= at) {
+            for c in Arc::make_mut(t).all_lanes_mut().flat_map(|l| l.1).filter(|c| c.start >= at) {
                 c.start = c.start + len;
             }
         }
@@ -1063,12 +1108,12 @@ pub fn delete_time(p: &mut Project, range: TickRange) {
     if range.is_empty() {
         return;
     }
-    let ids: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
+    let ids = p.lane_ids();
     delete(p, &ids, range);
     automation::for_all(p, |e| e.delete_time(range));
     for t in p.tracks.iter_mut() {
-        if t.clips.iter().any(|c| c.start >= range.end()) {
-            for c in Arc::make_mut(t).clips.iter_mut().filter(|c| c.start >= range.end()) {
+        if t.all_lanes().flat_map(|l| l.1).any(|c| c.start >= range.end()) {
+            for c in Arc::make_mut(t).all_lanes_mut().flat_map(|l| l.1).filter(|c| c.start >= range.end()) {
                 c.start = c.start - range.len;
             }
         }
@@ -1199,23 +1244,25 @@ pub fn next_edge(p: &Project, tracks: &[TrackId], t: Ticks, forward: bool) -> Op
     let edges = p
         .tracks
         .iter()
-        .filter(|tr| tracks.is_empty() || tracks.contains(&tr.id))
-        .flat_map(|tr| tr.clips.iter().flat_map(|c| [c.start, c.end()]))
+        .flat_map(|tr| tr.all_lanes())
+        .filter(|(id, _)| tracks.contains(id) || tracks.is_empty() && p.track(*id).is_some())
+        .flat_map(|(_, clips)| clips.iter().flat_map(|c| [c.start, c.end()]))
         .chain(p.locators.iter().map(|l| l.at));
     if forward { edges.filter(|&e| e > t).min() } else { edges.filter(|&e| e < t).max() }
 }
 
 /// Checks the lane rule on every track. Used by tests and debug assertions.
 pub fn lanes_are_valid(p: &Project) -> bool {
-    p.tracks.iter().all(|t| {
-        t.clips.iter().all(|c| c.len > Ticks::ZERO && c.start >= Ticks::ZERO)
-            && t.clips.windows(2).all(|w| w[0].end() <= w[1].start)
+    p.tracks.iter().flat_map(|t| t.all_lanes()).all(|(_, clips)| {
+        clips.iter().all(|c| c.len > Ticks::ZERO && c.start >= Ticks::ZERO)
+            && clips.windows(2).all(|w| w[0].end() <= w[1].start)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comp;
     use crate::history::History;
     use proptest::prelude::*;
 
@@ -1418,6 +1465,10 @@ mod tests {
         DeleteTime(i64, i64),
         Fade(usize, bool, i64),
         AddTrack,
+        Take(usize),
+        Comp(usize, i64, i64),
+        Swap(usize, i64, i64, bool),
+        MoveSplit(usize, i64, i64),
         Group(usize, usize),
         Ungroup(usize),
         MoveTrack(usize, usize),
@@ -1441,6 +1492,10 @@ mod tests {
             (q.clone(), 1i64..8).prop_map(|(a, l)| Op::DeleteTime(a, l)),
             (0usize..8, any::<bool>(), 0i64..8).prop_map(|(c, i, l)| Op::Fade(c, i, l)),
             Just(Op::AddTrack),
+            (0usize..3).prop_map(Op::Take),
+            (0usize..8, q.clone(), 1i64..16).prop_map(|(t, a, l)| Op::Comp(t, a, l)),
+            (0usize..3, q.clone(), 1i64..16, any::<bool>()).prop_map(|(t, a, l, f)| Op::Swap(t, a, l, f)),
+            (0usize..3, q.clone(), q.clone()).prop_map(|(t, a, b)| Op::MoveSplit(t, a, b)),
             (0usize..6, 0usize..6).prop_map(|(a, b)| Op::Group(a, b)),
             (0usize..6).prop_map(Op::Ungroup),
             (0usize..6, 0usize..7).prop_map(|(a, b)| Op::MoveTrack(a, b)),
@@ -1453,12 +1508,14 @@ mod tests {
     }
 
     fn nth_clip(p: &Project, n: usize) -> Option<PlacementId> {
-        let all: Vec<PlacementId> = p.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+        let all: Vec<PlacementId> =
+            p.tracks.iter().flat_map(|t| t.all_lanes()).flat_map(|l| l.1).map(|c| c.id).collect();
         (!all.is_empty()).then(|| all[n % all.len()])
     }
 
     fn nth_track(p: &Project, n: usize) -> TrackId {
-        p.tracks[n % p.tracks.len()].id
+        let all = p.lane_ids();
+        all[n % all.len()]
     }
 
     fn apply(p: &mut Project, op: &Op) {
@@ -1472,7 +1529,8 @@ mod tests {
             }
             Op::Move(c, d, k, cp) => {
                 if let Some(id) = nth_clip(p, c) {
-                    move_clips(p, &[id], q(d), k, cp);
+                    let rows = p.lane_ids();
+                    move_clips_among(p, &rows, &[id], q(d), k, cp);
                 }
             }
             Op::Resize(c, s, t) => {
@@ -1543,6 +1601,30 @@ mod tests {
                     duplicate_track(p, id);
                 }
             }
+            Op::Take(t) => {
+                let tid = p.tracks[t % p.tracks.len()].id;
+                if let Some(l) = p.track(tid).and_then(|t| t.lanes.first()).map(|l| l.id) {
+                    comp::duplicate_lane(p, l);
+                } else if let Some(l) = comp::insert_lane(p, tid) {
+                    let c = copy(p, &[tid], TickRange { start: q(0), len: q(64) });
+                    paste(p, &c, l, q(1));
+                }
+            }
+            Op::Comp(t, a, l) => {
+                let lane = nth_track(p, t);
+                comp::copy_to_main(p, lane, TickRange { start: q(a), len: q(l) });
+            }
+            Op::Swap(t, a, l, f) => {
+                let tid = p.tracks[t % p.tracks.len()].id;
+                comp::swap(p, tid, TickRange { start: q(a), len: q(l) }, f);
+            }
+            Op::MoveSplit(t, i, to) => {
+                let tid = p.tracks[t % p.tracks.len()].id;
+                let used = comp::used(p, tid);
+                if let Some(u) = used.get(i as usize % used.len().max(1)) {
+                    comp::move_split(p, tid, u.lane, u.range.end(), true, q(to));
+                }
+            }
             Op::AddTrack => {
                 add_track(p, TrackKind::Audio, None);
             }
@@ -1593,7 +1675,7 @@ mod tests {
     }
 
     fn regions_are_in_files(p: &Project) -> bool {
-        p.tracks.iter().flat_map(|t| t.clips.iter()).all(|c| {
+        p.tracks.iter().flat_map(|t| t.all_lanes()).flat_map(|l| l.1).all(|c| {
             let Some((asset, offset)) = c.clip.audio() else { return c.clip.midi().unwrap().is_valid() };
             let (a, b) = source_region(p, c);
             // An unwarped clip may be off by the rounding of one frame when it is moved.
@@ -1602,7 +1684,7 @@ mod tests {
     }
 
     fn fades_are_valid(p: &Project) -> bool {
-        p.tracks.iter().flat_map(|t| t.clips.iter()).all(|c| {
+        p.tracks.iter().flat_map(|t| t.all_lanes()).flat_map(|l| l.1).all(|c| {
             let f = c.clip.fades;
             f.fade_in >= Ticks::ZERO && f.fade_out >= Ticks::ZERO && f.fade_in + f.fade_out <= c.len
         })

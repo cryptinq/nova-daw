@@ -348,6 +348,36 @@ mod tests {
     }
 
     #[test]
+    fn neighbours_crossfade_without_a_dip() {
+        let frames = 96_000;
+        let (p, lib, t) = clip_project(frames);
+        // The same sound goes on across the cuts: with fades on the edges, nothing is heard.
+        let opts = RenderOptions { edge_fades: true, ..NO_FADES };
+        let reference = render_with(&p, &lib, opts, 512, Ticks::ZERO, 130_000);
+        let mut cut = p.clone();
+        for q in [2, 3, 4] {
+            nova_core::edit::split(&mut cut, &[t], Ticks::quarters(q));
+        }
+        for warped in [false, true] {
+            let mut cut = cut.clone();
+            if warped {
+                let ids: Vec<_> = cut.track(t).unwrap().clips.iter().map(|c| c.id).collect();
+                ids.iter().for_each(|id| nova_core::edit::set_warp(&mut cut, *id, true));
+            }
+            let out = render_with(&cut, &lib, opts, 333, Ticks::ZERO, 130_000);
+            let worst = reference.iter().zip(&out).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(worst < 1e-4, "warped {warped}: {worst}");
+        }
+        // Longer ones, asked for on both sides of a cut.
+        let clips = cut.track(t).unwrap().clips.clone();
+        nova_core::edit::set_fade(&mut cut, clips[0].id, false, Ticks::beat(16), 0.0);
+        nova_core::edit::set_fade(&mut cut, clips[1].id, true, Ticks::beat(8), 0.0);
+        let out = render_with(&cut, &lib, opts, 512, Ticks::ZERO, 130_000);
+        let worst = reference.iter().zip(&out).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst < 1e-6, "{worst}");
+    }
+
+    #[test]
     fn fades_shape_the_clip_edges() {
         let frames = 48_000;
         let (mut p, lib, _) = clip_project(frames);

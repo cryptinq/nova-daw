@@ -95,6 +95,11 @@ pub enum Action {
     FocusMode,
     Quantize,
     QuantizeSettings,
+    // Take lanes.
+    ShowTakeLanes,
+    InsertTakeLane,
+    AuditionTake,
+    CopyToMain,
     /// Held: the mouse draws a line that cuts notes.
     CutNotes,
     FitNotes,
@@ -111,7 +116,9 @@ pub enum Action {
     NoteBelow,
     OctaveUp,
     OctaveDown,
+    /// Of the loop brace; without it, the previous take.
     DoubleLength,
+    /// Of the loop brace; without it, the next take.
     HalveLength,
     ZoomIn,
     ZoomOut,
@@ -324,6 +331,10 @@ pub fn default_table() -> Vec<Binding> {
         clip(Action::ExtendUp, SHIFT, Key::ArrowUp),
         clip(Action::ExtendDown, SHIFT, Key::ArrowDown),
         arr(Action::DrawMode, NONE, Key::B),
+        arr(Action::ShowTakeLanes, CMD_ALT, Key::U),
+        arr(Action::InsertTakeLane, ALT_SHIFT, Key::T),
+        arr(Action::AuditionTake, NONE, Key::T),
+        arr(Action::CopyToMain, NONE, Key::Enter),
         arr(Action::ShowFades, NONE, Key::F),
         arr(Action::ClearEnvelope, CMD, Key::Backspace),
         arr(Action::Split, CMD, Key::E),

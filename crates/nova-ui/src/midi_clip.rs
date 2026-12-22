@@ -80,7 +80,7 @@ pub fn insert(nova: &mut Nova) {
         None => (None, nova.arrange.selection.tracks(&p)),
     };
     let tracks: Vec<TrackId> =
-        tracks.into_iter().filter(|t| p.track(*t).is_some_and(|t| t.kind == TrackKind::Midi)).collect();
+        tracks.into_iter().filter(|t| p.lane(*t).is_some_and(|(t, _)| t.kind == TrackKind::Midi)).collect();
     if tracks.is_empty() {
         nova.view.message = s::SELECT_MIDI_TRACK.to_owned();
         return;
@@ -110,7 +110,7 @@ fn add(nova: &mut Nova, tracks: &[TrackId], range: impl Fn(TrackId) -> TickRange
 /// One bar from `at`, up to the next clip.
 fn free_bar(p: &Project, track: TrackId, at: Ticks) -> TickRange {
     let bar = p.meter.signature_at(at).bar_len();
-    let next = p.track(track).and_then(|t| t.clips.iter().map(|c| c.start).find(|s| *s > at));
+    let next = p.lane(track).and_then(|(_, clips)| clips.iter().map(|c| c.start).find(|s| *s > at));
     TickRange::new(at, next.map_or(at + bar, |n| n.min(at + bar)))
 }
 
@@ -120,8 +120,8 @@ pub fn consolidate(p: &mut Project, track: TrackId, range: TickRange) -> Option<
     let mut cut = p.clone();
     edit::split_range(&mut cut, &[track], range);
     let parts: Vec<Placement> = cut
-        .track(track)?
-        .clips
+        .lane(track)?
+        .1
         .iter()
         .filter(|c| c.start >= range.start && c.end() <= range.end() && c.clip.midi().is_some())
         .cloned()

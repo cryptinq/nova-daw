@@ -25,6 +25,7 @@ pub mod record;
 pub mod settings;
 pub mod strings;
 pub mod strip;
+pub mod takes;
 pub mod theme;
 pub mod wave_gpu;
 pub mod widgets;

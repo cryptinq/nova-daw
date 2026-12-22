@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nova_core::arrangement::{Asset, ClipContent, PlacementId, Track, TrackId, TrackKind};
-use nova_core::edit;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::Ticks;
+use nova_core::{comp, edit};
 use nova_engine::audio_data::AudioData;
 
 use crate::app::Nova;
@@ -15,7 +15,10 @@ use crate::keymap::Action;
 use crate::strings as s;
 
 pub fn run(nova: &mut Nova, action: Action) {
-    if crate::nav::run(nova, action) || crate::automation_lane::run(nova, action, None) {
+    if crate::takes::run(nova, action)
+        || crate::nav::run(nova, action)
+        || crate::automation_lane::run(nova, action, None)
+    {
         return;
     }
     let p = nova.project().clone();
@@ -89,12 +92,11 @@ pub fn run(nova: &mut Nova, action: Action) {
                 nova.history.edit(s::UNDO_DUPLICATE, |p| new_range = edit::duplicate(p, &tracks, range));
                 nova.arrange.selection = if was_clips {
                     let p = nova.project();
-                    let ids = p
-                        .tracks
+                    let ids = tracks
                         .iter()
-                        .filter(|t| tracks.contains(&t.id))
-                        .flat_map(|t| {
-                            t.clips
+                        .filter_map(|t| p.lane(*t))
+                        .flat_map(|(_, clips)| {
+                            clips
                                 .iter()
                                 .filter(|c| c.start >= new_range.start && c.end() <= new_range.end())
                                 .map(|c| c.id)
@@ -297,8 +299,12 @@ pub fn run(nova: &mut Nova, action: Action) {
         }
         Action::TrackTaller | Action::TrackShorter => {
             let k = if action == Action::TrackTaller { 1.25 } else { 0.8 };
-            for t in nova.arrange.selection.tracks(&p) {
-                let h = (nova.arrange.track_height(t) * k).clamp(MIN_UNFOLDED_HEIGHT, MAX_TRACK_HEIGHT);
+            for t in nova.arrange.selection.lanes(&p) {
+                let (now, least) = match p.track(t) {
+                    Some(_) => (nova.arrange.track_height(t), MIN_UNFOLDED_HEIGHT),
+                    None => (nova.arrange.take_height(t), FOLDED_HEIGHT),
+                };
+                let h = (now * k).clamp(least, MAX_TRACK_HEIGHT);
                 nova.arrange.folded.remove(&t);
                 nova.arrange.heights.insert(t, h);
             }
@@ -323,14 +329,14 @@ pub fn run(nova: &mut Nova, action: Action) {
                 _ => {
                     let to = g.step_from(&p.meter, px, nova.view.insert, fwd);
                     nova.view.insert = to;
-                    let tracks = nova.arrange.selection.tracks(&p);
+                    let tracks = nova.arrange.selection.lanes(&p);
                     nova.arrange.selection =
                         Selection::Range { range: TickRange { start: to, len: Ticks::ZERO }, tracks };
                 }
             }
         }
         Action::NextEdge | Action::PrevEdge => {
-            let tracks = nova.arrange.selection.tracks(&p);
+            let tracks = nova.arrange.selection.lanes(&p);
             if let Some(t) = edit::next_edge(&p, &tracks, nova.view.insert, action == Action::NextEdge) {
                 nova.view.insert = t;
                 nova.arrange.selection = Selection::Range { range: TickRange { start: t, len: Ticks::ZERO }, tracks };
@@ -338,21 +344,22 @@ pub fn run(nova: &mut Nova, action: Action) {
         }
         Action::Up | Action::Down | Action::ExtendUp | Action::ExtendDown => {
             let up = matches!(action, Action::Up | Action::ExtendUp);
-            let cur = nova.arrange.selection.tracks(&p);
-            let idx: Vec<usize> = cur.iter().filter_map(|t| p.track_index(*t)).collect();
+            let cur = nova.arrange.selection.lanes(&p);
+            let all = nova.arrange.lane_order(&p);
+            let idx: Vec<usize> = cur.iter().filter_map(|t| all.iter().position(|x| x == t)).collect();
             let edge = if up { idx.iter().min() } else { idx.iter().max() };
             let next = match edge {
                 Some(&i) if up => i.saturating_sub(1),
-                Some(&i) => (i + 1).min(p.tracks.len().saturating_sub(1)),
+                Some(&i) => (i + 1).min(all.len().saturating_sub(1)),
                 None => 0,
             };
-            if let Some(t) = p.tracks.get(next).map(|t| t.id) {
+            if let Some(t) = all.get(next).copied() {
                 let range = span.map_or(TickRange { start: nova.view.insert, len: Ticks::ZERO }, |(r, _)| r);
                 let mut tracks = if matches!(action, Action::ExtendUp | Action::ExtendDown) { cur } else { Vec::new() };
                 if !tracks.contains(&t) {
                     tracks.push(t);
                 }
-                let order = p.tracks.iter().map(|t| t.id).filter(|id| tracks.contains(id)).collect();
+                let order = all.into_iter().filter(|id| tracks.contains(id)).collect();
                 nova.arrange.selection = Selection::Range { range, tracks: order };
             }
         }
@@ -367,12 +374,11 @@ pub fn clips_in_selection(nova: &Nova) -> Vec<PlacementId> {
         Selection::Clips(v) => v.clone(),
         Selection::Envelope { .. } => Vec::new(),
         sel => match sel.span(p) {
-            Some((range, tracks)) => p
-                .tracks
+            Some((range, tracks)) => tracks
                 .iter()
-                .filter(|t| tracks.contains(&t.id))
-                .flat_map(|t| {
-                    t.clips
+                .filter_map(|t| p.lane(*t))
+                .flat_map(|(_, clips)| {
+                    clips
                         .iter()
                         .filter(|c| c.start < range.end().max(range.start + Ticks(1)) && c.end() > range.start)
                         .map(|c| c.id)
@@ -387,8 +393,8 @@ pub fn clips_in_selection(nova: &Nova) -> Vec<PlacementId> {
 /// covers a clip end; across the boundary of two neighbours, both (a crossfade).
 fn fade_range(p: &mut Project, tracks: &[TrackId], range: TickRange) {
     for &tid in tracks {
-        let Some(t) = p.track(tid) else { continue };
-        let clips = t.clips.clone();
+        let Some((_, clips)) = p.lane(tid) else { continue };
+        let clips = clips.clone();
         for c in &clips {
             if c.start >= range.start && c.start < range.end() && c.end() > range.end() {
                 edit::set_fade(p, c.id, true, range.end() - c.start, c.clip.fades.in_curve);
@@ -465,11 +471,12 @@ fn reverse(nova: &mut Nova) -> Result<(), String> {
     let ids: Vec<PlacementId> = match &nova.arrange.selection {
         Selection::Clips(v) => v.clone(),
         _ => match &span {
-            Some((range, tracks)) => p
-                .tracks
+            Some((range, tracks)) => tracks
                 .iter()
-                .filter(|t| tracks.contains(&t.id))
-                .flat_map(|t| t.clips.iter().filter(|c| c.start >= range.start && c.end() <= range.end()).map(|c| c.id))
+                .filter_map(|t| p.lane(*t))
+                .flat_map(|(_, clips)| {
+                    clips.iter().filter(|c| c.start >= range.start && c.end() <= range.end()).map(|c| c.id)
+                })
                 .collect(),
             None => Vec::new(),
         },
@@ -577,18 +584,23 @@ fn consolidate(nova: &mut Nova) -> Result<(), String> {
     let mut p = p0.clone();
     let mut new_ids = Vec::new();
     for tid in tracks {
-        let Some(track) = p0.track(tid) else { continue };
+        let Some((track, clips)) = p0.lane(tid) else { continue };
         if track.kind == TrackKind::Midi {
             new_ids.extend(crate::midi_clip::consolidate(&mut p, tid, range));
             continue;
         }
-        let Some(first) = track.clips.iter().find(|c| c.end() > range.start && c.start < range.end()) else { continue };
+        let Some(first) = clips.iter().find(|c| c.end() > range.start && c.start < range.end()) else { continue };
         let name = first.clip.name.clone();
         let a = p0.tempo.sample_at(range.start, rate);
         let b = p0.tempo.sample_at(range.end(), rate);
         let frames = (b - a).max(0) as usize;
         let opts = nova.render_options();
-        let sides = nova_engine::offline::render_clips(&p0, tid, nova.media.library(), opts, range.start, frames);
+        let mut heard = p0.clone();
+        if let Some(t) = edit::track_mut(&mut heard, track.id) {
+            t.audition = Some(tid).filter(|t| *t != track.id);
+        }
+        let sides =
+            nova_engine::offline::render_clips(&heard, track.id, nova.media.library(), opts, range.start, frames);
         let data = AudioData { rate, frames, channels: sides.into() };
         let path = unique_path(&dir, &name);
         nova_io::decode::write_wav(&path, &data)?;
@@ -605,9 +617,9 @@ fn consolidate(nova: &mut Nova) -> Result<(), String> {
     Ok(())
 }
 
-/// Imports files at `at`: the first on track `first` (a new track when `None`), the next ones
-/// on the tracks below, new tracks when there are no more.
-pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<usize>, at: Ticks) {
+/// Imports files at `at`: the first on the lane `first` (a new track when `None`), the next
+/// ones below, on new tracks or take lanes when there are no more.
+pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<TrackId>, at: Ticks) {
     let mut assets = Vec::new();
     let mut errors = Vec::new();
     let mut midi = Vec::new();
@@ -628,20 +640,26 @@ pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<usize>, at
     if !assets.is_empty() {
         let mut placed = Vec::new();
         nova.history.edit(s::UNDO_IMPORT, |p| {
-            let mut idx = first;
+            // The track whose take lanes are written to.
+            let owner = first.and_then(|f| p.lane(f)).map(|(t, _)| t.id).filter(|t| Some(*t) != first);
+            let all: Vec<TrackId> = match owner.and_then(|t| p.track(t)) {
+                Some(t) => t.lanes.iter().map(|l| l.id).collect(),
+                None => p.tracks.iter().map(|t| t.id).collect(),
+            };
+            let mut below = all.into_iter().skip_while(|t| Some(*t) != first);
             for (asset, name) in assets {
-                let tid = match idx.and_then(|i| p.tracks.get(i)).filter(|t| t.kind == TrackKind::Audio).map(|t| t.id) {
-                    Some(t) => t,
-                    None => edit::add_track(p, TrackKind::Audio, None),
-                };
-                if let Some(id) = edit::import_audio(p, tid, asset, at, &name) {
+                let there = below.next().filter(|l| p.lane(*l).is_some_and(|(t, _)| t.kind == TrackKind::Audio));
+                let new = |p: &mut Project| owner.and_then(|t| comp::insert_lane(p, t));
+                let lane = there.or_else(|| new(p)).unwrap_or_else(|| edit::add_track(p, TrackKind::Audio, None));
+                if let Some(id) = edit::import_audio(p, lane, asset, at, &name) {
                     placed.push(id);
                 }
-                idx = Some(p.track_index(tid).unwrap_or(0) + 1);
             }
         });
         nova.arrange.selection = Selection::Clips(placed);
     }
+    let first = first.and_then(|f| nova.project().lane(f)).map(|(t, _)| t.id);
+    let first = first.and_then(|t| nova.project().track_index(t));
     for path in midi {
         errors.extend(crate::files::import_midi(nova, path, first, at, crate::files::ask_for_time).err());
     }

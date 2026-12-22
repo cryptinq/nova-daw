@@ -120,7 +120,7 @@ pub fn shown(nova: &Nova) -> Option<(PlacementId, ClipParam)> {
     if !(if midi { nova.notes.tools.tab == Tab::Envelopes } else { nova.automation.clip.audio }) {
         return None;
     }
-    let (track, _) = edit::find(nova.project(), c.id)?;
+    let (track, _) = edit::find_on_track(nova.project(), c.id)?;
     let all = entries(nova, nova.project(), track, midi);
     let there = |id: &ClipParam| all.iter().any(|e| e.params.contains(id));
     let first = all.first().and_then(|e| e.params.first().copied());
@@ -273,7 +273,7 @@ pub fn draw(nova: &Nova, ui: &Ui, area: Rect) {
 pub fn panel(nova: &mut Nova, ui: &mut Ui) {
     let Some((id, param)) = shown(nova) else { return };
     let p = nova.project().clone();
-    let Some((track, c)) = edit::find(&p, id) else { return };
+    let Some((track, c)) = edit::find_on_track(&p, id) else { return };
     let th = Theme::current(ui.ctx());
     let midi = c.clip.midi().is_some();
     let all = entries(nova, &p, track, midi);

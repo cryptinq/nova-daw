@@ -509,7 +509,9 @@ fn reversing_a_warped_clip_twice_gives_the_same_sound() {
     let render = |h: &Harness<'static, Nova>| {
         let n = h.state();
         let from = Ticks::quarters(6);
-        nova_engine::offline::render_with(n.project(), n.media.library(), RenderOptions::default(), 512, from, 40_000)
+        // A crossfade with the neighbour plays what is beyond the edge, which the new file lacks.
+        let opts = RenderOptions { edge_fades: false, ..Default::default() };
+        nova_engine::offline::render_with(n.project(), n.media.library(), opts, 512, from, 40_000)
     };
     h.get_by_label("Warp").click();
     h.run_steps(2);
@@ -519,7 +521,8 @@ fn reversing_a_warped_clip_twice_gives_the_same_sound() {
         h.get_by_label("Reverse").click();
         h.run_steps(2);
     }
-    let worst = before.iter().zip(&render(&h)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    // At its very ends, the interpolation of the old file read the samples around.
+    let worst = before.iter().zip(&render(&h)).skip(2 * 64).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     // The two ends of the region are whole frames: the rest is interpolation rounding.
     assert!(worst < 1e-3, "{worst}");
 }
@@ -2021,4 +2024,141 @@ fn audio_is_recorded_where_it_was_heard() {
     let worst = (4_800..48_000).map(|i| (take.channels[0][offset as usize + i] - song[2 * i].clamp(-1.0, 1.0)).abs());
     let worst = worst.fold(0.0, f32::max);
     assert!(worst < 1e-3, "{worst}");
+}
+
+/// Four passes of one bar over a loop, on a third track that hears the song.
+fn four_takes() -> (Harness<'static, Nova>, nova_core::arrangement::TrackId) {
+    use egui::Key;
+    use nova_core::mixer::Input;
+    let mut h = arrangement_harness(1.0);
+    h.set_size(egui::vec2(1280.0, 720.0));
+    let mut id = None;
+    h.state_mut().history.edit("setup", |p| {
+        let t = nova_core::edit::add_track(p, nova_core::arrangement::TrackKind::Audio, None);
+        nova_core::edit::track_mut(p, t).unwrap().routing.input = Input::External { first: 0, stereo: true };
+        nova_core::edit::track_mut(p, t).unwrap().mixer.arm = true;
+        p.loop_on = true;
+        p.loop_brace = nova_core::project::TickRange::new(Ticks::quarters(4), Ticks::quarters(8));
+        id = Some(t);
+    });
+    let t = id.unwrap();
+    h.state_mut().view.insert = Ticks::quarters(4);
+    h.run_steps(3);
+    h.key_press(Key::F9);
+    let mut passes = 0;
+    let mut last = 0.0;
+    for _ in 0..4_000 {
+        h.run_steps(1);
+        let q = h.state().status.position.as_quarters();
+        passes += i32::from(q < last && h.state().status.recording);
+        last = q;
+        if passes == 3 && q > 7.5 {
+            break;
+        }
+    }
+    assert_eq!(passes, 3);
+    h.key_press(Key::F9);
+    h.run_steps(6);
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    h.state_mut().media.wait();
+    h.run_steps(3);
+    (h, t)
+}
+
+fn chord(h: &mut Harness<'static, Nova>, m: egui::Modifiers, key: egui::Key) {
+    h.key_press_modifiers(m, key);
+    h.run_steps(3);
+}
+
+/// Name and beats of the clips of the main lane.
+fn main_lane(h: &Harness<'static, Nova>, t: nova_core::arrangement::TrackId) -> Vec<(String, f64, f64)> {
+    let clips = &h.state().project().track(t).unwrap().clips;
+    let beat = |t: Ticks| (t.as_quarters() * 100.0).round() / 100.0;
+    let name = |c: &nova_core::arrangement::Placement| c.clip.name.clone();
+    clips.iter().map(|c| (name(c), beat(c.start), beat(c.end()))).collect()
+}
+
+#[test]
+fn four_loop_passes_make_four_take_lanes_to_comp() {
+    use egui::{Key, Modifiers};
+    let (mut h, t) = four_takes();
+    let track = |h: &Harness<'static, Nova>| h.state().project().track(t).unwrap().as_ref().clone();
+    let takes = track(&h);
+    assert_eq!(takes.lanes.len(), 4);
+    assert!(takes.lanes.iter().all(|l| l.clips.len() == 1 && l.clips[0].start == Ticks::quarters(4)));
+    assert!(takes.lanes[..3].iter().all(|l| l.clips[0].len == Ticks::quarters(4)));
+    // One undo step for the whole take.
+    let lanes: Vec<_> = takes.lanes.iter().map(|l| l.id).collect();
+
+    // Shown by the shortcut, on the selected track.
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![t]);
+    chord(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::U);
+    h.get_by_label("Audition Take Lane of Take 1");
+    let y = |h: &Harness<'static, Nova>, k: usize| {
+        h.get_by_label(&format!("Audition Take Lane of Take {}", k + 1)).rect().center().y
+    };
+    let x = |q: f32| q * 60.0;
+
+    // A stretch of the second take, then Enter.
+    let y1 = y(&h, 1) + 12.0;
+    let drag = |h: &mut Harness<'static, Nova>, from: egui::Pos2, to: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(from));
+        h.run_steps(2);
+        h.drag_at(from);
+        h.run_steps(2);
+        h.event(egui::Event::PointerMoved(from + (to - from) / 2.0));
+        h.run_steps(2);
+        h.event(egui::Event::PointerMoved(to));
+        h.run_steps(2);
+        h.drop_at(to);
+        h.run_steps(3);
+    };
+    drag(&mut h, egui::pos2(x(5.0), y1), egui::pos2(x(6.0), y1));
+    chord(&mut h, Modifiers::NONE, Key::Enter);
+    let from = |h: &Harness<'static, Nova>, q: f64| {
+        let used = nova_core::comp::used(h.state().project(), t);
+        let at = Ticks((q * nova_core::time::PPQ as f64) as i64);
+        used.iter()
+            .find(|u| u.range.start <= at && at < u.range.end())
+            .map(|u| lanes.iter().position(|l| *l == u.lane).unwrap())
+    };
+    assert_eq!((from(&h, 4.5), from(&h, 5.5), from(&h, 6.5)), (Some(3), Some(1), Some(3)), "{:?}", main_lane(&h, t));
+
+    // Painted from the first take, in Draw Mode.
+    chord(&mut h, Modifiers::NONE, Key::B);
+    let y0 = y(&h, 0) + 12.0;
+    drag(&mut h, egui::pos2(x(6.0), y0), egui::pos2(x(7.0), y0));
+    chord(&mut h, Modifiers::NONE, Key::B);
+    assert_eq!((from(&h, 5.5), from(&h, 6.5)), (Some(1), Some(0)));
+
+    // The split between the second and the first take, half a beat later.
+    drag(&mut h, egui::pos2(x(6.0), y1), egui::pos2(x(6.5), y1));
+    assert_eq!((from(&h, 6.25), from(&h, 6.75)), (Some(1), Some(0)));
+    h.event(egui::Event::PointerMoved(egui::pos2(900.0, 30.0)));
+    // The meters fall back first.
+    h.run_steps(60);
+    h.snapshot("take_lanes_x1");
+
+    // The next take on the main lane.
+    let range = nova_core::project::TickRange::new(Ticks::quarters(5), Ticks::quarters(6));
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Range { range, tracks: vec![t] };
+    chord(&mut h, Modifiers::COMMAND, Key::ArrowDown);
+    assert_eq!(from(&h, 5.5), Some(2));
+
+    // Hearing a take, and its header's commands.
+    h.get_by_label("Audition Take Lane of Take 1").click();
+    h.run_steps(3);
+    assert_eq!(track(&h).audition, Some(lanes[0]));
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Takes(vec![lanes[0]]);
+    chord(&mut h, Modifiers::COMMAND, Key::D);
+    assert_eq!(track(&h).lanes.len(), 5);
+    chord(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(track(&h).lanes.len(), 4);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![t]);
+    chord(&mut h, Modifiers::ALT | Modifiers::SHIFT, Key::T);
+    assert_eq!(track(&h).lanes.last().unwrap().name, "Take 5");
+    // Left goes back to the main lane and hides them.
+    chord(&mut h, Modifiers::NONE, Key::ArrowLeft);
+    assert!(h.query_by_label("Audition Take Lane of Take 1").is_none());
 }

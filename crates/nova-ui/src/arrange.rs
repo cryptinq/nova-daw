@@ -7,6 +7,7 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use nova_core::arrangement::{Placement, PlacementId, Track, TrackId, TrackKind};
 use nova_core::automation::ParamId;
+use nova_core::comp;
 use nova_core::edit::{self, Clipboard, Edge};
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{PPQ, Ticks};
@@ -29,6 +30,7 @@ pub const SCRUB_HEIGHT: f32 = 4.0 * theme::GRID;
 pub const TIME_RULER_HEIGHT: f32 = 5.0 * theme::GRID;
 pub const TITLE_HEIGHT: f32 = 4.0 * theme::GRID;
 pub const FOLDED_HEIGHT: f32 = 6.0 * theme::GRID;
+const TAKE_HEIGHT: f32 = 10.0 * theme::GRID;
 pub const DEFAULT_TRACK_HEIGHT: f32 = 18.0 * theme::GRID;
 pub const MIN_UNFOLDED_HEIGHT: f32 = 10.0 * theme::GRID;
 pub const MAX_TRACK_HEIGHT: f32 = 100.0 * theme::GRID;
@@ -52,6 +54,8 @@ pub enum Selection {
         tracks: Vec<TrackId>,
     },
     Tracks(Vec<TrackId>),
+    /// Take lanes, by their headers.
+    Takes(Vec<TrackId>),
     /// Time on envelopes alone.
     Envelope {
         range: TickRange,
@@ -60,7 +64,7 @@ pub enum Selection {
 }
 
 impl Selection {
-    /// Time range and tracks covered.
+    /// Time range and lanes covered: tracks for their main lane, or take lanes.
     pub fn span(&self, p: &Project) -> Option<(TickRange, Vec<TrackId>)> {
         match self {
             Selection::None => None,
@@ -78,15 +82,27 @@ impl Selection {
                 tracks.dedup();
                 Some((TickRange::new(a, b), tracks))
             }
-            Selection::Tracks(t) => {
+            Selection::Tracks(t) | Selection::Takes(t) => {
                 let end = p.content_end();
                 Some((TickRange { start: Ticks::ZERO, len: end }, t.clone()))
             }
         }
     }
 
-    pub fn tracks(&self, p: &Project) -> Vec<TrackId> {
+    /// Lanes covered.
+    pub fn lanes(&self, p: &Project) -> Vec<TrackId> {
         self.span(p).map(|(_, t)| t).unwrap_or_default()
+    }
+
+    /// Tracks covered, by any of their lanes.
+    pub fn tracks(&self, p: &Project) -> Vec<TrackId> {
+        let mut out = self.lanes(p);
+        for t in &mut out {
+            *t = p.lane(*t).map_or(*t, |(t, _)| t.id);
+        }
+        let mut seen = HashSet::new();
+        out.retain(|t| seen.insert(*t));
+        out
     }
 
     pub fn has_clip(&self, id: PlacementId) -> bool {
@@ -101,7 +117,7 @@ enum Drag {
         ids: Vec<PlacementId>,
         base: Arc<Project>,
         grab_t: Ticks,
-        grab_track: usize,
+        grab_lane: TrackId,
         anchor: Ticks,
         copy: bool,
     },
@@ -127,7 +143,7 @@ enum Drag {
     },
     Select {
         anchor_t: Ticks,
-        anchor_track: usize,
+        anchor_lane: TrackId,
     },
     Ruler {
         grab: Pos2,
@@ -144,6 +160,22 @@ enum Drag {
     Pan,
     /// Track headers moved to another place in the list.
     Header(TrackId),
+    /// A take lane moved among those of its track.
+    Take(TrackId),
+    /// The edge of a part of a take, `end` or start, that the main lane plays.
+    Split {
+        track: TrackId,
+        lane: TrackId,
+        at: Ticks,
+        end: bool,
+        base: Arc<Project>,
+    },
+    /// Draw Mode on a take lane: what is painted goes to the main lane.
+    Comp {
+        lane: TrackId,
+        from: Ticks,
+        base: Arc<Project>,
+    },
     TrackHeight {
         track: TrackId,
         h0: f32,
@@ -169,6 +201,10 @@ pub struct ArrangeState {
     pub folded: HashSet<TrackId>,
     /// Groups that hide their tracks.
     pub closed: HashSet<TrackId>,
+    /// Tracks that show their take lanes.
+    pub takes: HashSet<TrackId>,
+    /// Automation Mode hides them.
+    takes_hidden: bool,
     pub selection: Selection,
     pub grid: Grid,
     pub clipboard: Option<Clipboard>,
@@ -203,6 +239,8 @@ impl Default for ArrangeState {
             heights: HashMap::new(),
             folded: HashSet::new(),
             closed: HashSet::new(),
+            takes: HashSet::new(),
+            takes_hidden: false,
             selection: Selection::None,
             grid: Grid::default(),
             clipboard: None,
@@ -242,6 +280,23 @@ impl ArrangeState {
 
     pub fn track_height(&self, id: TrackId) -> f32 {
         if self.folded.contains(&id) { FOLDED_HEIGHT } else { *self.heights.get(&id).unwrap_or(&DEFAULT_TRACK_HEIGHT) }
+    }
+
+    pub(crate) fn shows_takes(&self, id: TrackId) -> bool {
+        !self.takes_hidden && self.takes.contains(&id)
+    }
+
+    pub(crate) fn take_height(&self, id: TrackId) -> f32 {
+        *self.heights.get(&id).unwrap_or(&TAKE_HEIGHT)
+    }
+
+    /// Lanes from top to bottom, those of closed groups too.
+    pub(crate) fn lane_order(&self, p: &Project) -> Vec<TrackId> {
+        let of = |t: &Arc<Track>| {
+            let takes = if self.shows_takes(t.id) { &t.lanes[..] } else { &[] };
+            std::iter::once(t.id).chain(takes.iter().map(|l| l.id)).collect::<Vec<_>>()
+        };
+        p.tracks.iter().flat_map(of).collect()
     }
 
     /// Returns and Main start low, at the bottom of the view.
@@ -326,41 +381,59 @@ impl ArrangeState {
     }
 }
 
-/// Rows of the lanes area: track index, top, height.
-fn rows(st: &ArrangeState, p: &Project, top: f32) -> Vec<(usize, f32, f32)> {
+/// A row of the lanes area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Row {
+    /// Place of the track in the list.
+    pub track: usize,
+    /// The track itself, or one of its take lanes.
+    pub lane: TrackId,
+    /// Which take lane.
+    pub take: Option<usize>,
+    pub top: f32,
+    pub h: f32,
+}
+
+fn rows(st: &ArrangeState, p: &Project, top: f32) -> Vec<Row> {
     let mut y = top - st.scroll_y;
-    p.tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| !st.is_hidden(p, t))
-        .map(|(i, t)| {
-            let h = st.track_height(t.id);
-            let r = (i, y, h);
-            y += st.block(t.id, h);
-            r
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (track, t) in p.tracks.iter().enumerate().filter(|(_, t)| !st.is_hidden(p, t)) {
+        let h = st.track_height(t.id);
+        out.push(Row { track, lane: t.id, take: None, top: y, h });
+        y += st.block(t.id, h);
+        for (i, l) in t.lanes.iter().enumerate().filter(|_| st.shows_takes(t.id)) {
+            let h = st.take_height(l.id);
+            out.push(Row { track, lane: l.id, take: Some(i), top: y, h });
+            y += h;
+        }
+    }
+    out
 }
 
-fn row_at(rows: &[(usize, f32, f32)], y: f32) -> Option<usize> {
-    // Lanes under a track are part of it.
-    let k = rows.iter().rposition(|r| y >= r.1)?;
-    (k + 1 < rows.len() || y < rows[k].1 + rows[k].2).then(|| rows[k].0)
+fn row_at(rows: &[Row], y: f32) -> Option<Row> {
+    // Envelopes under a track are part of it.
+    let k = rows.iter().rposition(|r| y >= r.top)?;
+    (k + 1 < rows.len() || y < rows[k].top + rows[k].h).then(|| rows[k])
 }
 
-/// Nearest row for a y position, clamped to the track list.
-fn row_near(rows: &[(usize, f32, f32)], y: f32) -> usize {
-    if let Some(i) = row_at(rows, y) {
-        return i;
-    }
-    match rows.first() {
-        Some(f) if y < f.1 => f.0,
-        _ => rows.last().map_or(0, |r| r.0),
-    }
+/// Nearest row for a y position, clamped to the list.
+fn row_near(rows: &[Row], y: f32) -> TrackId {
+    let near = match rows.first() {
+        Some(f) if y < f.top => Some(f),
+        _ => rows.last(),
+    };
+    row_at(rows, y).or(near.copied()).map_or(TrackId(0), |r| r.lane)
 }
+
+/// Marks the colour of a clip that the main lane does not play.
+const UNUSED: u8 = 0x80;
 
 pub fn clip_colors(th: &Theme, color: u8, active: bool, selected: bool) -> (Color32, Color32, Color32) {
-    let base = if active { theme::track_color(color) } else { th.text3 };
+    let base = match color & UNUSED {
+        _ if !active => th.text3,
+        0 => theme::track_color(color),
+        _ => theme::mix(theme::track_color(color & !UNUSED), th.text3, 0.8),
+    };
     let body = theme::mix(base, th.lane, 0.55);
     let title = if selected { theme::mix(base, Color32::WHITE, 0.35) } else { base };
     (title, body, theme::mix(base, Color32::WHITE, 0.2))
@@ -379,6 +452,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     let scrub = strip(signatures.bottom(), SCRUB_HEIGHT);
     let time_ruler =
         Rect::from_min_max(pos2(lanes_left, rect.bottom() - TIME_RULER_HEIGHT), pos2(lanes_right, rect.bottom()));
+    nova.arrange.takes_hidden = nova.automation.on;
     nova.arrange.under = nova.project().all_tracks().map(|t| (t.id, nova.automation.lanes_height(t.id))).collect();
     // Returns and Main stay at the bottom; the tracks keep at least half of the height.
     let all = nova.project().returns.iter().chain([&nova.project().main]);
@@ -405,7 +479,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
 
     // Keep the vertical scroll inside the content.
     let p = nova.project();
-    let content_h: f32 = rows(&nova.arrange, p, 0.0).iter().map(|r| nova.arrange.block(p.tracks[r.0].id, r.2)).sum();
+    let content_h: f32 = rows(&nova.arrange, p, 0.0).iter().map(|r| nova.arrange.block(r.lane, r.h)).sum();
     let max_scroll = (content_h - lanes.height() + DEFAULT_TRACK_HEIGHT).max(0.0);
     nova.arrange.scroll_y = nova.arrange.scroll_y.clamp(0.0, max_scroll);
 
@@ -624,14 +698,14 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
         let c = if bar { th.line } else { theme::mix(th.line, th.lane, 0.5) };
         painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, c));
     }
-    for &(_, top, h) in &rws {
+    for &Row { top, h, .. } in &rws {
         painter.line_segment([pos2(lanes.left(), top + h), pos2(lanes.right(), top + h)], Stroke::new(1.0, th.line));
     }
 
     // Selection range.
     if let Selection::Range { range, tracks } = &st.selection {
-        for &(i, top, h) in &rws {
-            if tracks.contains(&project.tracks[i].id) {
+        for &Row { lane, top, h, .. } in &rws {
+            if tracks.contains(&lane) {
                 let (x0, x1) = (st.x_of(lanes, range.start), st.x_of(lanes, range.end()));
                 let rr = Rect::from_min_max(pos2(x0, top), pos2(x1.max(x0 + 1.0), top + h));
                 painter.rect_filled(rr, 0.0, th.accent.gamma_multiply(0.18));
@@ -657,7 +731,11 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     let origin = resp.drag_started().then(|| ui.input(|i| i.pointer.press_origin())).flatten();
     let hover = origin.or(resp.hover_pos());
     let mut hovered_clip: Option<(PlacementId, Rect)> = None;
-    for &(i, top, h) in &rws {
+    let mut used = Vec::new();
+    for t in project.tracks.iter().filter(|t| st.shows_takes(t.id) && !t.lanes.is_empty()) {
+        used.extend(comp::used(&project, t.id));
+    }
+    for &Row { track: i, lane, take, top, h } in &rws {
         if top > lanes.bottom() || top + h < lanes.top() {
             continue;
         }
@@ -666,7 +744,7 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
             group_summary(nova, &painter, &project, i, lanes, top, h);
             continue;
         }
-        for c in &track.clips {
+        for c in track.lane(lane).unwrap_or(&track.clips) {
             let x0 = st.x_of(lanes, c.start);
             let x1 = st.x_of(lanes, c.end());
             if x1 < lanes.left() || x0 > lanes.right() {
@@ -674,8 +752,16 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
             }
             let cr = Rect::from_min_max(pos2(x0, top + 1.0), pos2(x1.max(x0 + 2.0), top + h - 1.0));
             let selected = st.selection.has_clip(c.id);
-            let gpu_out = gpu.as_deref().map(|u| (&mut instances, u, lanes));
-            draw_clip(nova, &painter, &project, c, cr, selected, h, gpu_out);
+            if take.is_some() {
+                for (piece, a, b) in crate::takes::pieces(&project, c, track.color, UNUSED, &used) {
+                    let part = Rect::from_x_y_ranges(st.x_of(lanes, a)..=st.x_of(lanes, b), cr.y_range());
+                    let gpu_out = gpu.as_deref().map(|u| (&mut instances, u, lanes));
+                    draw_clip(nova, &painter, &project, &piece, part, selected, h, gpu_out);
+                }
+            } else {
+                let gpu_out = gpu.as_deref().map(|u| (&mut instances, u, lanes));
+                draw_clip(nova, &painter, &project, c, cr, selected, h, gpu_out);
+            }
             if hover.is_some_and(|p| cr.contains(p)) {
                 hovered_clip = Some((c.id, cr));
             }
@@ -708,18 +794,19 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
         }
     }
 
-    let shown: Vec<_> = rws.iter().map(|&(i, top, h)| (&*project.tracks[i], top, h)).collect();
+    let shown: Vec<_> =
+        rws.iter().filter(|r| r.take.is_none()).map(|r| (&*project.tracks[r.track], r.top, r.h)).collect();
     let env = envelopes::rows(nova, &shown, lanes);
     envelopes::draw(nova, &painter, &project, lanes, &env, hover);
 
     // Insert marker and playhead.
     let blink = (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
     let ins_x = nova.arrange.x_of(lanes, nova.view.insert);
-    let sel_tracks = nova.arrange.selection.tracks(&project);
+    let sel_tracks = nova.arrange.selection.lanes(&project);
     let on_tracks = !matches!(nova.arrange.selection, Selection::Envelope { .. });
     if blink && on_tracks && !nova.status.playing {
-        for &(i, top, h) in &rws {
-            if sel_tracks.is_empty() || sel_tracks.contains(&project.tracks[i].id) {
+        for &Row { lane, top, h, .. } in &rws {
+            if sel_tracks.is_empty() || sel_tracks.contains(&lane) {
                 painter.line_segment([pos2(ins_x, top), pos2(ins_x, top + h)], Stroke::new(1.0, th.text));
             }
         }
@@ -730,7 +817,7 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     }
 
     if !envelopes::input(nova, ui, &resp, lanes, &env) {
-        lane_input(nova, ui, &resp, lanes, &rws, hovered_clip);
+        lane_input(nova, ui, &resp, lanes, &rws, hovered_clip, &used);
     }
     nova.automation.rows.extend(env);
     wheel(nova, ui, &resp, lanes, &rws);
@@ -963,13 +1050,15 @@ fn draw_fades(nova: &Nova, pp: &egui::Painter, c: &Placement, cr: Rect, band: Re
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lane_input(
     nova: &mut Nova,
     ui: &mut Ui,
     resp: &egui::Response,
     lanes: Rect,
-    rws: &[(usize, f32, f32)],
+    rws: &[Row],
     hovered: Option<(PlacementId, Rect)>,
+    used: &[comp::Used],
 ) {
     let mods = ui.input(|i| i.modifiers);
     let ptr = resp.interact_pointer_pos().or(resp.hover_pos());
@@ -983,6 +1072,8 @@ fn lane_input(
         Edge(PlacementId, Edge),
         Fade(PlacementId, bool, bool),
         Body(PlacementId),
+        /// Edge of a part of a take that the main lane plays.
+        Split(TrackId, Ticks, bool),
         Empty,
     }
     let covered = hovered.is_some_and(|(id, _)| covered(nova, ui, &project, id));
@@ -1009,8 +1100,18 @@ fn lane_input(
         if title {
             return Hit::Title(id);
         }
+        for u in used.iter().filter(|u| u.clip == id) {
+            for (at, end) in [(u.range.start, false), (u.range.end(), true)] {
+                if (xf.x_of(lanes, at) - pos.x).abs() <= EDGE_GRAB {
+                    return Hit::Split(u.lane, at, end);
+                }
+            }
+        }
         Hit::Body(id)
     };
+    let draw = nova.notes.draw;
+    let take_at = |pos: Pos2| row_at(rws, pos.y).filter(|r| r.take.is_some());
+    let paints = |pos: Pos2| draw && take_at(pos).is_some();
     if let Some(pos) = resp.hover_pos()
         && nova.arrange.drag.is_none()
     {
@@ -1018,7 +1119,8 @@ fn lane_input(
             Hit::Title(_) => CursorIcon::Grab,
             Hit::Edge(..) => CursorIcon::ResizeHorizontal,
             Hit::Fade(_, _, true) => CursorIcon::ResizeVertical,
-            Hit::Fade(..) => CursorIcon::ResizeHorizontal,
+            Hit::Fade(..) | Hit::Split(..) => CursorIcon::ResizeHorizontal,
+            _ if paints(pos) => CursorIcon::Crosshair,
             _ => CursorIcon::Text,
         };
         ui.ctx().set_cursor_icon(cursor);
@@ -1029,9 +1131,18 @@ fn lane_input(
     {
         let base = Arc::new(project.clone());
         let t = nova.arrange.t_of(lanes, origin.x);
-        let track_i = row_near(rws, origin.y);
+        let near = row_near(rws, origin.y);
         nova.arrange.drag = Some(match hit(origin) {
             _ if mods.command && mods.alt => Drag::Pan,
+            Hit::Split(lane, at, end) => {
+                nova.history.begin_gesture(s::UNDO_COMP);
+                let track = project.lane(lane).map_or(lane, |(t, _)| t.id);
+                Drag::Split { track, lane, at, end, base }
+            }
+            Hit::Body(_) | Hit::Empty if paints(origin) => {
+                nova.history.begin_gesture(s::UNDO_COMP);
+                Drag::Comp { lane: near, from: nova.arrange.snap(&project, t, mods.alt, &[]), base }
+            }
             Hit::Title(id) => {
                 if !nova.arrange.selection.has_clip(id) {
                     nova.arrange.selection = Selection::Clips(vec![id]);
@@ -1042,7 +1153,7 @@ fn lane_input(
                 };
                 let anchor = edit::find(&project, id).map_or(t, |(_, c)| c.start);
                 nova.history.begin_gesture(if mods.command { s::UNDO_COPY_CLIPS } else { s::UNDO_MOVE_CLIPS });
-                Drag::Move { ids, base, grab_t: t, grab_track: track_i, anchor, copy: mods.command }
+                Drag::Move { ids, base, grab_t: t, grab_lane: near, anchor, copy: mods.command }
             }
             Hit::Edge(id, edge) => {
                 let warped =
@@ -1063,7 +1174,7 @@ fn lane_input(
             }
             _ => {
                 let at = nova.arrange.snap(&project, t, mods.alt, &[]);
-                Drag::Select { anchor_t: at, anchor_track: track_i }
+                Drag::Select { anchor_t: at, anchor_lane: near }
             }
         });
     }
@@ -1073,16 +1184,18 @@ fn lane_input(
     {
         let free = mods.alt;
         match nova.arrange.drag.clone() {
-            Some(Drag::Move { ids, base, grab_t, grab_track, anchor, copy }) => {
+            Some(Drag::Move { ids, base, grab_t, grab_lane, anchor, copy }) => {
                 let t = nova.arrange.t_of(lanes, pos.x);
                 let mags = magnets(&base, &ids);
                 let new_anchor = nova.arrange.snap(&base, anchor + (t - grab_t), free, &mags);
                 let dt = new_anchor - anchor;
-                let dtrack = row_near(rws, pos.y) as isize - grab_track as isize;
+                let order = nova.arrange.lane_order(&base);
+                let place = |l: TrackId| order.iter().position(|o| *o == l).unwrap_or(0) as isize;
+                let dtrack = place(row_near(rws, pos.y)) - place(grab_lane);
                 let mut moved = Vec::new();
                 nova.history.edit(s::UNDO_MOVE_CLIPS, |p| {
                     *p = (*base).clone();
-                    moved = edit::move_clips(p, &ids, dt, dtrack, copy);
+                    moved = edit::move_clips_among(p, &order, &ids, dt, dtrack, copy);
                 });
                 nova.arrange.selection = Selection::Clips(moved);
                 ui.ctx().set_cursor_icon(if copy { CursorIcon::Copy } else { CursorIcon::Grabbing });
@@ -1144,12 +1257,28 @@ fn lane_input(
                     edit::slide_content(p, id, frames);
                 });
             }
-            Some(Drag::Select { anchor_t, anchor_track }) => {
+            Some(Drag::Split { track, lane, at, end, base }) => {
+                let to = nova.arrange.snap(&base, nova.arrange.t_of(lanes, pos.x), free, &magnets(&base, &[]));
+                nova.history.edit(s::UNDO_COMP, |p| {
+                    *p = (*base).clone();
+                    comp::move_split(p, track, lane, at, end, to);
+                });
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            Some(Drag::Comp { lane, from, base }) => {
+                let to = nova.arrange.snap(&base, nova.arrange.t_of(lanes, pos.x), free, &[]);
+                nova.history.edit(s::UNDO_COMP, |p| {
+                    *p = (*base).clone();
+                    comp::copy_to_main(p, lane, TickRange::new(from, to));
+                });
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+            Some(Drag::Select { anchor_t, anchor_lane }) => {
                 let t = nova.arrange.snap(&project, nova.arrange.t_of(lanes, pos.x), free, &[]);
-                let i = row_near(rws, pos.y);
-                let (lo, hi) = (anchor_track.min(i), anchor_track.max(i));
-                let tracks =
-                    project.tracks[lo..=hi.min(project.tracks.len().saturating_sub(1))].iter().map(|t| t.id).collect();
+                let order = nova.arrange.lane_order(&project);
+                let place = |l: TrackId| order.iter().position(|o| *o == l).unwrap_or(0);
+                let (a, b) = (place(anchor_lane), place(row_near(rws, pos.y)));
+                let tracks = order.get(a.min(b)..=a.max(b)).unwrap_or_default().to_vec();
                 nova.arrange.selection = Selection::Range { range: TickRange::new(anchor_t, t), tracks };
                 nova.view.insert = anchor_t.min(t);
             }
@@ -1159,7 +1288,14 @@ fn lane_input(
     if resp.drag_stopped() {
         if matches!(
             nova.arrange.drag,
-            Some(Drag::Move { .. } | Drag::Resize { .. } | Drag::Fade { .. } | Drag::Slide { .. })
+            Some(
+                Drag::Move { .. }
+                    | Drag::Resize { .. }
+                    | Drag::Fade { .. }
+                    | Drag::Slide { .. }
+                    | Drag::Split { .. }
+                    | Drag::Comp { .. }
+            )
         ) {
             nova.history.end_gesture();
         }
@@ -1170,6 +1306,19 @@ fn lane_input(
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let i = row_at(rws, pos.y);
+        // Draw Mode: the time selected on the main lane is taken from the lane that is clicked.
+        if paints(pos)
+            && let Some(row) = i
+            && let Selection::Range { range, tracks } = &nova.arrange.selection
+            && tracks.contains(&project.tracks[row.track].id)
+            && !range.is_empty()
+        {
+            let range = *range;
+            nova.history.edit(s::UNDO_COMP, |p| {
+                comp::copy_to_main(p, row.lane, range);
+            });
+            return;
+        }
         match hit(pos) {
             Hit::Title(id) => {
                 if mods.shift {
@@ -1192,7 +1341,7 @@ fn lane_input(
             _ => {
                 let t = nova.arrange.snap(&project, nova.arrange.t_of(lanes, pos.x), mods.alt, &[]);
                 if let Some(i) = i {
-                    let tid = project.tracks[i].id;
+                    let tid = i.lane;
                     if mods.shift
                         && let Some((range, mut tracks)) = nova.arrange.selection.span(&project)
                     {
@@ -1202,8 +1351,8 @@ fn lane_input(
                         }
                         let a = range.start.min(t);
                         let b = range.end().max(t);
-                        let order: Vec<TrackId> =
-                            project.tracks.iter().map(|t| t.id).filter(|id| tracks.contains(id)).collect();
+                        let mut order = nova.arrange.lane_order(&project);
+                        order.retain(|id| tracks.contains(id));
                         nova.arrange.selection = Selection::Range { range: TickRange::new(a, b), tracks: order };
                     } else {
                         nova.arrange.selection =
@@ -1225,9 +1374,9 @@ fn lane_input(
         match hit(pos) {
             Hit::Title(_) => nova.clip_view.open = true,
             Hit::Empty => {
-                let track = row_at(rws, pos.y).map(|i| &project.tracks[i]).filter(|t| t.kind == TrackKind::Midi);
-                if let Some(t) = track {
-                    crate::midi_clip::insert_at(nova, t.id, nova.view.insert);
+                let row = row_at(rws, pos.y).filter(|r| project.tracks[r.track].kind == TrackKind::Midi);
+                if let Some(r) = row {
+                    crate::midi_clip::insert_at(nova, r.lane, nova.view.insert);
                 }
             }
             _ => {}
@@ -1242,7 +1391,7 @@ fn lane_input(
     }
 }
 
-fn wheel(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, lanes: Rect, rws: &[(usize, f32, f32)]) {
+fn wheel(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, lanes: Rect, rws: &[Row]) {
     if !resp.hovered() {
         return;
     }
@@ -1256,9 +1405,10 @@ fn wheel(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, lanes: Rect, rws: 
     }
     if mods.alt && scroll.y != 0.0 {
         // Alt+wheel on a track: its height.
-        if let Some(i) = row_at(rws, pos.y) {
-            let id = nova.project().tracks[i].id;
-            let h = (nova.arrange.track_height(id) + scroll.y * 0.5).clamp(MIN_UNFOLDED_HEIGHT, MAX_TRACK_HEIGHT);
+        if let Some(r) = row_at(rws, pos.y) {
+            let id = r.lane;
+            let least = if r.take.is_some() { FOLDED_HEIGHT } else { MIN_UNFOLDED_HEIGHT };
+            let h = (r.h + scroll.y * 0.5).clamp(least, MAX_TRACK_HEIGHT);
             nova.arrange.folded.remove(&id);
             nova.arrange.heights.insert(id, h);
         }
@@ -1296,6 +1446,7 @@ fn clip_menu(nova: &mut Nova, resp: &egui::Response) {
                 ui.close();
             }
         }
+        crate::takes::clip_items(nova, ui);
         ui.separator();
         import_item(nova, ui);
         if let Some(id) = crate::files::midi_clip(nova)
@@ -1317,23 +1468,35 @@ fn import_item(nova: &mut Nova, ui: &mut Ui) {
 fn headers_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let th = Theme::current(ui.ctx());
     // The controls show what is heard.
-    let project = crate::automation::shown(nova);
+    let mut project = crate::automation::shown(nova);
+    if let Some(take) = nova.recorder.preview() {
+        // The lanes that the take adds.
+        for (t, new) in project.tracks.iter_mut().zip(&take.tracks) {
+            if t.id == new.id && t.lanes.len() != new.lanes.len() {
+                Arc::make_mut(t).lanes.clone_from(&new.lanes);
+            }
+        }
+    }
     let rws = rows(&nova.arrange, &project, r.top());
     let painter = ui.painter_at(r);
     painter.rect_filled(r, 0.0, th.panel);
     painter.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, th.line));
-    for &(i, top, h) in &rws {
+    for &Row { track: i, take, top, h, .. } in &rws {
         let t = &project.tracks[i];
         if top > r.bottom() || top + nova.arrange.block(t.id, h) < r.top() {
             continue;
         }
         let row = Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), top + h));
-        header_row(nova, ui, &project, t, row, r);
         let left = r.left() + project.depth(t.id) as f32 * INDENT;
+        if let Some(k) = take {
+            crate::takes::header(nova, ui, t, k, row.with_min_x(left), r);
+            continue;
+        }
+        header_row(nova, ui, &project, t, row, r);
         envelopes::headers(nova, ui, t, left, top + h, r, false);
     }
     // Empty area below the tracks: double-click adds an audio track.
-    let last = rws.last().map_or(r.top(), |&(i, top, h)| top + nova.arrange.block(project.tracks[i].id, h));
+    let last = rws.last().map_or(r.top(), |x| x.top + nova.arrange.block(x.lane, x.h));
     if last < r.bottom() {
         let empty = Rect::from_min_max(pos2(r.left(), last), r.max);
         let e = ui.interact(empty, ui.scope_id().with("headers-empty"), Sense::click());
@@ -1343,19 +1506,23 @@ fn headers_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
         e.context_menu(|ui| insert_menu(nova, ui));
     }
     move_headers(nova, ui, &project, &rws, r);
+    move_takes(nova, ui, &project, &rws, r);
 }
 
 /// Dragged headers: a line shows where they go; dropping on the middle of a group puts them
 /// in it.
-fn move_headers(nova: &mut Nova, ui: &mut Ui, p: &Project, rws: &[(usize, f32, f32)], r: Rect) {
+fn move_headers(nova: &mut Nova, ui: &mut Ui, p: &Project, rws: &[Row], r: Rect) {
     let Some(Drag::Header(id)) = nova.arrange.drag else { return };
     let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else { return };
     let th = Theme::current(ui.ctx());
     let painter = ui.painter_at(r);
     let after = |i: usize| p.tracks.get(i).map(|t| t.id);
     let target = match row_at(rws, pos.y) {
-        Some(i) => {
-            let (_, top, h) = rws[rws.iter().position(|x| x.0 == i).unwrap_or(0)];
+        Some(Row { track: i, .. }) => {
+            // With its take lanes.
+            let mine = rws.iter().filter(|x| x.track == i);
+            let (top, bottom) = mine.fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x.top), b.max(x.top + x.h)));
+            let h = bottom - top;
             let t = &p.tracks[i];
             let part = (pos.y - top) / h;
             let open = !nova.arrange.closed.contains(&t.id);
@@ -1394,6 +1561,23 @@ fn move_headers(nova: &mut Nova, ui: &mut Ui, p: &Project, rws: &[(usize, f32, f
                 edit::move_tracks(p, &ids, before, parent);
             });
         }
+    }
+}
+
+/// A dragged take lane: a line shows where it goes in its track.
+fn move_takes(nova: &mut Nova, ui: &mut Ui, p: &Project, rws: &[Row], r: Rect) {
+    let Some(Drag::Take(id)) = nova.arrange.drag else { return };
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else { return };
+    let mine = p.lane(id).map(|(t, _)| t.id);
+    let lanes: Vec<&Row> = rws.iter().filter(|x| x.take.is_some() && Some(p.tracks[x.track].id) == mine).collect();
+    let to = lanes.iter().filter(|x| pos.y > x.top + x.h / 2.0).count();
+    let Some(y) = lanes.get(to).map(|x| x.top).or(lanes.last().map(|x| x.top + x.h)) else { return };
+    let accent = Theme::current(ui.ctx()).accent;
+    ui.painter_at(r).line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(2.0, accent));
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    if ui.input(|i| i.pointer.any_released()) {
+        nova.arrange.drag = None;
+        nova.history.edit(s::UNDO_MOVE_TAKES, |p| comp::move_lane(p, id, to));
     }
 }
 
@@ -1446,7 +1630,7 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
     let th = Theme::current(ui.ctx());
     let painter = ui.painter_at(area);
     let pinned = matches!(t.kind, TrackKind::Return | TrackKind::Main);
-    let selected = nova.arrange.selection.tracks(project).contains(&t.id);
+    let selected = nova.arrange.selection.lanes(project).contains(&t.id);
     painter.rect_filled(row, 0.0, if selected { th.raised } else { th.panel });
     painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, th.line));
     let color = if t.kind == TrackKind::Main { th.text3 } else { theme::track_color(t.color) };
@@ -1496,12 +1680,14 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
         TrackKind::Main => 0.0,
         TrackKind::Audio | TrackKind::Midi => 3.0,
         _ => 2.0,
-    } * (theme::CONTROL_HEIGHT + theme::GRID + theme::GRID / 2.0);
+    } + if t.lanes.is_empty() { 0.0 } else { 1.0 };
+    let switches = switches * (theme::CONTROL_HEIGHT + theme::GRID + theme::GRID / 2.0);
     let width = (child.available_width() - switches).max(0.0);
     child.allocate_ui(vec2(width, FOLDED_HEIGHT), |ui| {
         ui.set_min_width(width);
         track_name(nova, ui, t);
     });
+    crate::takes::toggle(nova, &mut child, t);
     crate::strip::switches(nova, &mut child, t);
 
     let mut next = 1;
@@ -1573,35 +1759,69 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
 }
 
 fn track_name(nova: &mut Nova, ui: &mut Ui, t: &Track) {
-    let th = Theme::current(ui.ctx());
-    match &mut nova.arrange.renaming {
-        Some((id, text)) if *id == t.id => {
-            let te = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
-            te.request_focus();
-            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-            if te.lost_focus() || enter || esc {
-                let (id, name) = (t.id, text.trim().to_owned());
-                nova.arrange.renaming = None;
-                if !esc && !name.is_empty() {
-                    nova.history.edit(s::UNDO_RENAME_TRACK, |p| {
-                        if let Some(t) = edit::track_mut(p, id) {
-                            t.name = name;
-                            t.name_is_auto = false;
-                        }
-                    });
-                }
+    let name = name_field(nova, ui, t.id, &t.name, |nova, name| {
+        let id = t.id;
+        nova.history.edit(s::UNDO_RENAME_TRACK, |p| {
+            if let Some(t) = edit::track_mut(p, id) {
+                t.name = name;
+                t.name_is_auto = false;
             }
-        }
-        _ => {
-            let label = egui::Label::new(egui::RichText::new(&t.name).color(th.text)).truncate().sense(Sense::click());
-            let name = ui.add(label);
-            if name.double_clicked() {
-                nova.arrange.renaming = Some((t.id, t.name.clone()));
-            } else if name.clicked() {
-                select_track(nova, t.id, ui.input(|i| i.modifiers));
-            }
-        }
+        });
+    });
+    if name.is_some_and(|r| r.clicked()) {
+        select_track(nova, t.id, ui.input(|i| i.modifiers));
     }
+}
+
+/// A name that is edited in place: by a double-click, or "Rename". `Tab` goes to the next one.
+/// Returns the text when it is not being edited.
+pub(crate) fn name_field(
+    nova: &mut Nova,
+    ui: &mut Ui,
+    id: TrackId,
+    name: &str,
+    set: impl FnOnce(&mut Nova, String),
+) -> Option<egui::Response> {
+    let th = Theme::current(ui.ctx());
+    if let Some((_, text)) = nova.arrange.renaming.as_mut().filter(|r| r.0 == id) {
+        let tab = ui.input_mut(|i| {
+            let back = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+            let on = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            if back { Some(false) } else { on.then_some(true) }
+        });
+        let te = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+        te.request_focus();
+        let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if te.lost_focus() || enter || esc || tab.is_some() {
+            let new = text.trim().to_owned();
+            nova.arrange.renaming = None;
+            if !esc && !new.is_empty() {
+                set(nova, new);
+            }
+            if let Some(on) = tab {
+                rename_next(nova, id, on);
+            }
+        }
+        return None;
+    }
+    let label = egui::Label::new(egui::RichText::new(name).color(th.text)).truncate().sense(Sense::click());
+    let r = ui.add(label);
+    if r.double_clicked() {
+        nova.arrange.renaming = Some((id, name.to_owned()));
+    }
+    Some(r)
+}
+
+/// The next name of the same kind: tracks, or the take lanes of a track.
+fn rename_next(nova: &mut Nova, id: TrackId, forward: bool) {
+    let p = nova.project();
+    let names: Vec<(TrackId, String)> = match p.lane(id) {
+        Some((t, _)) if t.id != id => t.lanes.iter().map(|l| (l.id, l.name.clone())).collect(),
+        _ => p.tracks.iter().map(|t| (t.id, t.name.clone())).collect(),
+    };
+    let i = names.iter().position(|n| n.0 == id);
+    let to = i.and_then(|i| if forward { i.checked_add(1) } else { i.checked_sub(1) });
+    nova.arrange.renaming = to.and_then(|i| names.get(i).cloned());
 }
 
 fn insert_menu(nova: &mut Nova, ui: &mut Ui) {
@@ -1645,6 +1865,10 @@ pub fn track_menu(nova: &mut Nova, resp: &egui::Response, t: &Track) {
                 crate::commands::run(nova, action);
                 ui.close();
             }
+        }
+        if t.kind.has_clips() {
+            ui.separator();
+            crate::takes::track_items(nova, ui, t);
         }
         ui.separator();
         insert_menu(nova, ui);
@@ -1694,6 +1918,10 @@ pub fn select_track(nova: &mut Nova, id: TrackId, mods: egui::Modifiers) {
 }
 
 impl ArrangeState {
+    pub(crate) fn drag_take(&mut self, lane: TrackId) {
+        self.drag = Some(Drag::Take(lane));
+    }
+
     pub fn start_frame(&mut self) {
         self.areas.swap(0, 1);
         self.areas[1].clear();
@@ -1761,6 +1989,6 @@ fn drop_files(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     let project = nova.project().clone();
     let t = nova.arrange.snap(&project, nova.arrange.t_of(lanes, pos.x), false, &[]);
     let rws = rows(&nova.arrange, &project, lanes.top());
-    let first = row_at(&rws, pos.y);
+    let first = row_at(&rws, pos.y).map(|r| r.lane);
     crate::commands::import_files(nova, &paths, first, t);
 }

@@ -94,3 +94,16 @@ Lancement : `pw-jack cargo run --release -p nova-app`. `A` montre et cache l'aut
 - [ ] **Tempo.** Automatise Song Tempo sur Main : le métronome suit sans décrocher.
 - [ ] **Enveloppes de clip.** Vue Clip, onglet « Envelopes ». Sur un clip audio, creuse le gain. Sur un clip MIDI, dessine la modulation, « Linked » puis une boucle plus courte que le clip : les deux boucles se décalent.
 - [ ] **Molette de modulation.** Enregistre-la avec des notes : l'enveloppe se voit dans l'onglet et se rejoue à l'identique.
+
+## Phase 7 : enregistrement et comping
+
+Lancement : `pw-jack cargo run --release -p nova-app`. Réglages, onglet Audio : choisis l'entrée. `pw-jack cargo run --release -p nova-cli -- audio-loopback` mesure le décalage si tu relies une sortie à une entrée par un câble.
+
+- [ ] **Câble de bouclage.** Lance `audio-loopback`. S'il annonce un décalage, reporte-le dans « Driver Error Compensation » (en ms) et enregistre le métronome : les clics se superposent.
+- [ ] **Micro ou instrument.** Choisis « Ext. In 1 » sur une piste, arme-la, décompte d'une mesure, `F9`. À la relecture, la prise est en place. Refais-le en monitoring In.
+- [ ] **Vumètres d'entrée.** Ouvre le menu d'entrée d'une piste : chaque canal montre son niveau, rouge s'il sature.
+- [ ] **Resampling.** Choisis « Resampling », enregistre pendant que le morceau joue : la prise contient le mixage, la piste elle-même se tait.
+- [ ] **Boucle.** Quatre passes, puis `Ctrl+Alt+U` : quatre prises. Sélectionne un passage, `Entrée`. Peins avec `B`. Glisse un bord coloré. `T` écoute une prise.
+- [ ] **Jonctions.** Assemble une voix à partir de plusieurs prises : ni clic, ni creux aux raccords.
+- [ ] **Longue prise.** Enregistre une heure sur huit pistes : aucun échantillon perdu annoncé.
+- [ ] **Débrancher l'interface** pendant une prise : le son déjà reçu est gardé.

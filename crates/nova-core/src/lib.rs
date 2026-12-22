@@ -4,6 +4,7 @@
 pub mod arrangement;
 pub mod automation;
 pub mod clip_envelope;
+pub mod comp;
 pub mod edit;
 pub mod history;
 pub mod midi;

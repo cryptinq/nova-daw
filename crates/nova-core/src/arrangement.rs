@@ -144,6 +144,12 @@ pub struct Track {
     /// The main lane: placements sorted by start, never overlapping.
     #[serde(default)]
     pub clips: Vec<Placement>,
+    /// Take lanes, from top to bottom.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<TakeLane>,
+    /// The take lane heard instead of the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audition: Option<TrackId>,
     /// Group the track is in. A group's tracks follow it in the project's list.
     #[serde(default)]
     pub parent: Option<TrackId>,
@@ -166,7 +172,36 @@ pub struct Track {
     pub suspended: BTreeSet<ParamId>,
 }
 
+/// Clips beside those of the main lane. Its id is of the same kind as those of the tracks: what
+/// edits a lane takes either.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TakeLane {
+    pub id: TrackId,
+    pub name: String,
+    #[serde(default)]
+    pub clips: Vec<Placement>,
+}
+
 impl Track {
+    /// Clips of the lane that is heard.
+    pub fn heard_clips(&self) -> &Vec<Placement> {
+        self.audition.and_then(|a| self.lane(a)).unwrap_or(&self.clips)
+    }
+
+    /// Clips of the main lane or of a take lane.
+    pub fn lane(&self, id: TrackId) -> Option<&Vec<Placement>> {
+        if id == self.id { Some(&self.clips) } else { self.lanes.iter().find(|l| l.id == id).map(|l| &l.clips) }
+    }
+
+    /// The main lane, then the take lanes.
+    pub fn all_lanes(&self) -> impl Iterator<Item = (TrackId, &Vec<Placement>)> {
+        std::iter::once((self.id, &self.clips)).chain(self.lanes.iter().map(|l| (l.id, &l.clips)))
+    }
+
+    pub fn all_lanes_mut(&mut self) -> impl Iterator<Item = (TrackId, &mut Vec<Placement>)> {
+        std::iter::once((self.id, &mut self.clips)).chain(self.lanes.iter_mut().map(|l| (l.id, &mut l.clips)))
+    }
+
     /// Place of the device that turns the track's notes into sound.
     pub fn instrument(&self) -> Option<usize> {
         self.chain.iter().position(|d| d.kind.is_instrument())
@@ -181,6 +216,8 @@ impl Track {
             color,
             active: true,
             clips: Vec::new(),
+            lanes: Vec::new(),
+            audition: None,
             parent: None,
             mixer: Mixer::default(),
             routing: Routing {

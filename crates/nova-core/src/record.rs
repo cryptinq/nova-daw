@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::arrangement::{AssetId, Clip, ClipContent, Fades, PlacementId, TrackId, TrackKind};
 use crate::automation::{Envelope, Point};
 use crate::clip_envelope::{ClipParam, Moves, joined};
+use crate::comp;
 use crate::edit;
 use crate::notes::{Midi, Note, NoteId};
 use crate::project::{Project, RecordQuantization, TickRange};
@@ -34,7 +35,8 @@ pub struct Sound {
     pub name: String,
 }
 
-/// Writes sounds on an audio track in the order they were played, the last one over the others.
+/// Writes sounds on the main lane of an audio track in the order they were played, the last one
+/// over the others, and each on a take lane.
 pub fn write_audio(p: &mut Project, track: TrackId, sounds: &[Sound]) -> Vec<PlacementId> {
     let mut out = Vec::new();
     for s in sounds.iter().filter(|s| !s.range.is_empty()) {
@@ -50,7 +52,10 @@ pub fn write_audio(p: &mut Project, track: TrackId, sounds: &[Sound]) -> Vec<Pla
             clip.warp =
                 WarpMap::new(markers.collect()).map(|map| Warp { map, mode: WarpMode::RePitch, start: Ticks::ZERO });
         }
-        out.push(edit::place(p, track, c));
+        out.push(edit::place(p, track, c.clone()));
+        if let Some(lane) = comp::for_take(p, track, c.start) {
+            edit::place(p, lane, c);
+        }
     }
     // Those that a later pass covered are gone.
     out.retain(|id| edit::find(p, *id).is_some());
@@ -108,42 +113,30 @@ fn moved(notes: &[Note], by: Ticks) -> impl Iterator<Item = Note> {
     notes.iter().map(move |n| Note { start: n.start + by, ..*n })
 }
 
-/// Empties a range of song time.
-fn wipe(notes: &mut Vec<Note>, r: TickRange) {
-    notes.retain_mut(|n| {
-        if n.start < r.start && n.end() > r.start {
-            n.len = r.start - n.start;
-        }
-        !(r.start..r.end()).contains(&n.start)
-    });
-}
-
 /// Writes takes on a MIDI track, in the order they were played. Those that touch make one
-/// clip. With overdub, they add to each other and to the clips; otherwise the last one played
-/// at a place replaces the rest.
-pub fn write(p: &mut Project, track: TrackId, takes: &[Take]) -> Vec<Recorded> {
-    let Some(t) = p.track(track).filter(|t| t.kind == TrackKind::Midi).cloned() else { return Vec::new() };
+/// clip with overdub, and add to each other and to the clips; otherwise each has its own, and
+/// the last one played at a place replaces the rest.
+fn write_on(p: &mut Project, track: TrackId, takes: &[Take], overdub: bool) -> Vec<Recorded> {
+    let Some((_, before)) = p.lane(track).filter(|(t, _)| t.kind == TrackKind::Midi) else { return Vec::new() };
+    let before = before.clone();
     let mut regions: Vec<(Take, Vec<Patch>)> = Vec::new();
     for take in takes.iter().filter(|t| !t.range.is_empty()) {
-        let touches = |r: &Take| r.range.start <= take.range.end() && take.range.start <= r.range.end();
+        let touches = |r: &Take| overdub && r.range.start <= take.range.end() && take.range.start <= r.range.end();
         match regions.iter_mut().rev().find(|r| touches(&r.0)) {
             Some((r, all)) => {
-                all.extend(patches(take, p.overdub, all));
-                if !p.overdub {
-                    wipe(&mut r.notes, take.range);
-                }
+                all.extend(patches(take, true, all));
                 r.notes.extend(&take.notes);
                 r.range = TickRange::new(r.range.start.min(take.range.start), r.range.end().max(take.range.end()));
             }
-            None => regions.push((take.clone(), patches(take, p.overdub, &[]))),
+            None => regions.push((take.clone(), patches(take, overdub, &[]))),
         }
     }
     let mut out = Vec::new();
     for (r, all) in regions {
         let mut midi = Midi { scale: p.scale, ..Midi::new(r.range.len) };
         let mut name = String::new();
-        if p.overdub {
-            for c in t.clips.iter().filter(|c| c.clip.active) {
+        if overdub {
+            for c in before.iter().filter(|c| c.clip.active) {
                 let (Some(m), Some(both)) =
                     (c.clip.midi(), r.range.intersect(TickRange { start: c.start, len: c.len }))
                 else {
@@ -158,12 +151,23 @@ pub fn write(p: &mut Project, track: TrackId, takes: &[Take]) -> Vec<Recorded> {
         }
         // One at a time where they overlap: the last one played wins.
         let ids = midi.put(moved(&r.notes, Ticks::ZERO - r.range.start));
-        let mut envelopes = if p.overdub { joined(&t.clips, r.range) } else { Default::default() };
+        let mut envelopes = if overdub { joined(&before, r.range) } else { Default::default() };
         patch(&mut envelopes, r.range.start, &all);
         let id = edit::place_midi(p, track, r.range, midi, name);
         edit::update_clips(p, &[id], |c, _| c.envelopes = envelopes.clone());
         out.push((id, ids));
     }
+    out
+}
+
+/// Writes takes on the main lane of a MIDI track, and each on a take lane of its own.
+pub fn write(p: &mut Project, track: TrackId, takes: &[Take]) -> Vec<Recorded> {
+    let mut out = write_on(p, track, takes, p.overdub);
+    for take in takes.iter().filter(|t| !t.range.is_empty()) {
+        let Some(lane) = comp::for_take(p, track, take.range.start) else { break };
+        out.extend(write_on(p, lane, std::slice::from_ref(take), false));
+    }
+    out.retain(|r| edit::find(p, r.0).is_some());
     out
 }
 
@@ -193,7 +197,10 @@ pub fn quantize(p: &mut Project, recorded: &[Recorded]) {
     let brace = p.loop_on.then_some(p.loop_brace);
     for (clip, ids) in recorded {
         let Some((_, c)) = edit::find(p, *clip) else { continue };
-        let (start, end) = (c.start, c.end());
+        // Part of the clip may be covered already: its content starts and ends elsewhere.
+        let Some(w) = c.clip.midi().map(|m| m.window) else { continue };
+        let start = c.start - w.start;
+        let end = start + w.brace.end();
         edit::edit_midi(p, *clip, |m| {
             m.update(ids, |n| {
                 let mut to = near(&meter, q, start + n.start).max(start);
@@ -424,8 +431,14 @@ mod tests {
         ];
         let mut q = p.clone();
         let made = write(&mut q, t, &takes);
-        assert_eq!(content(&q), [(0, 4, vec![(40, 1.0), (41, 5.0)]), (4, 8, vec![(64, 1.0), (62, 3.0)])]);
-        assert_eq!(made.len(), 1);
+        assert_eq!(
+            content(&q),
+            [(0, 4, vec![(40, 1.0), (41, 5.0)]), (4, 6, vec![(64, 1.0)]), (6, 8, vec![(60, 0.0), (62, 3.0)])]
+        );
+        // Two in the main lane, and each pass on a take lane.
+        assert_eq!(made.len(), 4);
+        let lanes: Vec<_> = q.track(t).unwrap().lanes.iter().map(|l| (l.clips.len(), l.clips[0].len)).collect();
+        assert_eq!(lanes, [(1, Ticks::quarters(4)), (1, Ticks::quarters(2))]);
         // The second pass, without the wheel, puts it back at rest where it went.
         assert_eq!(heard(&q, &[4.2, 5.0, 6.5]), [0.0, 0.0, 100.0]);
         p.overdub = true;

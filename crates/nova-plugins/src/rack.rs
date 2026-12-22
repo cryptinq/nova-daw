@@ -85,7 +85,7 @@ impl Default for Rack {
 
 /// Parameters that the clips of a project modulate.
 fn modulated(p: &Project) -> impl Iterator<Item = ParamId> {
-    let clips = p.tracks.iter().flat_map(|t| &t.clips);
+    let clips = p.tracks.iter().flat_map(|t| t.all_lanes()).flat_map(|l| l.1);
     clips.flat_map(|c| c.clip.envelopes.all.keys()).filter_map(|k| k.target())
 }
 

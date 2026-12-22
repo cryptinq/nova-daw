@@ -905,7 +905,7 @@ fn add_note(nova: &mut Nova, clips: &[Shown], key: u8, at: Ticks, len: Ticks, no
 
 /// Preview of a note of a clip.
 fn listen(nova: &mut Nova, clip: PlacementId, key: u8, velocity: u8, brief: Option<f64>) {
-    if let Some((track, _)) = edit::find(nova.project(), clip) {
+    if let Some((track, _)) = edit::find_on_track(nova.project(), clip) {
         crate::live::preview(nova, track, key, velocity, brief);
     }
 }

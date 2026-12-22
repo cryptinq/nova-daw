@@ -27,7 +27,7 @@ Chaque passe est conservée. Le clip montre la dernière, et chaque passe va dan
 
 ## 5. Comping
 
-Confirme cette section dans le chapitre `comping`, écrite de mémoire :
+Confirmé dans le chapitre `comping` (voir `decisions/0019`) :
 
 - `Ctrl+Alt+U` (`Cmd+Option+U`) montre les take lanes de la piste. `Shift+Alt+T` (`Shift+Option+T`) en ajoute une. On peut aussi y déposer des clips.
 - `T` écoute une take lane à la place de la piste. Une seule à la fois.

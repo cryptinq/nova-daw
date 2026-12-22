@@ -75,9 +75,14 @@ const PATH_ERROR: f64 = 0.05;
 
 /// Reads a warped clip along the tempo map: straight between markers and tempo points, cut
 /// finer on tempo ramps.
-fn warp_path(tempo: &TempoMap, rate: u32, pl: &Placement, warp: &nova_core::warp::Warp, k: f64) -> Arc<[(i64, f64)]> {
-    let s0 = tempo.sample_at(pl.start, rate);
-    let s1 = tempo.sample_at(pl.end(), rate);
+fn warp_path(
+    tempo: &TempoMap,
+    rate: u32,
+    pl: &Placement,
+    warp: &nova_core::warp::Warp,
+    k: f64,
+    (s0, s1): (i64, i64),
+) -> Arc<[(i64, f64)]> {
     let frame = |s: i64| {
         let q = tempo.quarters_at_seconds(s as f64 / rate as f64);
         // Fractional ticks: whole ones would shake the position by a fortieth of a sample.
@@ -92,7 +97,6 @@ fn warp_path(tempo: &TempoMap, rate: u32, pl: &Placement, warp: &nova_core::warp
         .iter()
         .map(|m| pl.start - warp.start + m.at)
         .chain(tempo.points.iter().map(|p| p.at))
-        .filter(|&t| t > pl.start && t < pl.end())
         .map(|t| tempo.sample_at(t, rate))
         .filter(|&s| s > s0 && s < s1)
         .collect();
@@ -260,6 +264,7 @@ fn clip_event(
     library: &Library,
     pl: &Placement,
     edge: i64,
+    [first, last]: [Option<(i64, i64)>; 2],
 ) -> Option<ClipEvent> {
     if !pl.clip.active {
         return None;
@@ -276,8 +281,12 @@ fn clip_event(
     let src_start =
         if file_rate == rate { offset } else { (offset as f64 * rate as f64 / file_rate as f64).round() as i64 };
     let f = pl.clip.fades;
-    let fade_in = (tempo.sample_at(pl.start + f.fade_in, rate) - start).max(edge);
-    let fade_out = (end - tempo.sample_at(pl.end() - f.fade_out, rate)).max(edge);
+    // Across a crossfade, the clip plays on beyond its edge.
+    let fade = |own: i64, joint: Option<(i64, i64)>| joint.map_or(own.max(edge), |(a, b)| a + b);
+    let fade_in = fade(tempo.sample_at(pl.start + f.fade_in, rate) - start, first);
+    let fade_out = fade(end - tempo.sample_at(pl.end() - f.fade_out, rate), last);
+    let before = first.map_or(0, |j| j.0);
+    let (start, end, src_start) = (start - before, end + last.map_or(0, |j| j.1), src_start - before);
     let len = end - start;
     Some(ClipEvent {
         start,
@@ -289,8 +298,40 @@ fn clip_event(
         fade_out: fade_out.min(len),
         in_curve: f.in_curve,
         out_curve: f.out_curve,
-        path: pl.clip.warp.as_ref().map(|w| warp_path(tempo, rate, pl, w, rate as f64 / file_rate as f64)),
+        path: pl
+            .clip
+            .warp
+            .as_ref()
+            .map(|w| warp_path(tempo, rate, pl, w, rate as f64 / file_rate as f64, (start, end))),
     })
+}
+
+/// Samples that two neighbours play before and after the edge they share: a crossfade. Their
+/// fades when both have one, half of `edge` each when none has. `None` when a file has nothing
+/// there.
+fn crossfade(p: &Project, tempo: &TempoMap, rate: u32, l: &Placement, r: &Placement, edge: i64) -> Option<(i64, i64)> {
+    if l.end() != r.start || !l.clip.active || !r.clip.active {
+        return None;
+    }
+    let (al, ar) = (l.clip.audio()?.0, r.clip.audio()?.0);
+    let at = |t: Ticks| tempo.sample_at(t, rate);
+    let (a, b, c) = (at(l.start), at(l.end()), at(r.end()));
+    let (out, into) = (b - at(l.end() - l.clip.fades.fade_out), at(r.start + r.clip.fades.fade_in) - b);
+    let (before, after) = match (out > 0, into > 0) {
+        (true, true) => (out, into),
+        (false, false) => ((edge / 2).min((b - a) / 2), (edge / 2).min((c - b) / 2)),
+        _ => return None,
+    };
+    if before + after == 0 {
+        return None;
+    }
+    let speed = |id: AssetId| p.assets.get(&id).map(|a| (a.frames as f64, f64::from(a.rate) / f64::from(rate)));
+    let ((frames, k), (_, kr)) = (speed(al)?, speed(ar)?);
+    let end = nova_core::edit::frame_at(p, l, l.end());
+    let start = nova_core::edit::frame_at(p, r, r.start);
+    // A warped clip may read at another speed; the sinc reads silence past the ends.
+    let there = end + after as f64 * k <= frames + 1.0 && start - before as f64 * kr >= -1.0;
+    there.then_some((before, after))
 }
 
 /// Clip events of the last compilation: moving a fader must not follow every warp path again.
@@ -342,29 +383,34 @@ impl Cache {
         let curves = self.curves(t, tempo, rate);
         let same = |a: &Placement, b: &Placement| (a.start, a.len) == (b.start, b.len) && Arc::ptr_eq(&a.clip, &b.clip);
         if let Some((clips, events)) = self.tracks.get(&t.id)
-            && clips.len() == t.clips.len()
-            && clips.iter().zip(&t.clips).all(|(a, b)| same(a, b))
+            && clips.len() == t.heard_clips().len()
+            && clips.iter().zip(t.heard_clips()).all(|(a, b)| same(a, b))
         {
             let events = events.clone();
             return TrackEvents { curves: Curves { modulation: known(&events.modulation), ..curves }, ..events };
         }
         let edge = if opts.edge_fades { (EDGE_FADE_SECONDS * rate as f64).round() as i64 } else { 0 };
-        let written = clip_envelope::on_track(&t.clips);
+        let written = clip_envelope::on_track(t.heard_clips());
         let curve = |w: &Written| Curve::compile(&w.envelope, tempo, rate);
         let target = |w: &Written| Some((w.param.target()?, curve(w)));
         let modulation: Arc<[_]> = written.iter().filter_map(target).collect();
-        let clip = |pl| clip_event(project, tempo, rate, decoded?, pl, edge);
+        let joints: Vec<Option<(i64, i64)>> =
+            t.heard_clips().windows(2).map(|w| crossfade(project, tempo, rate, &w[0], &w[1], edge)).collect();
+        let clip = |(i, pl): (usize, &Placement)| {
+            let near = [i.checked_sub(1).and_then(|i| joints[i]), joints.get(i).copied().flatten()];
+            clip_event(project, tempo, rate, decoded?, pl, edge, near)
+        };
         let events = TrackEvents {
-            clips: t.clips.iter().filter_map(clip).collect(),
+            clips: t.heard_clips().iter().enumerate().filter_map(clip).collect(),
             gain: written.iter().find(|w| w.param == ClipParam::Gain).map(curve),
-            notes: NotePlan::compile(&t.clips, &written, tempo, rate),
+            notes: NotePlan::compile(t.heard_clips(), &written, tempo, rate),
             curves: Curves { modulation: known(&modulation), ..curves },
             modulation,
         };
         if decoded.is_none() {
             return events;
         }
-        self.tracks.insert(t.id, (t.clips.clone(), events.clone()));
+        self.tracks.insert(t.id, (t.heard_clips().clone(), events.clone()));
         events
     }
 }
