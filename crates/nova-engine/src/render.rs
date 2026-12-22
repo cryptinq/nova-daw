@@ -34,7 +34,11 @@ pub struct Renderer {
     playing: bool,
     song_sample: i64,
     voices: [Option<Voice>; MAX_VOICES],
+    /// Click, added to both channels.
     mix: Vec<f64>,
+    /// Clips, left and right.
+    left: Vec<f64>,
+    right: Vec<f64>,
     peak: [f32; 2],
 }
 
@@ -47,6 +51,8 @@ impl Renderer {
             song_sample: 0,
             voices: [None; MAX_VOICES],
             mix: vec![0.0; max_frames],
+            left: vec![0.0; max_frames],
+            right: vec![0.0; max_frames],
             peak: [0.0; 2],
         }
     }
@@ -117,6 +123,8 @@ impl Renderer {
 
     fn process_chunk(&mut self, out: &mut [f32], channels: usize, frames: usize) {
         self.mix[..frames].fill(0.0);
+        self.left[..frames].fill(0.0);
+        self.right[..frames].fill(0.0);
         let mut done = 0;
         while done < frames {
             let mut n = frames - done;
@@ -130,6 +138,7 @@ impl Renderer {
             if self.playing {
                 self.continue_voices(done, done + n);
                 self.start_clicks(done, n);
+                self.render_clips(done, n);
                 self.song_sample += n as i64;
                 if let Some((ls, le)) = self.plan.loop_samples
                     && self.song_sample == le
@@ -141,13 +150,51 @@ impl Renderer {
             done += n;
         }
         for (f, frame) in out.chunks_exact_mut(channels).enumerate() {
-            let v = self.mix[f] as f32;
-            for (c, s) in frame.iter_mut().enumerate() {
-                *s = if c < 2 { v } else { 0.0 };
+            let l = (self.mix[f] + self.left[f]) as f32;
+            let r = (self.mix[f] + self.right[f]) as f32;
+            if channels == 1 {
+                frame[0] = 0.5 * (l + r);
+            } else {
+                for (c, s) in frame.iter_mut().enumerate() {
+                    *s = match c {
+                        0 => l,
+                        1 => r,
+                        _ => 0.0,
+                    };
+                }
             }
-            let a = v.abs();
-            self.peak[0] = self.peak[0].max(a);
-            self.peak[1] = self.peak[1].max(a);
+            self.peak[0] = self.peak[0].max(l.abs());
+            self.peak[1] = self.peak[1].max(r.abs());
+        }
+    }
+
+    /// Mixes the clips playing in the song range `[song_sample, song_sample + n)` into
+    /// `left`/`right` at offsets `[offset, offset + n)`.
+    fn render_clips(&mut self, offset: usize, n: usize) {
+        let (s0, s1) = (self.song_sample, self.song_sample + n as i64);
+        for tr in &self.plan.tracks {
+            // Events are sorted and disjoint: skip those that end before the block.
+            let first = tr.events.partition_point(|e| e.end <= s0);
+            for ev in &tr.events[first..] {
+                if ev.start >= s1 {
+                    break;
+                }
+                let a = ev.start.max(s0);
+                let b = ev.end.min(s1);
+                let frames = ev.data.frames as i64;
+                let (cl, cr) = (ev.data.channel(0), ev.data.channel(1));
+                for s in a..b {
+                    let i = s - ev.start;
+                    let src = ev.src_start + i;
+                    if src < 0 || src >= frames {
+                        continue;
+                    }
+                    let g = (ev.gain * ev.envelope(i)) as f64;
+                    let o = offset + (s - s0) as usize;
+                    self.left[o] += cl[src as usize] as f64 * g;
+                    self.right[o] += cr[src as usize] as f64 * g;
+                }
+            }
         }
     }
 

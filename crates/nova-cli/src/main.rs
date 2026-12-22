@@ -15,7 +15,8 @@ use nova_core::time::{MAX_BPM, MIN_BPM, Ticks};
 const USAGE: &str = "\
 usage:
   nova-cli new PROJECT [--bpm N] [--metronome]
-  nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N]
+  nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N] [--no-edge-fades]
+  nova-cli import PROJECT AUDIO_FILE [--bar N]
   nova-cli audio-stress [--cycles N]";
 
 fn main() -> ExitCode {
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("new") if args.len() >= 2 => new(&args[1], &args[2..]),
         Some("render") if args.len() >= 3 => render(&args[1], &args[2], &args[3..]),
+        Some("import") if args.len() >= 3 => import(&args[1], &args[2], &args[3..]),
         Some("audio-stress") => audio_stress(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
@@ -56,6 +58,28 @@ fn new(path: &str, args: &[String]) -> Result<(), String> {
     nova_project::save(&p, Path::new(path)).map_err(|e| e.to_string())
 }
 
+/// Adds a track holding the file as a clip starting at bar N (default 1).
+fn import(project: &str, file: &str, args: &[String]) -> Result<(), String> {
+    let path = Path::new(project);
+    let mut p = nova_project::load(path).map_err(|e| format!("{project}: {e}"))?;
+    let abs = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
+    let info = nova_io::decode::probe(&abs)?;
+    let bar = opt::<i64>(args, "--bar")?.unwrap_or(1);
+    let at = p.meter.from_bar_beat(bar, 1, 1);
+    let t = nova_core::edit::add_track(&mut p, nova_core::arrangement::TrackKind::Audio, None);
+    let asset = nova_core::arrangement::Asset {
+        path: abs.to_string_lossy().into_owned(),
+        rate: info.rate,
+        channels: info.channels,
+        frames: info.frames,
+    };
+    let name = abs.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    nova_core::edit::import_audio(&mut p, t, asset, at, &name).ok_or("cannot place the clip")?;
+    nova_project::save(&p, path).map_err(|e| e.to_string())?;
+    println!("{name}: {} Hz, {} channels, {} frames, at bar {bar}", info.rate, info.channels, info.frames);
+    Ok(())
+}
+
 fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
     let p = nova_project::load(Path::new(project)).map_err(|e| format!("{project}: {e}"))?;
     let rate = opt::<u32>(args, "--rate")?.unwrap_or(48_000);
@@ -63,7 +87,12 @@ fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
     let bars = opt::<i64>(args, "--bars")?.unwrap_or(8);
     let end = p.meter.from_bar_beat(bars + 1, 1, 1);
     let frames = p.tempo.sample_at(end, rate).max(0) as usize;
-    let samples = nova_engine::offline::render(&p, rate, block, Ticks::ZERO, frames);
+    let (library, errors) = nova_io::library::load_all(&p, rate);
+    for (id, e) in errors {
+        eprintln!("file {id:?} left out: {e}");
+    }
+    let opts = nova_engine::plan::RenderOptions { edge_fades: !args.iter().any(|a| a == "--no-edge-fades") };
+    let samples = nova_engine::offline::render_with(&p, &library, opts, block, Ticks::ZERO, frames);
     let spec = hound::WavSpec {
         channels: 2,
         sample_rate: rate,

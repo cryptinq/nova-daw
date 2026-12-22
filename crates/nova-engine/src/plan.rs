@@ -1,7 +1,13 @@
 //! The render plan: an immutable snapshot of what the engine must play, compiled from the
 //! document on the interface thread.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use nova_core::arrangement::{AssetId, ClipContent, EDGE_FADE_SECONDS, Placement};
 use nova_core::project::{ClickDivision, Project};
+
+use crate::audio_data::AudioData;
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
 
 /// Click length: 40 ms.
@@ -23,6 +29,69 @@ pub struct RenderPlan {
     /// Loop range on the song timeline, in samples from tick 0, when the loop is on.
     pub loop_samples: Option<(i64, i64)>,
     pub click: Option<ClickPlan>,
+    pub tracks: Vec<TrackPlan>,
+}
+
+/// One clip on the song timeline, in samples at the plan's rate.
+#[derive(Debug, Clone)]
+pub struct ClipEvent {
+    pub start: i64,
+    pub end: i64,
+    /// Frame of `data` played at `start`.
+    pub src_start: i64,
+    pub data: Arc<AudioData>,
+    pub gain: f32,
+    pub fade_in: i64,
+    pub fade_out: i64,
+    pub in_curve: f32,
+    pub out_curve: f32,
+}
+
+impl ClipEvent {
+    /// Fade gain at `i` samples from the clip start.
+    pub fn envelope(&self, i: i64) -> f32 {
+        let len = self.end - self.start;
+        let mut g = 1.0f32;
+        if i < self.fade_in {
+            g *= fade_shape((i as f32 + 0.5) / self.fade_in as f32, self.in_curve);
+        }
+        let from_end = len - i;
+        if from_end <= self.fade_out {
+            g *= fade_shape((from_end as f32 - 0.5) / self.fade_out as f32, self.out_curve);
+        }
+        g
+    }
+}
+
+/// Fade shape on `x` in 0..1; curvature −1..1 bends it (0 is linear).
+pub fn fade_shape(x: f32, curve: f32) -> f32 {
+    x.clamp(0.0, 1.0).powf(4f32.powf(curve))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TrackPlan {
+    /// Sorted by start, not overlapping.
+    pub events: Vec<ClipEvent>,
+}
+
+/// Decoded files, already converted to one rate.
+#[derive(Debug, Clone, Default)]
+pub struct Library {
+    pub rate: u32,
+    pub files: HashMap<AssetId, Arc<AudioData>>,
+}
+
+/// Options that come from the settings rather than the document.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderOptions {
+    /// "Create Fades on Clip Edges": 4 ms at least on every clip edge.
+    pub edge_fades: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        RenderOptions { edge_fades: true }
+    }
 }
 
 fn click_wave(rate: u32, freq: f64, gain: f64) -> Vec<f32> {
@@ -38,9 +107,54 @@ fn click_wave(rate: u32, freq: f64, gain: f64) -> Vec<f32> {
         .collect()
 }
 
+fn clip_event(
+    project: &Project,
+    tempo: &TempoMap,
+    rate: u32,
+    library: &Library,
+    pl: &Placement,
+    edge: i64,
+) -> Option<ClipEvent> {
+    if !pl.clip.active {
+        return None;
+    }
+    let ClipContent::Audio { asset, offset } = pl.clip.content;
+    let data = library.files.get(&asset)?.clone();
+    let file_rate = project.assets.get(&asset)?.rate;
+    let start = tempo.sample_at(pl.start, rate);
+    let end = tempo.sample_at(pl.end(), rate);
+    if end <= start {
+        return None;
+    }
+    // Same rate: exact. Otherwise the offset is converted to the resampled file.
+    let src_start =
+        if file_rate == rate { offset } else { (offset as f64 * rate as f64 / file_rate as f64).round() as i64 };
+    let f = pl.clip.fades;
+    let fade_in = (tempo.sample_at(pl.start + f.fade_in, rate) - start).max(edge);
+    let fade_out = (end - tempo.sample_at(pl.end() - f.fade_out, rate)).max(edge);
+    let len = end - start;
+    Some(ClipEvent {
+        start,
+        end,
+        src_start,
+        data,
+        gain: 10f32.powf(pl.clip.gain_db / 20.0),
+        fade_in: fade_in.min(len),
+        fade_out: fade_out.min(len),
+        in_curve: f.in_curve,
+        out_curve: f.out_curve,
+    })
+}
+
 impl RenderPlan {
     /// Compiles `project` for a device running at `rate` Hz.
     pub fn compile(project: &Project, rate: u32) -> RenderPlan {
+        Self::compile_with(project, rate, &Library::default(), RenderOptions::default())
+    }
+
+    /// Compiles with the decoded files of `library`. Clips whose file is not decoded yet, or
+    /// decoded at another rate, are left out.
+    pub fn compile_with(project: &Project, rate: u32, library: &Library, opts: RenderOptions) -> RenderPlan {
         let tempo = project.tempo.clone();
         let loop_samples = project.loop_on.then(|| {
             (tempo.sample_at(project.loop_brace.start, rate), tempo.sample_at(project.loop_brace.end(), rate))
@@ -51,7 +165,20 @@ impl RenderPlan {
             normal: click_wave(rate, 1_320.0, 0.35),
             division: m.division,
         });
-        RenderPlan { rate, tempo, meter: project.meter.clone(), loop_samples, click }
+        let edge = if opts.edge_fades { (EDGE_FADE_SECONDS * rate as f64).round() as i64 } else { 0 };
+        let tracks = project
+            .tracks
+            .iter()
+            .map(|t| {
+                let events = if !t.active || library.rate != rate {
+                    Vec::new()
+                } else {
+                    t.clips.iter().filter_map(|pl| clip_event(project, &tempo, rate, library, pl, edge)).collect()
+                };
+                TrackPlan { events }
+            })
+            .collect();
+        RenderPlan { rate, tempo, meter: project.meter.clone(), loop_samples, click, tracks }
     }
 
     /// Length of one click step under `signature`.

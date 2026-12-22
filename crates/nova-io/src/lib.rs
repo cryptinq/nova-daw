@@ -2,3 +2,5 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+pub mod decode;
+pub mod library;

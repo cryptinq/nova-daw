@@ -5,13 +5,26 @@ use std::sync::Arc;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
 
-use crate::plan::RenderPlan;
+use crate::plan::{Library, RenderOptions, RenderPlan};
 use crate::render::Renderer;
 
 /// Renders `frames` stereo frames of `project` from `from`, in blocks of `block` frames.
 /// Returns interleaved samples.
 pub fn render(project: &Project, rate: u32, block: usize, from: Ticks, frames: usize) -> Vec<f32> {
-    let plan = Arc::new(RenderPlan::compile(project, rate));
+    render_with(project, &Library { rate, ..Default::default() }, RenderOptions::default(), block, from, frames)
+}
+
+/// Renders with decoded files, at the library's rate.
+pub fn render_with(
+    project: &Project,
+    library: &Library,
+    opts: RenderOptions,
+    block: usize,
+    from: Ticks,
+    frames: usize,
+) -> Vec<f32> {
+    let rate = library.rate;
+    let plan = Arc::new(RenderPlan::compile_with(project, rate, library, opts));
     let mut r = Renderer::new(plan, block.max(1));
     r.play(from);
     let mut out = vec![0.0f32; frames * 2];
@@ -105,6 +118,86 @@ mod tests {
         let o = onsets(&out);
         // Beats every 24000 samples, the loop restarts every 96000 samples.
         assert_eq!(&o[..6], &[0, 24_000, 48_000, 72_000, 96_000, 120_000]);
+    }
+
+    fn noise(frames: usize) -> crate::audio_data::AudioData {
+        let mut x = 0x1234_5678u32;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32) * 1.6 - 0.8
+        };
+        let l: Vec<f32> = (0..frames).map(|_| next()).collect();
+        let r: Vec<f32> = (0..frames).map(|_| next()).collect();
+        crate::audio_data::AudioData { rate: 48_000, frames, channels: vec![l, r] }
+    }
+
+    fn clip_project(frames: usize) -> (Project, Library, nova_core::arrangement::TrackId) {
+        use nova_core::arrangement::{Asset, TrackKind};
+        use nova_core::edit;
+        let mut p = Project::default();
+        let t = edit::add_track(&mut p, TrackKind::Audio, None);
+        let asset = Asset { path: "noise.wav".into(), rate: 48_000, channels: 2, frames: frames as i64 };
+        edit::import_audio(&mut p, t, asset, Ticks::quarters(1), "noise");
+        let id = *p.assets.keys().next().unwrap();
+        let mut lib = Library { rate: 48_000, ..Default::default() };
+        lib.files.insert(id, Arc::new(noise(frames)));
+        (p, lib, t)
+    }
+
+    const NO_FADES: RenderOptions = RenderOptions { edge_fades: false };
+
+    #[test]
+    fn unwarped_clip_renders_its_source_exactly() {
+        let frames = 96_000;
+        let (p, lib, _) = clip_project(frames);
+        let out = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 24_000 + frames + 1000);
+        let src = noise(frames);
+        // The clip starts on beat 2: 0.5 s at 120 BPM.
+        let mut worst = 0.0f32;
+        for i in 0..frames {
+            worst = worst.max((out[(24_000 + i) * 2] - src.channels[0][i]).abs());
+            worst = worst.max((out[(24_000 + i) * 2 + 1] - src.channels[1][i]).abs());
+        }
+        assert!(out[..24_000 * 2].iter().all(|&v| v == 0.0));
+        assert!(out[(24_000 + frames) * 2..].iter().all(|&v| v == 0.0));
+        let db = 20.0 * (worst as f64).max(1e-30).log10();
+        assert!(db < -140.0, "error {db} dBFS");
+    }
+
+    #[test]
+    fn hundred_splits_do_not_change_the_render() {
+        let frames = 96_000;
+        let (p, lib, t) = clip_project(frames);
+        let reference = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 130_000);
+        let mut cut = p.clone();
+        // 100 pieces: 99 cuts at uneven positions inside the clip (which spans 4 quarters).
+        for k in 1..100i64 {
+            nova_core::edit::split(
+                &mut cut,
+                &[t],
+                Ticks(Ticks::quarters(1).0 + k * Ticks::quarters(4).0 / 100 + k * 37),
+            );
+        }
+        assert_eq!(cut.track(t).unwrap().clips.len(), 100);
+        let out = render_with(&cut, &lib, NO_FADES, 333, Ticks::ZERO, 130_000);
+        assert!(reference.iter().zip(&out).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn fades_shape_the_clip_edges() {
+        let frames = 48_000;
+        let (mut p, lib, _) = clip_project(frames);
+        let id = p.tracks[0].clips[0].id;
+        nova_core::edit::set_fade(&mut p, id, true, Ticks::quarters(1), 0.0);
+        let out = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 80_000);
+        let src = noise(frames);
+        // Halfway through the linear fade-in, the gain is one half.
+        let i = 12_000;
+        let ratio = out[(24_000 + i) * 2] / src.channels[0][i];
+        assert!((ratio - 0.5).abs() < 1e-3, "{ratio}");
+        assert_eq!(out[(24_000 + 30_000) * 2], src.channels[0][30_000]);
     }
 
     #[test]

@@ -8,9 +8,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
 nova-dsp = { path = "../nova-dsp" }
 assert_no_alloc = "1.1"
+symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "alac", "aiff"] }
+rubato = "5"
+directories = "6"
+audioadapter-buffers = "5.1"
+hound = "3.5"
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
