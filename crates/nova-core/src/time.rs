@@ -114,6 +114,17 @@ impl Meter {
         (start, sig, bars_before)
     }
 
+    /// Start of the signature segment containing `t`, and its signature.
+    pub fn segment_at(&self, t: Ticks) -> (Ticks, Signature) {
+        let (start, sig, _) = self.segment(t);
+        (start, sig)
+    }
+
+    /// First signature change strictly after `t`.
+    pub fn next_change_after(&self, t: Ticks) -> Option<Ticks> {
+        self.changes.iter().map(|c| c.at).find(|&at| at > t)
+    }
+
     pub fn signature_at(&self, t: Ticks) -> Signature {
         self.segment(t).1
     }
