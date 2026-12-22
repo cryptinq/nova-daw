@@ -91,7 +91,7 @@ fn strip_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, t: &Track) {
     painter.rect_filled(name, 0.0, color);
     let at = name.left_center() + vec2(theme::GRID, 0.0);
     let font = theme::body(theme::SIZE_BODY);
-    painter.with_clip_rect(name.shrink(1.0)).text(at, Align2::LEFT_CENTER, &t.name, font, th.on_accent);
+    painter.with_clip_rect(name.shrink(1.0)).text(at, Align2::LEFT_CENTER, &t.name, font, th.ink(color));
 
     let inner = Rect::from_min_max(pos2(r.left(), name.bottom()), r.max).shrink2(vec2(theme::GRID, GAP));
     let mut ui = ui.new_child(UiBuilder::new().max_rect(inner));

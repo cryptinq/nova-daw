@@ -1596,13 +1596,13 @@ fn notes_mesh(
             let i = mesh.vertices.len() as u32;
             let s = (ed.key_height / 2.0).min(1.5 * theme::GRID);
             for v in [nr.min, nr.min + vec2(s, 0.0), nr.min + vec2(0.0, s)] {
-                mesh.colored_vertex(v, th.on_accent);
+                mesh.colored_vertex(v, th.ink(fill));
             }
             mesh.add_triangle(i, i + 1, i + 2);
         }
         if ed.key_height >= 11.0 && x1 - x0 > 7.0 * theme::GRID && names.len() <= MAX_NAMED {
             let left = x0.max(r.left()) + if n.probability < 100 { 2.0 * theme::GRID } else { theme::GRID };
-            names.push((pos2(left, nr.center().y), n.key, th.on_accent));
+            names.push((pos2(left, nr.center().y), n.key, th.ink(fill)));
         }
     }
     p.add(mesh);

@@ -29,7 +29,7 @@ const MOST_BYTES: i64 = 4_000_000_000;
 const LIVE_LEVEL: usize = 5;
 const LIVE_FRAMES: i64 = (PEAK_BASE << LIVE_LEVEL) as i64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Bits {
     Int16,
     #[default]

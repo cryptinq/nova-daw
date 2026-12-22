@@ -3577,3 +3577,70 @@ fn fifty_thousand_files_do_not_hold_the_window() {
         println!("{text:?}: {} in {:?}", h.state().browser.rows.len(), frame.elapsed());
     }
 }
+
+#[test]
+fn settings_are_kept_and_dress_the_window() {
+    use nova_ui::prefs::{Look, Prefs};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let dir = test_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("settings.json");
+    let mut h = harness(1.0, |n| {
+        Prefs::default().install_in(n, file.clone());
+        n.view.settings_open = true;
+        n.view.settings_tab = nova_ui::settings::Tab::Display;
+    });
+    h.set_size(egui::vec2(1440.0, 560.0));
+    h.run_steps(3);
+    assert!(!file.exists(), "nothing changed yet");
+    assert_named(&h);
+    results.add(h.try_snapshot("settings_display"));
+
+    let n = h.state_mut();
+    n.view.display.look = Look::Light;
+    n.view.driver_error = 1.5;
+    n.mixer.exclusive_arm = false;
+    n.view.import.long = false;
+    n.view.bits = nova_io::tape::Bits::Float32;
+    h.run_steps(3);
+    results.add(h.try_snapshot("settings_display_light"));
+    // The interface grows by steps of a tenth, to the double.
+    h.event(key_event(egui::Key::Plus, true, egui::Modifiers::COMMAND));
+    h.run_steps(3);
+    assert_eq!((h.state().view.display.scale, h.ctx.zoom_factor()), (1.1, 1.1));
+
+    let mut next = harness(1.0, |n| Prefs::read(&file).install_in(n, file.clone()));
+    next.run_steps(2);
+    let n = next.state();
+    assert_eq!((n.view.display.look, n.view.display.scale, n.view.driver_error), (Look::Light, 1.1, 1.5));
+    assert_eq!((n.mixer.exclusive_arm, n.mixer.exclusive_solo, n.view.import.long), (false, true, false));
+    assert_eq!(n.view.bits, nova_io::tape::Bits::Float32);
+    // A file of another version, or a broken one, does not stop Nova.
+    std::fs::write(&file, r#"{"driver_error": 2.0, "later": true}"#).unwrap();
+    let harness_of = |file: &std::path::Path| harness(1.0, |n| Prefs::read(file).install_in(n, file.to_owned()));
+    assert_eq!(harness_of(&file).state().view.driver_error, 2.0);
+    std::fs::write(&file, "{").unwrap();
+    assert_eq!(harness_of(&file).state().view.driver_error, 0.0);
+    drop(h);
+    results.unwrap();
+}
+
+/// The same views in the light theme.
+#[test]
+fn light_theme() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut show = |mut h: Harness<'static, Nova>, name: &str| {
+        h.state_mut().view.display.look = nova_ui::prefs::Look::Light;
+        h.run_steps(3);
+        results.add(h.try_snapshot(name));
+    };
+    show(arrangement_harness(1.0), "light_arrangement");
+    show(mixer_harness(1.0), "light_mixer");
+    show(note_harness(), "light_notes");
+    show(clip_view_harness(1.0), "light_sample");
+    show(automation_harness(1.0), "light_automation");
+    show(instrument_harness(nova_core::native::Model::Synth).0, "light_synth");
+    show(rack_harness().0, "light_rack");
+    show(browser_harness("light").0, "light_browser");
+    results.unwrap();
+}

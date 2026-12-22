@@ -25,7 +25,7 @@ pub struct AudioSettings {
     pub buffer: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum InputDevice {
     #[default]
     Default,

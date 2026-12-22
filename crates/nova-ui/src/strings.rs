@@ -46,6 +46,19 @@ pub const NOTHING_TO_REDO: &str = "Nothing to redo";
 // Settings.
 pub const SETTINGS: &str = "Settings";
 pub const TAB_AUDIO: &str = "Audio";
+pub const TAB_DISPLAY: &str = "Display & Input";
+pub const THEME: &str = "Theme";
+pub const THEME_DARK: &str = "Dark";
+pub const THEME_LIGHT: &str = "Light";
+pub const THEME_SYSTEM: &str = "Follow System";
+pub const DISPLAY_SCALE: &str = "Zoom Display";
+pub const ANIMATE: &str = "Animations";
+pub const TAB_IS_ALT: &str = "Tab Acts as Alt with the Mouse";
+pub const TAB_IS_ALT_TIP: &str = "For window managers that move windows with Alt and the mouse";
+
+pub fn settings_not_saved(e: &str) -> String {
+    format!("The settings could not be saved: {e}")
+}
 pub const DRIVER_TYPE: &str = "Driver Type";
 pub const OUTPUT_DEVICE: &str = "Audio Output Device";
 pub const SAMPLE_RATE: &str = "Sample Rate";

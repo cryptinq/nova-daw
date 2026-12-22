@@ -2514,6 +2514,7 @@ dependencies = [
  "nova-core",
  "nova-dsp",
  "rtrb 0.4.1",
+ "serde",
  "triple_buffer",
 ]
 

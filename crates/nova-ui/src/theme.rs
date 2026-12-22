@@ -21,8 +21,14 @@ pub struct Theme {
     pub modulation: Color32,
     /// One-pixel separators.
     pub line: Color32,
-    /// Text drawn on top of `accent` or a track colour.
+    /// Text drawn on top of `accent`.
     pub on_accent: Color32,
+    /// Under the mouse.
+    pub hover: Color32,
+    /// What brings a colour forward: light on dark, dark on light.
+    pub lift: Color32,
+    /// How far waveforms are from the colour of their clip, towards `lift`.
+    pub wave: f32,
     /// Meter colours: normal, near the top, over 0 dBFS.
     pub meter: Color32,
     pub meter_hot: Color32,
@@ -46,10 +52,43 @@ impl Theme {
         modulation: Color32::from_rgb(0x6C, 0xC4, 0xFF),
         line: Color32::from_rgb(0x33, 0x36, 0x3C),
         on_accent: Color32::from_rgb(0x17, 0x18, 0x1B),
+        hover: Color32::from_rgb(0x33, 0x37, 0x3D),
+        lift: Color32::WHITE,
+        wave: 0.2,
         meter: Color32::from_rgb(0x5F, 0xD3, 0x8D),
         meter_hot: Color32::from_rgb(0xF2, 0xC1, 0x4E),
         meter_clip: Color32::from_rgb(0xFF, 0x5D, 0x5D),
     };
+
+    pub const LIGHT: Theme = Theme {
+        window: Color32::from_rgb(0xE6, 0xE7, 0xE9),
+        lane: Color32::from_rgb(0xF7, 0xF7, 0xF8),
+        panel: Color32::from_rgb(0xEF, 0xF0, 0xF2),
+        raised: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        text: Color32::from_rgb(0x1B, 0x1D, 0x21),
+        text2: Color32::from_rgb(0x4A, 0x50, 0x5A),
+        text3: Color32::from_rgb(0x5F, 0x66, 0x70),
+        accent: Color32::from_rgb(0x8A, 0x5A, 0x00),
+        play: Color32::from_rgb(0x17, 0x70, 0x3D),
+        rec: Color32::from_rgb(0xC0, 0x2A, 0x2A),
+        solo: Color32::from_rgb(0x24, 0x59, 0xBD),
+        automation: Color32::from_rgb(0xB8, 0x39, 0x2B),
+        modulation: Color32::from_rgb(0x1D, 0x6F, 0xA5),
+        line: Color32::from_rgb(0xCC, 0xCF, 0xD4),
+        on_accent: Color32::WHITE,
+        hover: Color32::from_rgb(0xDD, 0xDF, 0xE3),
+        lift: Color32::from_rgb(0x1B, 0x1D, 0x21),
+        wave: 0.45,
+        meter: Color32::from_rgb(0x2B, 0x9A, 0x5B),
+        meter_hot: Color32::from_rgb(0xC4, 0x86, 0x0A),
+        meter_clip: Color32::from_rgb(0xD0, 0x31, 0x31),
+    };
+
+    /// Text that is read on `fill`, a track colour for instance.
+    pub fn ink(&self, fill: Color32) -> Color32 {
+        const INK: Color32 = Theme::DARK.on_accent;
+        if contrast(INK, fill) >= contrast(Color32::WHITE, fill) { INK } else { Color32::WHITE }
+    }
 
     pub fn current(ctx: &egui::Context) -> Theme {
         ctx.data(|d| d.get_temp(egui::Id::NULL)).unwrap_or(Theme::DARK)
@@ -102,10 +141,24 @@ fn fonts() -> egui::FontDefinitions {
     f
 }
 
-/// Installs fonts and style. Call once per context.
-pub fn install(ctx: &egui::Context, theme: Theme) {
+/// Installs the fonts. Call once per context.
+pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
-    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, theme));
+    // The keymap has the keys for it.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+}
+
+/// Uses `theme` from now on, with or without motion.
+pub fn dress(ctx: &egui::Context, theme: Theme, animate: bool) {
+    let worn = (theme, animate);
+    if ctx.data(|d| d.get_temp::<(Theme, bool)>(egui::Id::NULL)) == Some(worn) {
+        return;
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::NULL, theme);
+        d.insert_temp(egui::Id::NULL, worn);
+    });
+    let light = theme == Theme::LIGHT;
     let mut style = (*ctx.global_style()).clone();
     use egui::TextStyle as T;
     style.text_styles = [
@@ -122,9 +175,9 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     s.interact_size = egui::vec2(GRID * 6.0, CONTROL_HEIGHT);
     s.window_margin = egui::Margin::same((GRID * 4.0) as i8);
     s.menu_margin = egui::Margin::same((GRID * 2.0) as i8);
-    style.animation_time = 0.1;
+    style.animation_time = if animate { 0.1 } else { 0.0 };
     let v = &mut style.visuals;
-    *v = egui::Visuals::dark();
+    *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.override_text_color = None;
     v.panel_fill = theme.panel;
     v.window_fill = theme.raised;
@@ -142,11 +195,12 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     for (wv, bg, fg) in [
         (&mut w.noninteractive, theme.panel, theme.text2),
         (&mut w.inactive, theme.raised, theme.text),
-        (&mut w.hovered, theme.raised.gamma_multiply(1.25), theme.text),
+        (&mut w.hovered, theme.hover, theme.text),
         (&mut w.active, theme.lane, theme.accent),
         (&mut w.open, theme.lane, theme.text),
     ] {
-        wv.bg_fill = bg;
+        // Boxes and rails are hollow, buttons are raised.
+        wv.bg_fill = if bg == theme.panel { bg } else { theme.lane };
         wv.weak_bg_fill = bg;
         wv.fg_stroke = Stroke::new(1.0, fg);
         wv.bg_stroke = Stroke::new(1.0, theme.line);
@@ -156,7 +210,7 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     w.noninteractive.bg_stroke = Stroke::new(1.0, theme.line);
     w.hovered.bg_stroke = Stroke::new(1.0, theme.text3);
     w.active.bg_stroke = Stroke::new(1.0, theme.accent);
-    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     ctx.set_global_style(style);
 }
 
@@ -180,6 +234,19 @@ pub fn track_color(i: u8) -> Color32 {
     Color32::from_rgb(enc(r), enc(g), enc(bl))
 }
 
+/// Contrast ratio of WCAG 2, from 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let light = |c: Color32| {
+        let l = |x: u8| {
+            let x = x as f32 / 255.0;
+            if x <= 0.040_45 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// Linear mix of two colours: `t` = 0 gives `a`.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -189,4 +256,27 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 /// Height (0..1) of a fade curve halfway along the fade.
 pub fn fade_point(curve: f32, _rising: bool) -> f32 {
     0.5f32.powf(4f32.powf(curve))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_readable_in_both_themes() {
+        for t in [Theme::DARK, Theme::LIGHT] {
+            for back in [t.window, t.lane, t.panel, t.raised] {
+                for (text, least) in [(t.text, 7.0), (t.text2, 4.5), (t.text3, 4.5), (t.accent, 4.5), (t.rec, 4.5)] {
+                    let c = contrast(text, back);
+                    assert!(c >= least, "{text:?} on {back:?}: {c:.2}");
+                }
+            }
+            for fill in [t.accent, t.play, t.rec, t.solo] {
+                assert!(contrast(t.on_accent, fill) >= 4.5, "on {fill:?}: {:.2}", contrast(t.on_accent, fill));
+            }
+            for k in 0..24 {
+                assert!(contrast(t.ink(track_color(k)), track_color(k)) >= 4.5);
+            }
+        }
+    }
 }

@@ -435,8 +435,8 @@ pub fn clip_colors(th: &Theme, color: u8, active: bool, selected: bool) -> (Colo
         _ => theme::mix(theme::track_color(color & !UNUSED), th.text3, 0.8),
     };
     let body = theme::mix(base, th.lane, 0.55);
-    let title = if selected { theme::mix(base, Color32::WHITE, 0.35) } else { base };
-    (title, body, theme::mix(base, Color32::WHITE, 0.2))
+    let title = if selected { theme::mix(base, th.lift, 0.35) } else { base };
+    (title, body, theme::mix(base, th.lift, th.wave))
 }
 
 /// Draws the whole view in `rect`.
@@ -647,6 +647,16 @@ fn time_ruler_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let tempo = &nova.project().tempo;
     let s0 = tempo.seconds_at(st.t_of(r, r.left()).max(Ticks::ZERO));
     let s1 = tempo.seconds_at(st.t_of(r, r.right()).max(Ticks::ZERO));
+    // Current grid step, bottom right.
+    let label = nova.arrange.grid.step(nova.arrange.px_per_quarter).label(nova.arrange.grid.triplet);
+    let label = if nova.arrange.grid.snap { label } else { format!("{label} ({})", s::SNAP_OFF) };
+    let grid = p.text(
+        r.right_center() - vec2(theme::GRID * 2.0, 0.0),
+        Align2::RIGHT_CENTER,
+        label,
+        theme::mono(theme::SIZE_SMALL),
+        th.text2,
+    );
     // Label spacing: the smallest step that keeps labels apart.
     let px_per_sec = r.width() as f64 / (s1 - s0).max(1e-6);
     let step = [0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 600.0]
@@ -660,25 +670,13 @@ fn time_ruler_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
         let m = (sec / 60.0).floor();
         let rest = sec - m * 60.0;
         let label = if step < 1.0 { format!("{m}:{rest:06.3}") } else { format!("{m}:{:02.0}", rest) };
-        p.text(
-            pos2(x + theme::GRID, r.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            theme::mono(theme::SIZE_SMALL),
-            th.text3,
-        );
+        let text = p.layout_no_wrap(label, theme::mono(theme::SIZE_SMALL), th.text3);
+        let at = Align2::LEFT_CENTER.anchor_size(pos2(x + theme::GRID, r.center().y), text.size());
+        if at.right() < grid.left() - theme::GRID {
+            p.galley(at.min, text, th.text3);
+        }
         sec += step;
     }
-    // Current grid step, bottom right.
-    let label = nova.arrange.grid.step(nova.arrange.px_per_quarter).label(nova.arrange.grid.triplet);
-    let label = if nova.arrange.grid.snap { label } else { format!("{label} ({})", s::SNAP_OFF) };
-    p.text(
-        r.right_center() - vec2(theme::GRID * 2.0, 0.0),
-        Align2::RIGHT_CENTER,
-        label,
-        theme::mono(theme::SIZE_SMALL),
-        th.text2,
-    );
 }
 
 fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
@@ -878,7 +876,7 @@ fn draw_clip(
     let audio = c.clip.audio().map(|a| a.0);
     let spans = if audio.is_some() { wave_spans(project, c, cr, painter.clip_rect()) } else { Vec::new() };
     let st = &nova.arrange;
-    let rms_col = theme::mix(wave, Color32::WHITE, 0.25);
+    let rms_col = theme::mix(wave, th.lift, 0.25);
     let ppp = painter.ctx().pixels_per_point();
     let asset_info = audio.and_then(|a| project.assets.get(&a));
     let gain = c.clip.gain() * st.wave_zoom;
@@ -936,7 +934,7 @@ fn draw_clip(
         painter.rect_filled(cr, r, body);
         painter.rect_filled(title_rect, egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, title);
     }
-    let text_col = if c.clip.active { th.on_accent } else { th.lane };
+    let text_col = if c.clip.active { th.ink(title) } else { th.lane };
     let name_rect = title_rect.shrink2(vec2(theme::GRID, 0.0));
     if name_rect.width() > theme::GRID && !c.clip.name.is_empty() {
         let text = painter.layout_no_wrap(c.clip.name.clone(), theme::body(theme::SIZE_SMALL), text_col);

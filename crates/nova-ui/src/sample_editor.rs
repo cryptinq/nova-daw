@@ -342,7 +342,7 @@ fn draw_wave(nova: &Nova, painter: &egui::Painter, wave: Rect, c: &Placement, ax
         let seen = part.intersect(wave);
         if seen.width() > 0.0 {
             let step = (to - from) / f64::from(part.width()).max(1e-6);
-            let light = theme::mix(color, Color32::WHITE, 0.25);
+            let light = theme::mix(color, th.lift, 0.25);
             let painter = painter.with_clip_rect(seen);
             crate::arrange::cpu_waveform(&painter, peaks, part, part, seen, from, step, c.clip.gain(), color, light);
         }

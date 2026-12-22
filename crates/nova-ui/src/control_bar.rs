@@ -39,6 +39,9 @@ fn edit(nova: &mut Nova, out: &NumOutput, label: &'static str, f: impl FnOnce(&m
     }
 }
 
+/// Settings, load and a short meter.
+const RIGHT_SIDE: f32 = 25.0 * theme::GRID;
+
 fn separator(ui: &mut Ui) {
     ui.add_space(theme::SEPARATOR_GAP - ui.spacing().item_spacing.x);
 }
@@ -46,18 +49,25 @@ fn separator(ui: &mut Ui) {
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = theme::GRID;
-        file_menu(nova, ui);
-        separator(ui);
-        tempo(nova, ui);
-        separator(ui);
-        signature(nova, ui);
-        separator(ui);
-        metronome(nova, ui);
-        quantization(nova, ui);
-        separator(ui);
-        transport(nova, ui);
-        separator(ui);
-        loop_punch(nova, ui);
+        // In a narrow window, what does not fit is scrolled to.
+        let room = (ui.available_width() - RIGHT_SIDE).max(0.0);
+        let bar = egui::ScrollArea::horizontal()
+            .max_width(room)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        bar.show(ui, |ui| {
+            file_menu(nova, ui);
+            separator(ui);
+            tempo(nova, ui);
+            separator(ui);
+            signature(nova, ui);
+            separator(ui);
+            metronome(nova, ui);
+            quantization(nova, ui);
+            separator(ui);
+            transport(nova, ui);
+            separator(ui);
+            loop_punch(nova, ui);
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = theme::GRID;
             right_side(nova, ui);

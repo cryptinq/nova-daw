@@ -64,7 +64,8 @@ pub trait AudioPort {
 }
 
 /// The user's audio choices. `None` is the system default.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct AudioChoice {
     pub host: Option<String>,
     pub output: Option<String>,
@@ -149,6 +150,8 @@ pub struct ViewState {
     pub bits: Bits,
     /// "Driver Error Compensation", in milliseconds.
     pub driver_error: f32,
+    /// How the window looks (settings).
+    pub display: crate::prefs::Display,
     /// Area that receives the keyboard: the last one clicked.
     pub focus: crate::keymap::Context,
 }
@@ -176,6 +179,7 @@ impl Default for ViewState {
             to_warp: Vec::new(),
             bits: Bits::default(),
             driver_error: 0.0,
+            display: Default::default(),
             focus: crate::keymap::Context::Arrangement,
         }
     }
@@ -214,6 +218,7 @@ pub struct Nova {
     /// Version of the controls held while they are recorded.
     sent_held: u64,
     styled: bool,
+    pub(crate) kept: crate::prefs::Kept,
     /// History revision at the last save.
     pub saved_revision: u64,
 }
@@ -257,6 +262,7 @@ impl Nova {
             sent_take: None,
             sent_held: 0,
             styled: false,
+            kept: Default::default(),
             saved_revision: 0,
         }
     }
@@ -437,6 +443,8 @@ impl Nova {
             }
             Action::PluginWindows => self.plugins.toggle_all_windows(),
             Action::ToggleMixer => self.mixer.open = !self.mixer.open,
+            Action::ScaleUp => self.view.display.zoom(1.0),
+            Action::ScaleDown => self.view.display.zoom(-1.0),
             Action::MixerIo => self.mixer.io = !self.mixer.io,
             Action::MixerSends => self.mixer.sends = !self.mixer.sends,
             Action::MixerReturns => self.mixer.returns = !self.mixer.returns,
@@ -463,11 +471,13 @@ impl Nova {
         let ctx = ui.ctx().clone();
         if !self.styled {
             // Fonts take effect on the next frame: draw nothing until then.
-            theme::install(&ctx, Theme::DARK);
+            theme::install(&ctx);
+            crate::prefs::dress(self, &ctx);
             self.styled = true;
             ctx.request_repaint();
             return;
         }
+        crate::prefs::dress(self, &ctx);
         let now = ctx.input(|i| i.time);
         crate::live::keyboard(self, &ctx);
         let actions = if self.work.is_none() { self.keymap.triggered(&ctx, self.view.focus) } else { Vec::new() };
@@ -564,6 +574,7 @@ impl Nova {
         crate::missing::window(self, &ctx);
         crate::work::window(self, &ctx);
         crate::live::update(self, &ctx);
+        crate::prefs::update(self, &ctx);
         self.sync_plan();
         if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 || self.browser.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));

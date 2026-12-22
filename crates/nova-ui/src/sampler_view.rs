@@ -246,7 +246,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, v: &[f64], c
         paint.text(wave.center(), Align2::CENTER_CENTER, text, theme::body(theme::SIZE_BODY), th.text2);
         return;
     };
-    let light = theme::mix(color, egui::Color32::WHITE, 0.25);
+    let light = theme::mix(color, th.lift, 0.25);
     let inner = wave.shrink(1.0).with_min_y(wave.top() + STRIP);
     let step = look.1 / f64::from(wave.width());
     let level = nova_dsp::effect::gain(v[GAIN]) as f32;

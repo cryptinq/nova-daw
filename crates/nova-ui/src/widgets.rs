@@ -244,11 +244,11 @@ pub fn toggle(ui: &mut Ui, on: bool, glyph: &str, name: &str, on_color: egui::Co
     let fill = if on {
         on_color
     } else if r.hovered() {
-        th.raised.gamma_multiply(1.25)
+        th.hover
     } else {
         th.raised
     };
-    let fg = if on { th.on_accent } else { th.text2 };
+    let fg = if on { th.ink(on_color) } else { th.text2 };
     let p = ui.painter();
     p.rect(rect, theme::RADIUS, fill, Stroke::new(1.0, if on { on_color } else { th.line }), StrokeKind::Inside);
     let font = if glyph.chars().count() == 1 && !glyph.is_ascii() {
@@ -270,14 +270,14 @@ pub fn pressed_in(ui: &Ui, rect: egui::Rect) -> bool {
 pub fn small_toggle(ui: &mut Ui, on: bool, text: &str, name: &str, on_color: egui::Color32, tip: &str) -> Response {
     let th = Theme::current(ui.ctx());
     let font = theme::body(theme::SIZE_SMALL);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, if on { th.on_accent } else { th.text2 });
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, if on { th.ink(on_color) } else { th.text2 });
     let size = vec2(galley.size().x + 2.0 * theme::GRID, theme::CONTROL_HEIGHT - theme::GRID);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
     let fill = if on {
         on_color
     } else if r.hovered() {
-        th.raised.gamma_multiply(1.25)
+        th.hover
     } else {
         th.raised
     };
@@ -295,7 +295,7 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str, lit: Option<egui::Color
     let fill = if r.is_pointer_button_down_on() {
         th.lane
     } else if r.hovered() {
-        th.raised.gamma_multiply(1.25)
+        th.hover
     } else {
         th.raised
     };

@@ -26,6 +26,7 @@ pub struct Cache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
+    Display,
     #[default]
     Audio,
     Record,
@@ -69,6 +70,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         let th = Theme::current(ui.ctx());
         ui.horizontal(|ui| {
             for (tab, name) in [
+                (Tab::Display, s::TAB_DISPLAY),
                 (Tab::Audio, s::TAB_AUDIO),
                 (Tab::Record, s::TAB_RECORD),
                 (Tab::Midi, s::TAB_MIDI),
@@ -82,6 +84,9 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
             }
         });
         ui.add_space(theme::GRID * 2.0);
+        if nova.view.settings_tab == Tab::Display {
+            return display_tab(nova, ui);
+        }
         if nova.view.settings_tab == Tab::Plugins {
             return plugins_tab(nova, ui);
         }
@@ -256,6 +261,36 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         }
     }
     nova.view.settings_open = open;
+}
+
+fn display_tab(nova: &mut Nova, ui: &mut egui::Ui) {
+    use crate::prefs::{Look, MAX_SCALE, MIN_SCALE};
+    ui.set_min_width(80.0 * theme::GRID);
+    let d = &mut nova.view.display;
+    let name = |l: Look| match l {
+        Look::Dark => s::THEME_DARK,
+        Look::Light => s::THEME_LIGHT,
+        Look::System => s::THEME_SYSTEM,
+    };
+    Grid::new("display-settings").num_columns(2).spacing([theme::GRID * 4.0, theme::GRID * 2.0]).show(ui, |ui| {
+        let label = ui.label(s::THEME).id;
+        let combo = egui::ComboBox::from_id_salt(s::THEME).selected_text(name(d.look)).show_ui(ui, |ui| {
+            for l in Look::ALL {
+                ui.selectable_value(&mut d.look, l, name(l));
+            }
+        });
+        let _ = combo.response.labelled_by(label);
+        ui.end_row();
+        let label = ui.label(s::DISPLAY_SCALE).id;
+        let mut percent = d.scale * 100.0;
+        let slider = egui::Slider::new(&mut percent, MIN_SCALE * 100.0..=MAX_SCALE * 100.0).step_by(5.0);
+        if ui.add(slider.suffix(" %")).labelled_by(label).changed() {
+            d.scale = percent / 100.0;
+        }
+        ui.end_row();
+    });
+    ui.checkbox(&mut d.animate, s::ANIMATE);
+    ui.checkbox(&mut d.tab_is_alt, s::TAB_IS_ALT).on_hover_text(s::TAB_IS_ALT_TIP);
 }
 
 fn record_tab(nova: &mut Nova, ui: &mut egui::Ui) {

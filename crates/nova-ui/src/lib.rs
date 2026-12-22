@@ -34,6 +34,7 @@ pub mod pads_view;
 pub mod params;
 pub mod places;
 pub mod plugins;
+pub mod prefs;
 pub mod preview;
 pub mod rack_view;
 pub mod record;

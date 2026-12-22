@@ -16,6 +16,9 @@ pub enum Action {
     Redo,
     Settings,
     FullScreen,
+    /// The whole interface, larger or smaller.
+    ScaleUp,
+    ScaleDown,
     // Arrangement.
     Split,
     Consolidate,
@@ -273,6 +276,10 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::CaptureMidi, CMD_SHIFT, Key::C),
         bind(Action::Undo, CMD, Key::Z),
         bind(Action::Settings, CMD, Key::Comma),
+        bind(Action::ScaleUp, CMD, Key::Plus),
+        bind(Action::ScaleUp, CMD, Key::Equals),
+        bind(Action::ScaleUp, CMD_SHIFT, Key::Plus),
+        bind(Action::ScaleDown, CMD, Key::Minus),
         // On a Mac keyboard, Fn+Left sends Home.
         bind(Action::BackToStart, NONE, Key::Home),
     ];
@@ -539,6 +546,8 @@ impl Action {
                 | OctaveDown
                 | ZoomIn
                 | ZoomOut
+                | ScaleUp
+                | ScaleDown
                 | TrackTaller
                 | TrackShorter
                 | Undo

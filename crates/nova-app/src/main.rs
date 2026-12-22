@@ -4,7 +4,7 @@
 mod audio_port;
 
 use nova_core::project::Project;
-use nova_ui::app::{AudioChoice, Nova};
+use nova_ui::app::Nova;
 
 struct App {
     nova: Nova,
@@ -23,7 +23,8 @@ fn main() -> eframe::Result {
     }
     let asked = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let project = Project::default();
-    let audio = audio_port::LiveAudio::open(AudioChoice::default(), &Nova::plan_for(&project));
+    let prefs = nova_ui::prefs::Prefs::from_disk();
+    let audio = audio_port::LiveAudio::open(prefs.audio.clone(), &Nova::plan_for(&project));
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
@@ -44,6 +45,7 @@ fn main() -> eframe::Result {
                 nova_ui::wave_gpu::enable(&cc.egui_ctx);
             }
             let mut nova = Nova::new(project, Box::new(audio));
+            prefs.install(&mut nova);
             nova.plugins = nova_ui::plugins::PluginHost::from_disk();
             nova.live = nova_ui::live::Live::from_disk();
             nova.places = nova_ui::places::Places::from_disk();

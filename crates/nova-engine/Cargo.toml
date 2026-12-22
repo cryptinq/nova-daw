@@ -11,6 +11,7 @@ publish.workspace = true
 nova-core = { path = "../nova-core" }
 nova-dsp = { path = "../nova-dsp" }
 rtrb = "0.4"
+serde = { version = "1", features = ["derive"] }
 triple_buffer = "9"
 
 [dev-dependencies]
