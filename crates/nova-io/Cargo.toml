@@ -20,6 +20,9 @@ audioadapter-buffers = "5.1"
 hound = "3.5"
 midir = "0.11"
 rtrb = "0.4.1"
+flac-codec = "1.3.3"
+ebur128 = "0.1.11"
+serde = { version = "1.0.230", features = ["derive"] }
 
 
 [target.'cfg(target_os = "linux")'.dependencies]

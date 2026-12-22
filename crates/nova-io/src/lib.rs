@@ -4,6 +4,8 @@
 pub mod audio;
 pub mod decode;
 pub mod duplex;
+pub mod encode;
+pub mod export;
 pub mod library;
 pub mod midi;
 pub mod tape;

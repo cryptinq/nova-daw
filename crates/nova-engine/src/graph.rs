@@ -128,6 +128,8 @@ pub struct NodePlan {
     /// The same when they are automated, and how late the song is there.
     pub moves: Option<MixerMoves>,
     pub out_at: usize,
+    /// Latency before the devices, after them and after the mixer.
+    pub late: [i64; 3],
 }
 
 impl NodePlan {
@@ -405,6 +407,7 @@ impl GraphPlan {
                 matrix: t.mixer.pan.matrix().map(|g| g * volume),
                 moves: MixerMoves::compile(t, curves),
                 out_at: at.max(0) as usize,
+                late: [start, at, at - shift(v, Tap::PostMixer, EdgeKind::Output)],
             });
             before[v] = start;
             after[v] = at;
@@ -1291,6 +1294,17 @@ impl GraphState {
                 to[..frames].fill(0.0);
             }
         }
+    }
+
+    /// What a node gave during the last chunk.
+    pub fn heard(&self, node: usize, tap: Tap, to: impl FnOnce(&[f32], &[f32])) {
+        let Ok(n) = self.nodes[node].try_read() else { return };
+        let [l, r] = match tap {
+            Tap::PreFx => &n.pre,
+            Tap::PostFx => &n.fx,
+            _ => &n.post,
+        };
+        to(l, r);
     }
 
     /// What the armed tracks take in during the last chunk, one sample after the other.

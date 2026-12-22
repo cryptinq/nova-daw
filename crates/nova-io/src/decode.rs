@@ -127,6 +127,11 @@ pub fn resample(data: &AudioData, rate: u32) -> Result<AudioData, String> {
     Ok(AudioData { rate, frames: target, channels: out })
 }
 
+/// A name that every system takes for a file.
+pub fn file_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect()
+}
+
 /// Writes 32-bit float WAV.
 pub fn write_wav(path: &Path, data: &AudioData) -> Result<(), String> {
     if let Some(dir) = path.parent() {

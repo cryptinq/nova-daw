@@ -138,6 +138,7 @@ pub enum Action {
     Open,
     Save,
     SaveAs,
+    Export,
 }
 
 /// Where a binding applies. `Global` bindings work in every focus area.
@@ -267,6 +268,7 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Open, CMD, Key::O),
         bind(Action::Save, CMD, Key::S),
         bind(Action::SaveAs, CMD_SHIFT, Key::S),
+        bind(Action::Export, CMD_SHIFT, Key::R),
         Binding { by: Match::Physical, ..bind(Action::ToggleClipView, CMD_ALT, Key::Num3) },
         Binding { by: Match::Physical, ..bind(Action::ToggleDeviceView, CMD_ALT, Key::Num4) },
         bind(Action::SwapDetail, SHIFT, Key::Tab),

@@ -425,7 +425,7 @@ pub fn recorded_dir(nova: &Nova) -> PathBuf {
 }
 
 fn unique_path(dir: &Path, stem: &str) -> PathBuf {
-    let clean: String = stem.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+    let clean = nova_io::decode::file_name(stem);
     for n in 1.. {
         let p = dir.join(format!("{clean} {n}.wav"));
         if !p.exists() {

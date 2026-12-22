@@ -1,10 +1,11 @@
 //! Offline rendering: the same renderer, driven by a loop instead of a device.
 
 use nova_core::arrangement::TrackId;
+use nova_core::mixer::Tap;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
 
-use crate::graph::Segment;
+use crate::graph::{CHUNK, Segment};
 use crate::plan::{Library, PlanUpdate, RenderOptions, RenderPlan, render_events};
 use crate::render::Renderer;
 
@@ -34,6 +35,84 @@ pub fn render_with(
     }
     out.drain(..late * 2);
     out
+}
+
+/// Where in the song to listen, and for how long.
+#[derive(Debug, Clone, Copy)]
+pub struct Span {
+    pub from: Ticks,
+    pub frames: usize,
+    /// Played before, and not given: what still sounds of it is heard.
+    pub skip: usize,
+}
+
+/// Takes a piece of what is heard: at which place, left, right. `false` stops.
+pub type Heard<'a> = dyn FnMut(usize, &[f32], &[f32]) -> bool + 'a;
+
+/// Renders the song once and gives what is heard at each of `places`, one piece after the
+/// other: which place, left, right. Each starts where the song does, whatever its latency.
+/// Stops when `each` says so; returns whether all was rendered.
+pub fn listen(
+    project: &Project,
+    library: &Library,
+    opts: RenderOptions,
+    span: Span,
+    places: &[(TrackId, Tap)],
+    each: &mut Heard<'_>,
+) -> bool {
+    let plan = RenderPlan::compile_with(project, library.rate, library, opts);
+    let at: Vec<Option<(usize, Tap, i64)>> = places
+        .iter()
+        .map(|(track, tap)| {
+            let node = plan.graph.node(*track)?;
+            let k = match tap {
+                Tap::PreFx => 0,
+                Tap::PostFx => 1,
+                _ => 2,
+            };
+            Some((node, *tap, plan.graph.nodes[node].late[k] + span.skip as i64))
+        })
+        .collect();
+    // A loop shorter than a block would leave only its last turn in the buffers.
+    let turn = plan.loop_samples.map_or(CHUNK as i64, |(a, b)| (b - a).max(1));
+    let block = CHUNK.min(turn as usize);
+    let frames = span.frames as i64;
+    let end = at.iter().flatten().map(|a| a.2).fold(0, i64::max) + frames;
+    let silence = [0.0f32; CHUNK];
+    for (i, a) in at.iter().enumerate() {
+        // Nothing there, or a sound that comes before the song does.
+        let mut early = a.map_or(frames, |(_, _, late)| (-late).clamp(0, frames));
+        while early > 0 {
+            let n = early.min(CHUNK as i64) as usize;
+            if !each(i, &silence[..n], &silence[..n]) {
+                return false;
+            }
+            early -= n as i64;
+        }
+    }
+    let mut r = Renderer::new(PlanUpdate::fresh(plan));
+    r.set_pool(crate::pool::background());
+    r.play(span.from);
+    let mut out = vec![0.0f32; block * 2];
+    let mut pos = 0i64;
+    while pos < end {
+        r.process(&mut out, 2);
+        let next = pos + block as i64;
+        for (i, a) in at.iter().enumerate() {
+            let Some((node, tap, late)) = *a else { continue };
+            let (from, to) = (pos.max(late), next.min(late + frames));
+            if from < to {
+                let part = (from - pos) as usize..(to - pos) as usize;
+                let mut go = true;
+                r.heard(node, tap, |l, r| go = each(i, &l[part.clone()], &r[part]));
+                if !go {
+                    return false;
+                }
+            }
+        }
+        pos = next;
+    }
+    true
 }
 
 /// Renders the clips of one track alone, before its devices and mixer: left and right.

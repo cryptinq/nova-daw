@@ -46,7 +46,8 @@ struct Loaded {
 }
 
 /// How plug-ins are made, so that the interface can be tested without any.
-pub type Loader = Box<dyn Fn(&Catalog, &PluginId, u32) -> Result<Box<dyn Instance>, Trouble>>;
+pub type Loader = Box<Load>;
+type Load = dyn Fn(&Catalog, &PluginId, u32) -> Result<Box<dyn Instance>, Trouble>;
 
 /// Something a plug-in did.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,7 +60,7 @@ pub enum Change {
 }
 
 pub struct Rack {
-    loader: Loader,
+    loader: Arc<Load>,
     rate: u32,
     loaded: HashMap<DeviceId, Loaded>,
     trouble: HashMap<DeviceId, (PluginId, Trouble)>,
@@ -93,7 +94,7 @@ fn modulated(p: &Project) -> impl Iterator<Item = ParamId> {
 impl Rack {
     pub fn new(loader: Loader) -> Rack {
         Rack {
-            loader,
+            loader: loader.into(),
             rate: 48_000,
             loaded: HashMap::new(),
             trouble: HashMap::new(),
@@ -101,6 +102,11 @@ impl Rack {
             hosted: HashMap::new(),
             version: 0,
         }
+    }
+
+    /// Another one, empty, that loads plug-ins the same way.
+    pub fn twin(&self) -> Rack {
+        Rack { loader: self.loader.clone(), ..Rack::default() }
     }
 
     /// Changes when plans must be compiled again: plug-ins that came, went, or have a new

@@ -46,6 +46,8 @@ fn separator(ui: &mut Ui) {
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = theme::GRID;
+        file_menu(nova, ui);
+        separator(ui);
         tempo(nova, ui);
         separator(ui);
         signature(nova, ui);
@@ -60,6 +62,34 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
             ui.spacing_mut().item_spacing.x = theme::GRID;
             right_side(nova, ui);
         });
+    });
+}
+
+fn file_menu(nova: &mut Nova, ui: &mut Ui) {
+    let r = icon_button(ui, icon::LIST, s::FILE_MENU, None, s::FILE_MENU);
+    egui::Popup::menu(&r).show(|ui| {
+        let groups: [&[(&str, Action)]; 3] = [
+            &[
+                (s::NEW_PROJECT, Action::New),
+                (s::OPEN_PROJECT, Action::Open),
+                (s::SAVE_PROJECT, Action::Save),
+                (s::SAVE_PROJECT_AS, Action::SaveAs),
+            ],
+            &[(s::EXPORT_AUDIO, Action::Export)],
+            &[(s::SETTINGS, Action::Settings)],
+        ];
+        for (k, group) in groups.into_iter().enumerate() {
+            if k > 0 {
+                ui.separator();
+            }
+            for (name, action) in group {
+                let keys = nova.keymap.shortcut(*action).unwrap_or_default();
+                if ui.add(egui::Button::new(*name).shortcut_text(keys)).clicked() {
+                    nova.act(*action, 0.0);
+                    ui.close();
+                }
+            }
+        }
     });
 }
 
@@ -322,6 +352,30 @@ pub(crate) fn length_parts(len: Ticks, sig: Signature) -> [i64; 3] {
     [len.0 / bar, (len.0 % bar) / beat, (len.0 % beat) / six]
 }
 
+/// Bars, beats and sixteenths of a length: the new one, never zero, and whether a drag starts or
+/// ends.
+pub(crate) fn length_fields(ui: &mut Ui, sig: Signature, len: Ticks, labels: [&str; 3]) -> (Option<Ticks>, bool, bool) {
+    let parts = length_parts(len, sig);
+    let maxes =
+        [9_999.0, sig.numerator as f64 - 1.0, (Ticks::beat(sig.denominator).0 / Ticks::beat(16).0 - 1).max(0) as f64];
+    let mut vals = parts;
+    let (mut changed, mut began, mut ended) = (false, false, false);
+    for i in 0..3 {
+        let out = NumField::new(labels[i], parts[i] as f64, 0.0, maxes[i])
+            .default_value(if i == 0 { 4.0 } else { 0.0 })
+            .chars(if i == 0 { 4 } else { 2 })
+            .show(ui);
+        began |= out.began;
+        ended |= out.ended;
+        if let Some(v) = out.value {
+            vals[i] = v as i64;
+            changed = true;
+        }
+    }
+    let new = vals[0] * sig.bar_len().0 + vals[1] * Ticks::beat(sig.denominator).0 + vals[2] * Ticks::beat(16).0;
+    ((changed && new > 0).then_some(Ticks(new)), began, ended)
+}
+
 fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let p = nova.project().clone();
@@ -342,34 +396,16 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     }
     ui.add_space(theme::GRID);
     let sig = p.meter.signature_at(lb.start);
-    let parts = length_parts(lb.len, sig);
     let labels = [s::LOOP_LENGTH_BARS, s::LOOP_LENGTH_BEATS, s::LOOP_LENGTH_SIXTEENTHS];
-    let maxes =
-        [9_999.0, sig.numerator as f64 - 1.0, (Ticks::beat(sig.denominator).0 / Ticks::beat(16).0 - 1).max(0) as f64];
-    let mut vals = parts;
-    let mut changed = false;
-    for i in 0..3 {
-        let out = NumField::new(labels[i], parts[i] as f64, 0.0, maxes[i])
-            .default_value(if i == 0 { 4.0 } else { 0.0 })
-            .chars(if i == 0 { 4 } else { 2 })
-            .show(ui);
-        if out.began {
-            nova.history.begin_gesture(s::UNDO_LOOP);
-        }
-        if let Some(v) = out.value {
-            vals[i] = v as i64;
-            changed = true;
-        }
-        if out.ended {
-            nova.history.end_gesture();
-        }
+    let (new, began, ended) = length_fields(ui, sig, lb.len, labels);
+    if began {
+        nova.history.begin_gesture(s::UNDO_LOOP);
     }
-    if changed {
-        let len =
-            Ticks(vals[0] * sig.bar_len().0 + vals[1] * Ticks::beat(sig.denominator).0 + vals[2] * Ticks::beat(16).0);
-        if len > Ticks::ZERO {
-            nova.history.edit(s::UNDO_LOOP, |p| p.loop_brace = TickRange { start: lb.start, len });
-        }
+    if let Some(len) = new {
+        nova.history.edit(s::UNDO_LOOP, |p| p.loop_brace = TickRange { start: lb.start, len });
+    }
+    if ended {
+        nova.history.end_gesture();
     }
     separator(ui);
     if toggle(ui, p.punch_in, icon::ARROW_LINE_RIGHT, s::PUNCH_IN, th.rec, s::PUNCH_IN).clicked() {

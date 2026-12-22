@@ -214,6 +214,11 @@ impl Renderer {
         true
     }
 
+    /// What a node gave during the last chunk.
+    pub fn heard(&self, node: usize, tap: nova_core::mixer::Tap, to: impl FnOnce(&[f32], &[f32])) {
+        self.state.heard(node, tap, to);
+    }
+
     pub fn plan(&self) -> &RenderPlan {
         &self.plan
     }

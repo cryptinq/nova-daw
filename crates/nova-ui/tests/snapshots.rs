@@ -2981,3 +2981,43 @@ fn four_loop_passes_make_four_take_lanes_to_comp() {
     chord(&mut h, Modifiers::NONE, Key::ArrowLeft);
     assert!(h.query_by_label("Audition Take Lane of Take 1").is_none());
 }
+
+#[test]
+fn the_song_is_exported() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = arrangement_harness(1.0);
+    h.set_size(egui::vec2(1_900.0, 800.0));
+    h.run_steps(2);
+    click_on(&mut h, "File");
+    results.add(h.try_snapshot("file_menu"));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::None;
+    h.state_mut().act(nova_ui::keymap::Action::Export, 0.0);
+    h.run_steps(2);
+    click_on(&mut h, "Render as Loop");
+    assert_named(&h);
+    results.add(h.try_snapshot("export"));
+    let ask = h.state().export.ask.clone().unwrap();
+    assert_eq!(ask.range.len, h.state().project().content_end());
+    let dir = std::env::temp_dir().join(format!("nova-ui-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = h.state_mut();
+    n.export.settings.as_loop = false;
+    let source = nova_io::export::Source::Tracks(vec![n.project().tracks[0].id]);
+    nova_ui::export::start(n, nova_ui::export::Ask { source, ..ask }, dir.join("Song.wav"));
+    assert!(n.work.is_some());
+    let start = std::time::Instant::now();
+    while h.state().work.is_some() {
+        assert!(start.elapsed().as_secs() < 60);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step();
+    }
+    h.run_steps(2);
+    let done = h.state().export.done.clone().unwrap_or_else(|| panic!("{}", h.state().view.message));
+    assert!(done[0].path.exists() && done[0].lufs.is_finite());
+    results.add(h.try_snapshot("exported"));
+    click_on(&mut h, "Close");
+    assert!(h.state().export.done.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

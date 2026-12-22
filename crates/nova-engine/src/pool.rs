@@ -207,16 +207,24 @@ impl Default for Pool {
     }
 }
 
+struct Plain;
+
+impl HelperSetup for Plain {
+    fn start(&self) -> bool {
+        true
+    }
+    fn block(&self, work: &mut dyn FnMut()) {
+        work();
+    }
+}
+
 /// Helpers at normal priority, always used: for tests and measurements.
 pub fn eager(n: usize) -> Pool {
-    struct Plain;
-    impl HelperSetup for Plain {
-        fn start(&self) -> bool {
-            true
-        }
-        fn block(&self, work: &mut dyn FnMut()) {
-            work();
-        }
-    }
     Pool::with_threads(Arc::new(Plain), n, 0.0)
+}
+
+/// For work that is not heard: half of the cores stay free.
+pub fn background() -> Pool {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Pool::with_threads(Arc::new(Plain), (cores / 2).saturating_sub(1).min(7), WORTH_IT)
 }

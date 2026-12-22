@@ -186,6 +186,9 @@ pub struct Nova {
     pub device_view: crate::device_view::DeviceViewState,
     pub plugins: crate::plugins::PluginHost,
     pub media: crate::media::Media,
+    pub export: crate::export::Export,
+    /// What is being done apart: nothing else is, meanwhile.
+    pub work: Option<crate::work::Work>,
     pub audio: Box<dyn AudioPort>,
     pub status: Status,
     pub compiler: Compiler,
@@ -225,6 +228,8 @@ impl Nova {
             device_view: Default::default(),
             plugins: Default::default(),
             media: crate::media::Media::default(),
+            export: Default::default(),
+            work: None,
             audio,
             status: Status::default(),
             compiler: Compiler::default(),
@@ -375,6 +380,7 @@ impl Nova {
             Action::Open => crate::files::open_dialog(self),
             Action::Save => crate::files::save(self, false),
             Action::SaveAs => crate::files::save(self, true),
+            Action::Export => crate::export::ask(self),
             Action::ToggleClipView => {
                 self.clip_view.open = !self.clip_view.open;
                 self.view.focus = Context::Arrangement;
@@ -429,7 +435,8 @@ impl Nova {
         }
         let now = ctx.input(|i| i.time);
         crate::live::keyboard(self, &ctx);
-        for a in self.keymap.triggered(&ctx, self.view.focus) {
+        let actions = if self.work.is_none() { self.keymap.triggered(&ctx, self.view.focus) } else { Vec::new() };
+        for a in actions {
             if a == Action::FullScreen {
                 let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
@@ -498,6 +505,8 @@ impl Nova {
             settings::window(self, &ctx);
         }
         crate::slicing::window(self, &ctx);
+        crate::export::window(self, &ctx);
+        crate::work::window(self, &ctx);
         crate::live::update(self, &ctx);
         self.sync_plan();
         if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 {

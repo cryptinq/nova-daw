@@ -1193,3 +1193,71 @@ pub fn decoding(n: usize) -> String {
     format!("Analyzing {n} file(s)")
 }
 pub const SAVE_CHANGES: &str = "Save changes to the current project before closing it?";
+
+pub const FILE_MENU: &str = "File";
+pub const NEW_PROJECT: &str = "New";
+pub const OPEN_PROJECT: &str = "Open…";
+pub const SAVE_PROJECT: &str = "Save";
+pub const SAVE_PROJECT_AS: &str = "Save As…";
+pub const PROGRESS: &str = "Progress";
+pub const CANCELLED: &str = "Cancelled";
+pub const WORK_FAILED: &str = "This could not be done";
+
+pub const EXPORT_AUDIO: &str = "Export Audio…";
+pub const EXPORT: &str = "Export";
+pub const EXPORTING: &str = "Exporting";
+pub const EXPORTED: &str = "Exported";
+pub const RENDERED_TRACK: &str = "Rendered Track";
+pub const ALL_TRACKS: &str = "All Individual Tracks";
+pub const SELECTED_TRACKS: &str = "Selected Tracks Only";
+pub const RENDER_START: &str = "Render Start";
+pub const RENDER_LENGTH: &str = "Render Length";
+pub const RENDER_START_PARTS: [&str; 3] = ["Render Start Bar", "Render Start Beat", "Render Start Sixteenth"];
+pub const RENDER_LENGTH_PARTS: [&str; 3] = ["Render Length Bars", "Render Length Beats", "Render Length Sixteenths"];
+pub const SELECTION: &str = "Selection";
+pub const LOOP_BRACE: &str = "Loop Brace";
+pub const WHOLE_SONG: &str = "Whole Song";
+pub const INCLUDE_EFFECTS: &str = "Include Return and Main Effects";
+pub const INCLUDE_EFFECTS_TIP: &str = "Each track is rendered through the returns it sends to and the devices of Main";
+pub const RENDER_AS_LOOP: &str = "Render as Loop";
+pub const RENDER_AS_LOOP_TIP: &str = "What still sounds at the end is heard at the start";
+pub const CONVERT_TO_MONO: &str = "Convert to Mono";
+pub const NORMALIZE_EXPORT: &str = "Normalize";
+pub const EXPORT_RATE: &str = "Export Sample Rate";
+pub const EXPORT_DEPTH: &str = "Export Bit Depth";
+pub const FILE_TYPE: &str = "File Type";
+pub const DITHER: &str = "Dither";
+
+pub fn hertz(rate: u32) -> String {
+    format!("{rate} Hz")
+}
+
+pub fn format(f: nova_io::encode::Format) -> &'static str {
+    use nova_io::encode::Format;
+    match f {
+        Format::Wav => "WAV",
+        Format::Aiff => "AIFF",
+        Format::Flac => "FLAC",
+    }
+}
+
+pub fn dither(d: nova_io::encode::Dither) -> &'static str {
+    use nova_io::encode::Dither;
+    match d {
+        Dither::None => "No Dither",
+        Dither::Rectangular => "Rectangular",
+        Dither::Triangular => "Triangular",
+    }
+}
+
+pub fn lufs(v: f64) -> String {
+    if v.is_finite() { format!("{v:.1} LUFS") } else { "Silent".to_owned() }
+}
+
+pub fn true_peak(v: f64) -> String {
+    if v.is_finite() { format!("peak {v:.1} dBTP") } else { String::new() }
+}
+
+pub fn clipped(peak: &str) -> String {
+    format!("{peak}, clipped")
+}

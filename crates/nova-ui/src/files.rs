@@ -41,6 +41,7 @@ fn view_json(nova: &Nova) -> Value {
         },
         "windows": nova.plugins.positions.iter().map(|(d, at)| (d.0.to_string(), *at)).collect::<HashMap<_, _>>(),
         "follow": a.follow.on,
+        "export": nova.export.settings,
         "wave_zoom": a.wave_zoom,
         "grid": { "adaptive": a.grid.adaptive, "level": a.grid.level, "triplet": a.grid.triplet, "snap": a.grid.snap },
     })
@@ -106,6 +107,7 @@ fn apply_view(nova: &mut Nova, v: &Value) {
         let at = |v: &Value| Some((v[0].as_i64()? as i32, v[1].as_i64()? as i32));
         nova.plugins.positions = w.iter().filter_map(|(k, v)| Some((DeviceId(k.parse().ok()?), at(v)?))).collect();
     }
+    nova.export.settings = serde_json::from_value(v["export"].clone()).unwrap_or_default();
     nova.view.insert = Ticks(v["insert"].as_i64().unwrap_or(0));
 }
 
@@ -121,6 +123,7 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     nova.notes = Default::default();
     (nova.notes.pitch_lock, nova.notes.preview) = (pitch_lock, preview);
     nova.device_view = Default::default();
+    nova.export = Default::default();
     nova.plugins.close_project();
     nova.view.insert = Ticks::ZERO;
     nova.view.file = file;
