@@ -154,6 +154,8 @@ pub struct ArrangeState {
     drag: Option<Drag>,
     /// Lanes area of the last frame, for keyboard commands that need the visible width.
     lanes_rect: Rect,
+    /// Peaks as uploaded to the GPU, rebuilt when the media change.
+    gpu_upload: Option<Arc<crate::wave_gpu::Upload>>,
 }
 
 impl Default for ArrangeState {
@@ -168,6 +170,7 @@ impl Default for ArrangeState {
             grid: Grid::default(),
             clipboard: None,
             wave_zoom: 1.0,
+            gpu_upload: None,
             renaming: None,
             zoom_back: Vec::new(),
             drag: None,
@@ -553,7 +556,20 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
         }
     }
 
-    // Clips.
+    // Clips. With the GPU pipeline, bodies and waveforms are one paint callback, drawn below
+    // the names and fade lines.
+    let gpu = if crate::wave_gpu::enabled(ui.ctx()) {
+        let v = nova.media.version();
+        if nova.arrange.gpu_upload.as_ref().is_none_or(|u| u.version != v) {
+            nova.arrange.gpu_upload = Some(Arc::new(crate::wave_gpu::Upload::build(v, nova.media.all_peaks())));
+        }
+        nova.arrange.gpu_upload.clone()
+    } else {
+        None
+    };
+    let st = &nova.arrange;
+    let slot = painter.add(egui::Shape::Noop);
+    let mut instances = Vec::new();
     let hover = resp.hover_pos();
     let mut hovered_clip: Option<(PlacementId, Rect)> = None;
     for &(i, top, h) in &rws {
@@ -569,11 +585,20 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
             }
             let cr = Rect::from_min_max(pos2(x0, top + 1.0), pos2(x1.max(x0 + 2.0), top + h - 1.0));
             let selected = st.selection.has_clip(c.id);
-            draw_clip(nova, &painter, &project, c, cr, selected, h);
+            let gpu_out = gpu.as_deref().map(|u| (&mut instances, u, lanes));
+            draw_clip(nova, &painter, &project, c, cr, selected, h, gpu_out);
             if hover.is_some_and(|p| cr.contains(p)) {
                 hovered_clip = Some((c.id, cr));
             }
         }
+    }
+    if let Some(upload) = gpu
+        && !instances.is_empty()
+    {
+        let ppp = ui.ctx().pixels_per_point();
+        let cb =
+            crate::wave_gpu::WaveCallback { instances, canvas_px: [lanes.width() * ppp, lanes.height() * ppp], upload };
+        painter.set(slot, egui_wgpu::Callback::new_paint_callback(lanes, cb));
     }
     // Fade handles of the hovered clip.
     if let Some((id, cr)) = hovered_clip
@@ -631,6 +656,10 @@ fn fade_handles(st: &Xform, lanes: Rect, c: &Placement, cr: Rect) -> [(Pos2, (bo
     ]
 }
 
+/// Where a clip goes to the GPU: the instance list, the uploaded peaks, the callback rect.
+type GpuOut<'a> = (&'a mut Vec<crate::wave_gpu::Instance>, &'a crate::wave_gpu::Upload, Rect);
+
+#[allow(clippy::too_many_arguments)]
 fn draw_clip(
     nova: &Nova,
     painter: &egui::Painter,
@@ -639,13 +668,54 @@ fn draw_clip(
     cr: Rect,
     selected: bool,
     row_h: f32,
+    gpu: Option<GpuOut<'_>>,
 ) {
     let th = Theme::current(painter.ctx());
     let (title, body, wave) = clip_colors(&th, c.clip.color, c.clip.active, selected);
     let r = theme::RADIUS;
-    painter.rect_filled(cr, r, body);
     let title_rect = Rect::from_min_max(cr.min, pos2(cr.right(), (cr.top() + TITLE_HEIGHT).min(cr.bottom())));
-    painter.rect_filled(title_rect, egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, title);
+    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let st = &nova.arrange;
+    let rms_col = theme::mix(wave, Color32::WHITE, 0.25);
+    let ppp = painter.ctx().pixels_per_point();
+    let asset_info = project.assets.get(&asset);
+    // Source frames per point, from the tempo at the clip (unwarped audio plays in seconds).
+    let frames_per_px = asset_info
+        .map_or(1.0, |a| project.tempo.seconds_between(c.start, c.end()) * a.rate as f64 / cr.width().max(1.0) as f64);
+    let gain = 10f32.powf(c.clip.gain_db / 20.0) * st.wave_zoom;
+    let on_gpu = match gpu {
+        Some((list, upload, canvas)) => match (upload.index.get(&asset), asset_info) {
+            (Some(&source), Some(a)) => {
+                let folded = row_h <= FOLDED_HEIGHT;
+                list.push(crate::wave_gpu::Instance {
+                    rect: [
+                        (cr.left() - canvas.left()) * ppp,
+                        (cr.top() - canvas.top()) * ppp,
+                        (cr.right() - canvas.left()) * ppp,
+                        (cr.bottom() - canvas.top()) * ppp,
+                    ],
+                    start_sample: offset as f32,
+                    samples_per_px: (frames_per_px / ppp as f64) as f32,
+                    source,
+                    peak_color: crate::wave_gpu::pack(wave),
+                    rms_color: crate::wave_gpu::pack(rms_col),
+                    source_len: if folded { 0.0 } else { a.frames as f32 },
+                    title_color: crate::wave_gpu::pack(title),
+                    body_color: crate::wave_gpu::pack(body),
+                    title_h: title_rect.height() * ppp,
+                    radius: r as f32 * ppp,
+                    amp: gain,
+                });
+                true
+            }
+            _ => false,
+        },
+        None => false,
+    };
+    if !on_gpu {
+        painter.rect_filled(cr, r, body);
+        painter.rect_filled(title_rect, egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, title);
+    }
     let text_col = if c.clip.active { th.on_accent } else { th.lane };
     let galley_rect = title_rect.shrink2(vec2(theme::GRID, 0.0));
     painter.with_clip_rect(galley_rect.intersect(painter.clip_rect())).text(
@@ -659,7 +729,6 @@ fn draw_clip(
         return;
     }
     let band = Rect::from_min_max(pos2(cr.left(), title_rect.bottom()), cr.max);
-    let ClipContent::Audio { asset, offset } = c.clip.content;
     let Some(peaks) = nova.media.peaks(asset) else {
         let msg = match nova.media.error(asset) {
             Some(e) => e.to_owned(),
@@ -674,17 +743,31 @@ fn draw_clip(
         );
         return;
     };
-    let Some(asset_info) = project.assets.get(&asset) else { return };
-    // Source frames per point, from the tempo at the clip (unwarped audio plays in seconds).
-    let st = &nova.arrange;
-    let clip_secs = project.tempo.seconds_between(c.start, c.end());
-    let frames_per_px = clip_secs * asset_info.rate as f64 / cr.width().max(1.0) as f64;
-    let gain = 10f32.powf(c.clip.gain_db / 20.0) * st.wave_zoom;
     let vis = band.intersect(painter.clip_rect());
     if vis.width() <= 0.0 {
         return;
     }
-    let ppp = painter.ctx().pixels_per_point();
+    let pp = painter.with_clip_rect(vis);
+    if !on_gpu {
+        cpu_waveform(&pp, peaks, cr, band, vis, offset, frames_per_px, gain, wave, rms_col);
+    }
+    draw_fades(nova, &pp, c, cr, band);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_waveform(
+    pp: &egui::Painter,
+    peaks: &nova_engine::audio_data::Peaks,
+    cr: Rect,
+    band: Rect,
+    vis: Rect,
+    offset: i64,
+    frames_per_px: f64,
+    gain: f32,
+    wave: Color32,
+    rms_col: Color32,
+) {
+    let ppp = pp.ctx().pixels_per_point();
     let cols = (vis.width() * ppp).ceil() as usize;
     let level = ((frames_per_px / ppp as f64 / nova_engine::audio_data::PEAK_BASE as f64).max(1.0).log2().floor()
         as usize)
@@ -695,7 +778,6 @@ fn draw_clip(
     let half = band.height() / 2.0 - 1.0;
     let mut peak_mesh = egui::Mesh::default();
     let mut rms_mesh = egui::Mesh::default();
-    let rms_col = theme::mix(wave, Color32::WHITE, 0.25);
     for col in 0..cols {
         let x = vis.left() + col as f32 / ppp;
         let f0 = offset as f64 + (x - cr.left()) as f64 * frames_per_px;
@@ -720,10 +802,14 @@ fn draw_clip(
         let r = (rms * gain).min(1.0) * half;
         rms_mesh.add_colored_rect(Rect::from_min_max(pos2(x, mid - r), pos2(x + w, mid + r)), rms_col);
     }
-    let pp = painter.with_clip_rect(vis);
     pp.add(peak_mesh);
     pp.add(rms_mesh);
-    // Fades: shade outside the fade curve.
+}
+
+/// Fade curves over the waveform band.
+fn draw_fades(nova: &Nova, pp: &egui::Painter, c: &Placement, cr: Rect, band: Rect) {
+    let th = Theme::current(pp.ctx());
+    let st = &nova.arrange;
     let f = c.clip.fades;
     for (fade_in, len, curve) in [(true, f.fade_in, f.in_curve), (false, f.fade_out, f.out_curve)] {
         if len <= Ticks::ZERO {

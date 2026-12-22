@@ -213,6 +213,10 @@ fn test_files() -> Vec<std::path::PathBuf> {
 }
 
 fn arrangement_harness(scale: f32) -> Harness<'static, Nova> {
+    arrangement_harness_with(scale, true)
+}
+
+fn arrangement_harness_with(scale: f32, gpu: bool) -> Harness<'static, Nova> {
     let mut nova = Nova::new(Project::default(), Box::new(StepPort::new()));
     let files = test_files();
     nova_ui::commands::import_files(&mut nova, &files[..1], None, Ticks::ZERO);
@@ -228,14 +232,27 @@ fn arrangement_harness(scale: f32) -> Harness<'static, Nova> {
     nova.media.wait();
     nova.arrange.px_per_quarter = 60.0;
     nova.arrange.selection = nova_ui::arrange::Selection::Clips(vec![nova.project().tracks[1].clips[1].id]);
-    let mut h =
-        Harness::builder().with_size(egui::vec2(1280.0, 480.0)).with_pixels_per_point(scale).wgpu().build_ui_state(
+    let rs = egui_kittest::wgpu::create_render_state(
+        egui_kittest::wgpu::default_wgpu_setup(),
+        egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    if gpu {
+        assert!(nova_ui::wave_gpu::register(&rs));
+    }
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 480.0))
+        .with_pixels_per_point(scale)
+        .renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs))
+        .build_ui_state(
             |ui, nova: &mut Nova| {
                 let full = ui.ctx().content_rect();
                 ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| nova.ui(ui));
             },
             nova,
         );
+    if gpu {
+        nova_ui::wave_gpu::enable(&h.ctx);
+    }
     h.run_steps(3);
     h
 }
@@ -248,6 +265,10 @@ fn arrangement() {
         h.snapshot(format!("arrangement_x{scale}"));
         results.extend_harness(&mut h);
     }
+    // The CPU fallback, for adapters without storage buffers in fragment shaders.
+    let mut h = arrangement_harness_with(1.0, false);
+    h.snapshot("arrangement_cpu_x1");
+    results.extend_harness(&mut h);
 }
 
 #[test]

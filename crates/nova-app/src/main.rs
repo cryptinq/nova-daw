@@ -40,6 +40,14 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Nova",
         options,
-        Box::new(move |_cc| Ok(Box::new(App { nova: Nova::new(project, Box::new(audio)) }))),
+        Box::new(move |cc| {
+            // Clips and waveforms on the GPU when the adapter allows it, else on the CPU.
+            if let Some(rs) = &cc.wgpu_render_state
+                && nova_ui::wave_gpu::register(rs)
+            {
+                nova_ui::wave_gpu::enable(&cc.egui_ctx);
+            }
+            Ok(Box::new(App { nova: Nova::new(project, Box::new(audio)) }))
+        }),
     )
 }

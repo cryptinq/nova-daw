@@ -12,4 +12,5 @@ pub mod media;
 pub mod settings;
 pub mod strings;
 pub mod theme;
+pub mod wave_gpu;
 pub mod widgets;
