@@ -5,7 +5,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | Phase | Contenu | État |
 |---|---|---|
 | 0 | Socle et preuves de risque | fait |
-| 1 | Moteur, transport, rendu hors ligne | à faire |
+| 1 | Moteur, transport, rendu hors ligne | fait |
 | 2 | Arrangement et clips audio | à faire |
 | 3 | Mixer, routing, compensation de latence | à faire |
 | 4 | Plugins VST3 et VST2 | à faire |
@@ -56,6 +56,14 @@ Critères :
 - Rampe de tempo linéaire de 120 à 60 BPM entre 1.1.1 et 5.1.1 : 5.1.1 tombe à 11,0904 s, soit l'échantillon 532 337 (± 1).
 - Deux rendus du même projet sont identiques au bit près. Des blocs de 64, 128, 512 et 2 048 échantillons donnent le même résultat à 1e-6 près.
 - Changer de périphérique, de fréquence ou de taille de buffer pendant la lecture ne fait pas planter.
+
+État au 22/12/2026 :
+
+- Critères vérifiés par les tests de `nova-engine` (`offline::tests`) : clic de 5.1.1 à l'échantillon 384 000 ; rampe 120→60 BPM, 5.1.1 à 532 337 ± 1 ; deux rendus identiques au bit près ; blocs de 64, 128, 512 et 2 048 avec boucle et rampe, écart ≤ 1e-6.
+- `nova-cli audio-stress` : 16 réouvertures pendant la lecture (JACK et ALSA, 44,1 et 48 kHz, buffers de 128 à 1 024), sans plantage, la position est conservée.
+- Interface : barre de contrôle (tempo, tap, signature, métronome et son menu, position, lecture, stop, boucle, punch, vumètre de sortie, charge CPU), réglages audio, barre d'état avec la taille de bloc réelle, keymap (`Espace`, `Shift+Espace`, `Home`, `O`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+,`), historique avec gestes regroupés. Captures `egui_kittest` aux échelles 1 et 2 dans `crates/nova-ui/tests/snapshots`.
+- Le nom de client JACK et la taille de bloc restent imposés par `cpal` et PipeWire (`decisions/0003`) : la taille réelle est affichée, la liste des buffers n'apparaît que si le pilote en accepte plusieurs.
+- Reporté : décompte, enregistrement, entrée audio et compensation manuelle (phase 7) ; zone de scrub, marqueur d'insertion dans les pistes, signatures en cours de morceau, locators, suivi (phase 2) ; autres onglets des réglages avec les phases qui les remplissent.
 
 ## Phase 2 : arrangement et clips audio
 
