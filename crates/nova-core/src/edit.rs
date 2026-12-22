@@ -326,7 +326,7 @@ pub fn devices_at(p: &Project, home: Home) -> Option<&Vec<Arc<Device>>> {
     }
 }
 
-fn devices_at_mut(p: &mut Project, home: Home) -> Option<&mut Vec<Arc<Device>>> {
+pub(crate) fn devices_at_mut(p: &mut Project, home: Home) -> Option<&mut Vec<Arc<Device>>> {
     match home {
         Home::Track(t) => Some(&mut track_mut(p, t)?.chain),
         Home::Chain(c) => Some(&mut chain_mut(p, c)?.devices),
@@ -482,7 +482,7 @@ pub fn delete_devices(p: &mut Project, ids: &[DeviceId]) {
 
 /// Points the connections taken at a device to the track it is on now, and drops those whose
 /// device is gone.
-fn follow_devices(p: &mut Project) {
+pub(crate) fn follow_devices(p: &mut Project) {
     automation::follow(p);
     let at: Vec<(DeviceId, TrackId)> =
         p.all_tracks().flat_map(|t| t.devices().into_iter().map(|d| (d.id, t.id))).collect();

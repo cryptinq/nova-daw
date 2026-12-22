@@ -17,6 +17,7 @@ pub mod notes;
 pub mod plugin;
 pub mod project;
 pub mod rack;
+pub mod rack_edit;
 pub mod record;
 pub mod scale;
 pub mod time;

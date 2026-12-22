@@ -598,6 +598,7 @@ pub const CHAIN_VOLUME: &str = "Chain Volume";
 pub const CHAIN_PAN: &str = "Chain Pan";
 pub const CHAIN_SELECTOR: &str = "Chain Selector";
 pub const CHAIN_ACTIVATOR: &str = "Chain Activator";
+pub const ROLE_RACK: &str = "Rack";
 pub const ROLE_AUDIO: &str = "Audio Effect";
 pub const ROLE_MIDI: &str = "MIDI Effect";
 pub const ROLE_INSTRUMENT: &str = "Instrument";
@@ -690,6 +691,88 @@ pub fn eq_handle(n: usize) -> String {
 
 pub fn eq_edit(channel: &str) -> String {
     format!("Edit {channel}")
+}
+
+pub const CHAIN: &str = "Chain";
+pub const CHAIN_SOLO: &str = "Chain Solo";
+pub const CREATE_CHAIN: &str = "Create Chain";
+pub const DELETE_CHAIN: &str = "Delete Chain";
+pub const DUPLICATE_CHAIN: &str = "Duplicate Chain";
+pub const MOVE_CHAIN: &str = "Move Chain";
+pub const PASTE_CHAIN: &str = "Paste Chain";
+pub const NO_CHAIN: &str = "Drop devices here to create a chain";
+pub const SHOW_DEVICES: &str = "Show or hide the devices";
+pub const SHOW_CHAINS: &str = "Show or hide the chain list";
+pub const SHOW_MACROS: &str = "Show or hide the macro controls";
+pub const SHOW_VARIATIONS: &str = "Show or hide the macro variations";
+pub const MAP: &str = "Map";
+pub const MAP_TIP: &str = "Pick a parameter of the rack, then the macro that moves it";
+pub const MAP_TO: &str = "Map to Macro";
+pub const UNMAP: &str = "Unmap from Macro";
+pub const MAP_MIN: &str = "Minimum";
+pub const MAP_MAX: &str = "Maximum";
+pub const NO_MAPS: &str = "Pick a parameter of the rack, then click a macro";
+pub const RANDOMIZE_MACROS: &str = "Randomize Macros";
+pub const MORE_MACROS: &str = "Show one more macro";
+pub const FEWER_MACROS: &str = "Show one macro less";
+pub const NO_RANDOM: &str = "Exclude from Randomization";
+pub const NO_VARIATION: &str = "Exclude from Variations";
+pub const NEW_VARIATION: &str = "New Variation";
+pub const OVERWRITE_VARIATION: &str = "Overwrite Variation";
+pub const DELETE_VARIATION: &str = "Delete Variation";
+pub const UNDO_RECALL: &str = "Launch Variation";
+pub const UNDO_MACRO: &str = "Change Macro";
+pub const UNDO_MAP: &str = "Change Macro Mapping";
+pub const UNDO_COLOR: &str = "Change Color";
+pub const UNDO_RENAME: &str = "Rename";
+pub const UNDO_ZONE: &str = "Change Zone";
+pub const UNDO_SELECTOR: &str = "Change Chain Selector";
+pub const ZONE_KEY: &str = "Key";
+pub const ZONE_VEL: &str = "Vel";
+pub const ZONE_CHAIN: &str = "Chain";
+pub const KEY_ZONES: &str = "Show the key zones";
+pub const VELOCITY_ZONES: &str = "Show the velocity zones";
+pub const CHAIN_ZONES: &str = "Show the chain select zones";
+pub const KEY_ZONE: &str = "Key Zone";
+pub const VELOCITY_ZONE: &str = "Velocity Zone";
+pub const CHAIN_ZONE: &str = "Chain Select Zone";
+pub const AUTO: &str = "Auto";
+pub const AUTO_SELECT: &str = "Auto Select";
+pub const AUTO_SELECT_TIP: &str = "Show the chain that sounds";
+pub const SPREAD_EQUALLY: &str = "Distribute Ranges Equally";
+pub const SPREAD_ONE: &str = "Distribute as Single Values";
+pub const GROUP_DEVICES: &str = "Group";
+pub const GROUP_TO_DRUM_RACK: &str = "Group to Drum Rack";
+pub const UNGROUP_DEVICES: &str = "Ungroup";
+pub const DEVICE_REFUSED: &str = "This device cannot go there";
+
+/// A place where something goes.
+pub fn to(what: &str, place: &str) -> String {
+    format!("{what} to {place}")
+}
+
+pub fn chain(name: &str) -> String {
+    format!("Chain {name}")
+}
+
+pub fn variation(n: usize) -> String {
+    format!("Variation {n}")
+}
+
+pub fn recall(name: &str) -> String {
+    format!("Launch {name}")
+}
+
+pub fn macro_label(n: usize, name: &str) -> String {
+    if name == macro_number(n) { name.to_owned() } else { format!("Macro {n}: {name}") }
+}
+
+pub fn map_macro(n: usize) -> String {
+    format!("Map to Macro {n}")
+}
+
+pub fn map_parameter(name: &str) -> String {
+    format!("Pick {name}")
 }
 
 pub fn macro_number(n: usize) -> String {

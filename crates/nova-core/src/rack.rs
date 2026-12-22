@@ -27,6 +27,8 @@ pub const PAN: u32 = 1;
 pub const SEND: u32 = 2;
 pub const MAX_RETURNS: usize = 6;
 pub const MAX_CHAINS: usize = 128;
+/// Note of the lowest pad shown: C1.
+pub const FIRST_PAD: u8 = 36;
 pub const CHOKE_GROUPS: u8 = 16;
 /// Top of the sends of drum chains.
 pub const MAX_SEND_DB: f32 = 0.0;

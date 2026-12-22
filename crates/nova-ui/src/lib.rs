@@ -24,6 +24,7 @@ pub mod note_editor;
 pub mod note_tools;
 pub mod params;
 pub mod plugins;
+pub mod rack_view;
 pub mod record;
 pub mod sample_editor;
 pub mod settings;

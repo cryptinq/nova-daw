@@ -554,6 +554,7 @@ pub fn menu_items(nova: &mut Nova, ui: &mut Ui, track: TrackId, id: ParamId) {
         delete(nova, track, id);
         done = true;
     }
+    crate::rack_view::map_items(nova, ui, id);
     if done {
         ui.close();
     }

@@ -811,5 +811,6 @@ pub fn cell(
     if !spec.fixed {
         automation::mark(nova, ui, &response, track, which);
         response.context_menu(|ui| automation::menu_items(nova, ui, track, which));
+        crate::rack_view::pick(nova, ui, r, which, name);
     }
 }

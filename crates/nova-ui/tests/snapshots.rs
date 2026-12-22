@@ -1159,6 +1159,152 @@ fn native_midi_effects() {
     }
 }
 
+/// An audio rack of two chains: a delay and an equalizer, then a filter.
+fn rack_harness() -> (Harness<'static, Nova>, nova_core::arrangement::DeviceId) {
+    use nova_core::native::Model;
+    let mut h = native_harness(1.0, &[Model::Delay, Model::Utility]);
+    h.set_size(egui::vec2(2_200.0, 760.0));
+    let n = h.state_mut();
+    let ids: Vec<_> = n.project().tracks[0].chain.iter().map(|d| d.id).collect();
+    n.device_view.selected = ids;
+    n.view.focus = nova_ui::keymap::Context::Device;
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::G);
+    h.run_steps(3);
+    let rack = h.state().project().tracks[0].chain[0].id;
+    assert_eq!(h.state().project().tracks[0].chain.len(), 1);
+    (h, rack)
+}
+
+fn the_rack<'a>(h: &'a Harness<'static, Nova>, id: nova_core::arrangement::DeviceId) -> &'a nova_core::rack::Rack {
+    nova_core::edit::find_device(h.state().project(), id).unwrap().1.rack().unwrap()
+}
+
+fn click_on(h: &mut Harness<'static, Nova>, name: &str) {
+    h.get_by_label(name).click();
+    h.run_steps(2);
+}
+
+/// By its name: the rest of its row is the mixer.
+fn click_chain(h: &mut Harness<'static, Nova>, name: &str) {
+    let at = h.get_by_label(name).rect().left_center() + egui::vec2(40.0, 0.0);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.drop_at(at);
+    h.run_steps(4);
+}
+
+#[test]
+fn a_rack_groups_devices_and_its_macros_move_them() {
+    use nova_core::native::{Model, delay};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, rack) = rack_harness();
+    click_on(&mut h, "Create Chain of Audio Effect Rack");
+    assert_eq!(the_rack(&h, rack).chains.len(), 2);
+    // The new chain is shown and selected: devices go there.
+    nova_ui::device_view::add_native(h.state_mut(), Model::Filter);
+    h.run_steps(2);
+    assert_eq!(the_rack(&h, rack).chains[1].devices.len(), 1);
+    click_chain(&mut h, "Chain Delay");
+    // The feedback of the delay on the first macro.
+    click_on(&mut h, "Map of Audio Effect Rack");
+    click_on(&mut h, "Pick Feedback");
+    click_on(&mut h, "Map to Macro 1");
+    let r = the_rack(&h, rack);
+    let device = r.chains[0].devices[0].id;
+    let which = nova_core::automation::ParamId::Device(device, delay::FEEDBACK as u32);
+    assert_eq!((r.maps.len(), r.maps[0].target), (1, which));
+    // The macro takes the place of the feedback: 50 % of a range that ends at 95 %.
+    assert!((r.macros[0].value - 0.5 / 0.95).abs() < 1e-9);
+    results.add(h.try_snapshot("rack_mapping"));
+    click_on(&mut h, "Map of Audio Effect Rack");
+    let at = h.get_by_label("Macro 1: Feedback").rect().center();
+    h.hover_at(at);
+    h.run_steps(1);
+    h.drag_at(at);
+    h.run_steps(1);
+    h.hover_at(at + egui::vec2(30.0, 0.0));
+    h.run_steps(1);
+    h.drop_at(at + egui::vec2(30.0, 0.0));
+    h.run_steps(2);
+    let r = the_rack(&h, rack);
+    let v = r.macros[0].value;
+    assert!(v > 0.6 && r.chains[0].devices[0].native().unwrap().value(delay::FEEDBACK as u32) == Some(v), "{v}");
+    assert_eq!(h.state().history.undo_label(), Some("Change Macro"));
+    // A variation brings it back.
+    click_on(&mut h, "Show or hide the macro variations of Audio Effect Rack");
+    click_on(&mut h, "New Variation");
+    let n = h.state_mut();
+    nova_ui::device_view::set_parameters(n, rack, &[(0, 0.1)]);
+    h.run_steps(2);
+    results.add(h.try_snapshot("rack"));
+    assert_named(&h);
+    click_on(&mut h, "Launch Variation 1");
+    assert_eq!(the_rack(&h, rack).macros[0].value, v);
+    // Two chains stay together; one can leave.
+    h.state_mut().device_view.selected = vec![rack];
+    let n = h.state_mut();
+    n.view.focus = nova_ui::keymap::Context::Device;
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G);
+    h.run_steps(2);
+    assert_eq!(h.state().project().tracks[0].chain.len(), 1);
+    click_chain(&mut h, "Chain Filter");
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!(the_rack(&h, rack).chains.len(), 1);
+    h.state_mut().device_view.selected = vec![rack];
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::G);
+    h.run_steps(2);
+    assert_eq!(h.state().project().tracks[0].chain.len(), 2);
+}
+
+#[test]
+fn chains_have_zones_and_are_dragged() {
+    use nova_core::native::Model;
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, rack) = rack_harness();
+    click_on(&mut h, "Create Chain of Audio Effect Rack");
+    nova_ui::device_view::add_native(h.state_mut(), Model::Filter);
+    h.run_steps(2);
+    let drag = |h: &mut Harness<'static, Nova>, from: egui::Pos2, to: egui::Pos2| {
+        h.hover_at(from);
+        h.run_steps(1);
+        h.drag_at(from);
+        h.run_steps(1);
+        h.hover_at(from + (to - from) / 2.0);
+        h.run_steps(1);
+        h.hover_at(to);
+        h.run_steps(1);
+        h.drop_at(to);
+        h.run_steps(2);
+    };
+    // The first chain below the second.
+    let (a, b) = (h.get_by_label("Chain Delay").rect(), h.get_by_label("Chain Filter").rect());
+    let at = |r: egui::Rect| r.left_center() + egui::vec2(40.0, 0.0);
+    drag(&mut h, at(a), at(b) + egui::vec2(0.0, 8.0));
+    let first = |h: &Harness<'static, Nova>| the_rack(h, rack).chains[0].devices[0].native().unwrap().model;
+    assert_eq!(first(&h), Model::Filter);
+    click_on(&mut h, "Show the chain select zones of Audio Effect Rack");
+    let zone = h.get_by_label("Chain Select Zone of Filter").rect();
+    // Its high end, from 0 to 64.
+    let x = |v: f32| zone.left() + zone.width() * v / 128.0;
+    drag(&mut h, egui::pos2(x(1.0) + 1.0, zone.bottom() - 2.0), egui::pos2(x(65.0) + 1.0, zone.bottom() - 2.0));
+    let z = the_rack(&h, rack).chains[0].select;
+    assert_eq!((z.lo, z.hi), (0, 64));
+    drag(&mut h, egui::pos2(x(65.0) - 1.0, zone.top() + 2.0), egui::pos2(x(45.0) - 1.0, zone.top() + 2.0));
+    assert_eq!(the_rack(&h, rack).chains[0].select.fade_hi, 20);
+    assert_eq!(h.state().history.undo_label(), Some("Change Zone"));
+    let ruler = h.get_by_label("Chain Selector").rect();
+    drag(&mut h, egui::pos2(x(2.0), ruler.center().y), egui::pos2(x(32.5), ruler.center().y));
+    assert_eq!((the_rack(&h, rack).selector * 127.0).round(), 32.0);
+    results.add(h.try_snapshot("rack_zones"));
+    // A device onto the other chain.
+    click_chain(&mut h, "Chain Delay");
+    let from = h.get_by_label("Utility").rect().center();
+    let to = at(h.get_by_label("Chain Filter").rect());
+    drag(&mut h, from, to);
+    assert_eq!(the_rack(&h, rack).chains.iter().map(|c| c.devices.len()).collect::<Vec<_>>(), [2, 1]);
+}
+
 #[test]
 fn the_eq_is_shaped_with_its_handles() {
     use nova_core::native::{Model, eq};

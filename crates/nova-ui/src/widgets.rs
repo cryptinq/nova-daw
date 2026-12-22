@@ -567,6 +567,31 @@ pub fn vertical_meter(ui: &Ui, rect: egui::Rect, m: &MeterView, clips: bool) {
 }
 
 /// A button that opens a menu; its text is cut to the width.
+/// The colours of tracks, clips and chains. Returns the one chosen.
+pub fn color_grid(ui: &mut Ui, now: Option<u8>) -> Option<u8> {
+    let th = Theme::current(ui.ctx());
+    let mut chosen = None;
+    egui::Grid::new("colors").spacing(vec2(theme::GRID, theme::GRID)).show(ui, |ui| {
+        for i in 0..nova_core::arrangement::COLORS {
+            let (r, resp) = ui.allocate_exact_size(egui::Vec2::splat(4.0 * theme::GRID), Sense::click());
+            resp.widget_info(|| {
+                WidgetInfo::selected(Role::Button, true, now == Some(i), crate::strings::color_name(i))
+            });
+            ui.painter().rect_filled(r, theme::RADIUS, theme::track_color(i));
+            if resp.hovered() || now == Some(i) {
+                ui.painter().rect_stroke(r, theme::RADIUS, Stroke::new(1.0, th.text), StrokeKind::Inside);
+            }
+            if resp.clicked() {
+                chosen = Some(i);
+            }
+            if i % 8 == 7 {
+                ui.end_row();
+            }
+        }
+    });
+    chosen
+}
+
 pub fn menu_button(ui: &mut Ui, text: &str, name: &str, width: f32, menu: impl FnOnce(&mut Ui)) {
     let label = egui::RichText::new(text).font(theme::body(theme::SIZE_SMALL));
     let size = vec2(width, theme::CONTROL_HEIGHT - theme::GRID);
