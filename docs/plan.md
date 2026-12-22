@@ -1,0 +1,170 @@
+# Plan
+
+Mets ce tableau à jour à la fin de chaque session : état, dernier commit, reste à faire.
+
+| Phase | Contenu | État |
+|---|---|---|
+| 0 | Socle et preuves de risque | à faire |
+| 1 | Moteur, transport, rendu hors ligne | à faire |
+| 2 | Arrangement et clips audio | à faire |
+| 3 | Mixer, routing, compensation de latence | à faire |
+| 4 | Plugins VST3 et VST2 | à faire |
+| 5 | MIDI | à faire |
+| 6 | Automation | à faire |
+| 7 | Enregistrement et comping | à faire |
+| 8 | Warp | à faire |
+| 9 | Devices natifs et racks | à faire |
+| 10 | Navigateur, projets, export | à faire |
+| 11 | Finitions et distribution | à faire |
+
+Une phase est finie quand tous ses critères sont vérifiés par un test automatique, sauf mention « à la main ».
+
+## Phase 0 : socle et preuves de risque
+
+À lire : `architecture.md`, `design-ui.md`.
+
+À livrer : le workspace, `cargo xtask`, la CI (compilation et tests sous Ubuntu, macOS et Windows, bancs de plugins et captures sous Ubuntu), et trois prototypes jetables dans `spikes/`. Chacun se conclut par une note dans `docs/decisions/`.
+
+1. `spikes/plugins` : scan dans un processus séparé, chargement, traitement, ouverture d'un éditeur pendant que le son tourne.
+2. `spikes/canvas` : 50 pistes × 60 clips avec formes d'onde, zoom et défilement au trackpad, PNG généré sans écran.
+3. `spikes/audio` : entrée vers sortie en temps réel, latence aller-retour mesurée.
+
+Critères :
+
+- Sous Ubuntu, au moins 41 des 43 classes VST3 de référence et 39 des 39 VST2 passent (voir « Banc d'essai » dans `architecture.md`).
+- Le prototype de canevas tient le budget d'image de `architecture.md`.
+- Dix minutes de lecture à 128 échantillons sans coupure, à la main sur ma machine.
+
+## Phase 1 : moteur, transport, rendu hors ligne
+
+À lire : `spec/01`, `spec/02`.
+
+À livrer : callback audio, plan de rendu, carte de tempo, transport complet, métronome, vumètres, barre de contrôle, réglages audio, `trame-cli render`.
+
+Critères :
+
+- 120 BPM, 4/4, 48 kHz : une impulsion placée en 5.1.1 sort à l'échantillon 384 000 exactement.
+- Rampe de tempo linéaire de 120 à 60 BPM entre 1.1.1 et 5.1.1 : 5.1.1 tombe à 11,0904 s, soit l'échantillon 532 337 (± 1).
+- Deux rendus du même projet sont identiques au bit près. Des blocs de 64, 128, 512 et 2 048 échantillons donnent le même résultat à 1e-6 près.
+- Changer de périphérique, de fréquence ou de taille de buffer pendant la lecture ne fait pas planter.
+
+## Phase 2 : arrangement et clips audio
+
+À lire : `spec/01`, `spec/03`, `spec/04` (sections 1 à 3), `spec/12`.
+
+À livrer : pistes, import, formes d'onde, toutes les opérations d'édition de l'arrangement, fondus, historique, sauvegarde et chargement. Warp désactivé et mode Re-Pitch seulement.
+
+Critères :
+
+- Clip non warpé à la fréquence du projet, fader à 0 dB : le rendu est identique à la source (erreur sous −140 dBFS).
+- Couper un clip en 100 morceaux sans fondus ne change pas le rendu.
+- Tests par propriétés : après une suite aléatoire d'éditions, aucun chevauchement dans une lane, N annulations rendent le document initial, N rétablissements rendent le document final.
+- Sauver, recharger, sauver : les deux fichiers sont identiques.
+- Budget d'image tenu pendant un zoom continu.
+
+## Phase 3 : mixer, routing, compensation de latence
+
+À lire : `spec/07`.
+
+À livrer : mixer, sends et returns, groupes, solo, arm, choix d'entrée et de sortie, points de prise Pre FX, Post FX et Post Mixer, parallélisme par piste, compensation de latence.
+
+Critères :
+
+- Deux pistes identiques, l'une en polarité inversée et passant par un device de test qui retarde de 480 échantillons et déclare cette latence : la somme est sous −120 dBFS. Même résultat à travers un return et un groupe. Le signal d'un side-chain arrive aligné à l'échantillon près.
+- Les règles de solo, de send pré et post et de sommation mono sont couvertes par des tests.
+- Un cycle de routing est refusé dans l'interface, jamais découvert par le moteur.
+
+## Phase 4 : plugins VST3 et VST2
+
+À lire : `spec/08` (sections 1 et 2), `spec/09`.
+
+À livrer : scan, Vue Device, fenêtres de plugins, paramètres, états, presets `.vstpreset`, side-chain, sorties multiples, plugin manquant.
+
+Critères :
+
+- `trame-cli plugins --smoke` charge tous les plugins de référence, traite l'audio sans NaN et restaure l'état. Les exceptions sont listées avec leur cause.
+- Un plugin qui plante pendant le scan est mis de côté sans toucher l'application.
+- Ouvrir et fermer 100 fois un éditeur pendant la lecture ne coupe pas le son (à la main sur macOS et Windows).
+- Un projet avec dix plugins se recharge à l'identique : rendu sous −120 dBFS d'écart pour les plugins déterministes.
+
+## Phase 5 : MIDI
+
+À lire : `spec/05`, `spec/10` (section 3).
+
+À livrer : clips MIDI, éditeur de notes, lanes de vélocité et de probabilité, entrées et sorties MIDI, enregistrement, clavier d'ordinateur, import et export `.mid`.
+
+Critères :
+
+- Un instrument de test qui émet une impulsion par note prouve que chaque note tombe à l'échantillon près, y compris au passage de boucle.
+- Aucune note bloquée après un stop, un saut, une suppression ou une désactivation.
+- Un clip de 10 000 notes reste fluide.
+- Importer puis exporter un `.mid` conserve notes, vélocités, tempo et signatures.
+
+## Phase 6 : automation
+
+À lire : `spec/06`.
+
+À livrer : lanes, édition d'enveloppes, mode Dessin, formes, enregistrement, suspension et réactivation, enveloppes de clip.
+
+Critères :
+
+- Une rampe de volume correspond à la courbe théorique à 0,01 dB près.
+- Déplacer un clip emporte son automation, sauf si les enveloppes sont verrouillées.
+- Bouger un paramètre automatisé suspend son automation, la réactivation la rétablit.
+- L'automation d'un paramètre VST3 est envoyée avec son décalage dans le bloc.
+
+## Phase 7 : enregistrement et comping
+
+À lire : `spec/10`.
+
+À livrer : enregistrement audio, décompte, punch, boucle, monitoring, Capture MIDI, take lanes et comping.
+
+Critères :
+
+- Avec un périphérique simulé qui renvoie la sortie sur l'entrée en déclarant ses latences, une impulsion enregistrée retombe à l'échantillon près sur l'originale.
+- Quatre passes en boucle créent quatre take lanes.
+- Tuer l'application pendant un enregistrement ne perd pas plus d'une seconde de son.
+
+## Phase 8 : warp
+
+À lire : `spec/04`.
+
+À livrer : détection des transitoires et du tempo, auto-warp, marqueurs, les six modes, quantification audio, tempo maître.
+
+Critères, avec une boucle à 120 BPM jouée à 90 BPM sauf pour le dernier :
+
+- Beats, Preserve Transients : chaque transitoire à 1 ms près de sa position théorique.
+- Re-Pitch : la hauteur baisse de 498 cents.
+- Complex : hauteur exacte à 1 cent près sans transposition, à 10 cents près avec.
+- Après une automation de tempo, le clip est encore calé à 1 ms près.
+- Auto-warp sur 50 boucles synthétiques de 70 à 170 BPM : tempo trouvé à 0,1 BPM près dans 90 % des cas.
+
+## Phase 9 : devices natifs et racks
+
+À lire : `spec/08`.
+
+À livrer : devices de priorité 1, racks, macros, Drum Rack, découpe d'un clip en tranches. La priorité 2 vient seulement si je la demande.
+
+Critères :
+
+- Réponse mesurée de l'EQ à 0,1 dB de la théorie. Courbe statique du compresseur à 0,2 dB près.
+- Zones de touches, de vélocité et de chaînes, choke groups et macros couverts par des tests.
+- Aucun paramètre ne produit de clic audible quand on le balaie (spectre vérifié sur une sinusoïde).
+
+## Phase 10 : navigateur, projets, export
+
+À lire : `spec/11`.
+
+À livrer : navigateur et index, dossiers de projet, fichiers manquants, modèles, freeze, bounce, export.
+
+Critères :
+
+- Recherche sous 50 ms sur un index de 50 000 fichiers.
+- « Collect All and Save » puis déplacement du dossier : aucun fichier manquant à l'ouverture.
+- Geler puis dégeler rend le document initial. Aplatir donne un rendu sous −120 dBFS d'écart.
+- L'export et la lecture enregistrée sont identiques, hors dither.
+
+## Phase 11 : finitions et distribution
+
+À livrer : thème clair, mappage MIDI et clavier, MIDI Tools, grooves, édition de pistes liées, réglages complets, accessibilité, installeurs (`cargo-packager` : dmg signé, installeur Windows, AppImage et deb), une heure de lecture sans coupure sur un gros projet.
+
