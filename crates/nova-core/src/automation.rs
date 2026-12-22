@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::arrangement::{DeviceId, Track, TrackId, TrackKind};
+use crate::arrangement::{DeviceId, DeviceKind, Track, TrackId, TrackKind};
 use crate::mixer::{MAX_SEND_DB, MAX_VOLUME_DB, Pan, level_at, level_pos};
 use crate::project::{Project, TickRange};
+use crate::rack::{self, Item};
 use crate::time::{TempoPoint, Ticks};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -31,6 +32,16 @@ pub enum ParamId {
 }
 
 impl ParamId {
+    /// The same parameter of the copy of a device.
+    pub fn renamed(self, copies: &BTreeMap<DeviceId, DeviceId>) -> ParamId {
+        let new = |d: DeviceId| copies.get(&d).copied().unwrap_or(d);
+        match self {
+            ParamId::Device(d, k) => ParamId::Device(new(d), k),
+            ParamId::DeviceOn(d) => ParamId::DeviceOn(new(d)),
+            id => id,
+        }
+    }
+
     pub fn device(self) -> Option<DeviceId> {
         match self {
             ParamId::DeviceOn(d) | ParamId::Device(d, _) => Some(d),
@@ -458,7 +469,6 @@ pub(crate) mod pairs {
 pub fn value(t: &Track, id: ParamId) -> Option<f64> {
     let pan = |x: f32| (x as f64 + 1.0) / 2.0;
     let switch = |on: bool| if on { 1.0 } else { 0.0 };
-    let device = |d: DeviceId| t.chain.iter().find(|x| x.id == d);
     match (id, t.mixer.pan) {
         (ParamId::Volume, _) => Some(level_pos(t.mixer.volume_db, MAX_VOLUME_DB)),
         (ParamId::Pan, Pan::Stereo(x)) => Some(pan(x)),
@@ -470,8 +480,8 @@ pub fn value(t: &Track, id: ParamId) -> Option<f64> {
             None => matches!(t.kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Group).then_some(0.0),
         },
         (ParamId::TrackOn, _) => (t.kind != TrackKind::Main).then(|| switch(t.active)),
-        (ParamId::DeviceOn(d), _) => Some(switch(device(d)?.on)),
-        (ParamId::Device(d, k), _) => device(d)?.plugin()?.now.values.get(&k).copied(),
+        (ParamId::DeviceOn(d), _) => Some(switch(t.item(d)?.on())),
+        (ParamId::Device(d, k), _) => t.item(d)?.value(k),
         _ => None,
     }
 }
@@ -479,11 +489,6 @@ pub fn value(t: &Track, id: ParamId) -> Option<f64> {
 /// Puts a parameter somewhere, by hand. `None` takes back what the document knew.
 pub fn set_value(t: &mut Track, id: ParamId, v: Option<f64>) {
     let pan = |v: f64| (v * 2.0 - 1.0) as f32;
-    let device = |t: &mut Track, d: DeviceId, f: &dyn Fn(&mut crate::arrangement::Device)| {
-        if let Some(d) = t.chain.iter_mut().find(|x| x.id == d) {
-            f(Arc::make_mut(d));
-        }
-    };
     match (id, v) {
         (ParamId::Volume, Some(v)) => t.mixer.volume_db = level_at(v, MAX_VOLUME_DB),
         (ParamId::Pan, Some(v)) => {
@@ -502,15 +507,20 @@ pub fn set_value(t: &mut Track, id: ParamId, v: Option<f64>) {
             }
         }
         (ParamId::TrackOn, Some(v)) => t.active = v >= 0.5,
-        (ParamId::DeviceOn(d), Some(v)) => device(t, d, &|d| d.on = v >= 0.5),
-        (ParamId::Device(d, k), v) => device(t, d, &|d| {
-            if let Some(p) = d.plugin_mut() {
-                match v {
-                    Some(v) => p.now.values.insert(k, v),
-                    None => p.now.values.remove(&k),
-                };
+        (ParamId::DeviceOn(d), Some(v)) => {
+            if let Some(d) = rack::device_mut(&mut t.chain, d) {
+                d.on = v >= 0.5;
+            } else if let Some(c) = rack::chain_mut(&mut t.chain, d) {
+                c.on = v >= 0.5;
             }
-        }),
+        }
+        (ParamId::Device(d, k), v) => {
+            if let Some(d) = rack::device_mut(&mut t.chain, d) {
+                d.set_value(k, v);
+            } else if let (Some(c), Some(v)) = (rack::chain_mut(&mut t.chain, d), v) {
+                c.set_value(k, v);
+            }
+        }
         _ => {}
     }
 }
@@ -537,9 +547,19 @@ fn restore(to: &mut Track, from: &Track, id: ParamId) {
 fn known(t: &Track) -> Vec<ParamId> {
     let mut v = vec![ParamId::Volume, ParamId::Pan, ParamId::PanLeft, ParamId::PanRight, ParamId::TrackOn];
     v.extend(t.mixer.sends.keys().map(|r| ParamId::Send(*r)));
-    for d in &t.chain {
-        v.push(ParamId::DeviceOn(d.id));
-        v.extend(d.plugin().into_iter().flat_map(|p| p.now.values.keys()).map(|k| ParamId::Device(d.id, *k)));
+    for i in rack::items(&t.chain) {
+        let id = i.id();
+        v.push(ParamId::DeviceOn(id));
+        let params: Vec<u32> = match i {
+            Item::Device(d) => match &d.kind {
+                DeviceKind::Plugin(p) => p.now.values.keys().copied().collect(),
+                DeviceKind::Native(n) => (0..n.model.specs().len() as u32).collect(),
+                DeviceKind::Rack(_) => (0..=rack::SELECTOR).collect(),
+                DeviceKind::Probe(_) => Vec::new(),
+            },
+            Item::Chain(c) => (0..rack::SEND + c.sends.len() as u32).collect(),
+        };
+        v.extend(params.into_iter().map(|k| ParamId::Device(id, k)));
     }
     v
 }
@@ -584,6 +604,7 @@ pub fn heard(p: &Project, t: Ticks, held: &[Move]) -> Project {
         let mut now = track.heard(t);
         mine.iter().for_each(|m| set_value(&mut now, m.param, Some(m.value)));
         *track = Arc::new(now);
+        rack::settle(track);
     }
     out.tempo.bpm = p.tempo.bpm_at(t);
     if let Some(m) = held.iter().find(|m| m.param == ParamId::Tempo) {
@@ -788,7 +809,8 @@ pub fn copy(t: &Track, r: TickRange) -> Lanes {
 /// Whether a track has the control.
 fn has(t: &Track, id: ParamId) -> bool {
     match id {
-        ParamId::Device(d, _) => t.chain.iter().any(|x| x.id == d && x.plugin().is_some()),
+        // The document does not know all the parameters of a plug-in.
+        ParamId::Device(d, _) if t.item(d).and_then(Item::device).is_some_and(|d| d.plugin().is_some()) => true,
         _ => value(t, id).is_some(),
     }
 }
@@ -831,12 +853,12 @@ pub fn for_all(p: &mut Project, f: impl Fn(&mut Envelope)) {
 pub fn follow(p: &mut Project) {
     let mut lost: Vec<(ParamId, Envelope, bool)> = Vec::new();
     for t in p.all_tracks() {
-        let gone = |id: &ParamId| id.device().is_some_and(|d| !t.chain.iter().any(|x| x.id == d));
+        let gone = |id: &ParamId| id.device().is_some_and(|d| t.item(d).is_none());
         let e = t.automation.iter().filter(|(id, _)| gone(id));
         lost.extend(e.map(|(id, e)| (*id, e.clone(), t.suspended.contains(id))));
     }
     for (id, e, waits) in lost {
-        let home = p.all_tracks_mut().find(|t| t.chain.iter().any(|x| Some(x.id) == id.device()));
+        let home = p.all_tracks_mut().find(|t| id.device().is_some_and(|d| t.item(d).is_some()));
         if let Some(t) = home.map(Arc::make_mut) {
             t.automation.insert(id, e);
             if waits {
@@ -851,9 +873,10 @@ pub fn follow(p: &mut Project) {
 pub fn clean(p: &mut Project) {
     let returns: Vec<TrackId> = p.returns.iter().map(|r| r.id).collect();
     for t in p.all_tracks_mut() {
+        rack::clean(t);
         let there = |id: &ParamId| match id {
             ParamId::Send(r) => returns.contains(r),
-            _ => id.device().is_none_or(|d| t.chain.iter().any(|x| x.id == d)),
+            _ => id.device().is_none_or(|d| t.item(d).is_some()),
         };
         if t.automation.keys().chain(&t.suspended).all(there) {
             continue;

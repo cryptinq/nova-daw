@@ -1636,6 +1636,18 @@ mod tests {
     }
 
     #[test]
+    fn a_led_tempo_moves_the_others_like_an_automation() {
+        use nova_core::time::TempoPoint;
+        let (mut p, lib) = warped_as(noise(192_000).channels[0].clone(), 120.0, WarpMode::RePitch);
+        let point = |q: i64, bpm: f64| TempoPoint { at: Ticks::quarters(q), bpm };
+        let points = vec![point(0, 120.0), point(3, 120.0), point(3, 80.0), point(5, 80.0), point(5, 150.0)];
+        p.tempo.points = points.clone();
+        let own = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 180_000);
+        (p.tempo.points, p.tempo.led) = (Vec::new(), points);
+        assert!(own == render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 180_000));
+    }
+
+    #[test]
     fn a_clip_that_leads_plays_its_file_as_it_is() {
         let src = noise(192_000).channels[0].clone();
         let (mut p, lib) = warped_as(src.clone(), 97.0, WarpMode::Beats);

@@ -307,7 +307,7 @@ pub fn edges(p: &Project) -> Vec<Edge> {
                 _ if t.instrument().is_some() => {}
                 MidiTarget::Track(to) => out.push(notes(t.id, to, EdgeKind::Notes)),
                 MidiTarget::Device { track, device, channel } => {
-                    let place = p.track(track).and_then(|o| o.chain.iter().position(|d| d.id == device));
+                    let place = p.track(track).and_then(|o| o.devices().iter().position(|d| d.id == device));
                     if let Some(i) = place {
                         out.push(notes(t.id, track, EdgeKind::Feed(i, channel)));
                     }
@@ -315,7 +315,7 @@ pub fn edges(p: &Project) -> Vec<Edge> {
                 MidiTarget::None | MidiTarget::Port { .. } => {}
             }
         }
-        for (i, d) in t.chain.iter().enumerate() {
+        for (i, d) in t.devices().into_iter().enumerate() {
             if let Some(s) = d.sidechain {
                 let db = if s.muted { MIN_DB } else { s.gain_db };
                 out.push(Edge { from: s.track, to: t.id, tap: s.tap, kind: EdgeKind::SideChain(i), db });
@@ -387,7 +387,7 @@ pub fn clean_references(p: &mut Project) {
     crate::automation::clean(p);
     let ids: Vec<TrackId> = p.all_tracks().map(|t| t.id).collect();
     let returns: Vec<TrackId> = p.returns.iter().map(|t| t.id).collect();
-    let devices: Vec<DeviceId> = p.all_tracks().flat_map(|t| &t.chain).map(|d| d.id).collect();
+    let devices: Vec<DeviceId> = p.all_tracks().flat_map(|t| t.devices()).map(|d| d.id).collect();
     let dead = |id: &TrackId| !ids.contains(id);
     let lost_source = |m: &MidiSource| matches!(m, MidiSource::Track(o) if dead(o));
     let lost_target = |m: &MidiTarget| match m {
@@ -401,7 +401,7 @@ pub fn clean_references(p: &mut Project) {
             || matches!(t.routing.output, Output::Track(o) if dead(&o))
             || lost_source(&t.midi.input)
             || lost_target(&t.midi.output)
-            || t.chain.iter().any(|d| d.sidechain.is_some_and(|s| dead(&s.track)));
+            || t.devices().iter().any(|d| d.sidechain.is_some_and(|s| dead(&s.track)));
         if !stale {
             continue;
         }
@@ -419,9 +419,8 @@ pub fn clean_references(p: &mut Project) {
         if lost_target(&t.midi.output) {
             t.midi.output = MidiTarget::None;
         }
-        for d in t.chain.iter_mut().filter(|d| d.sidechain.is_some_and(|s| dead(&s.track))) {
-            Arc::make_mut(d).sidechain = None;
-        }
+        let lost = |d: &crate::arrangement::Device| d.sidechain.is_some_and(|s| dead(&s.track));
+        crate::rack::each_mut(&mut t.chain, &lost, &mut |d| d.sidechain = None);
     }
 }
 

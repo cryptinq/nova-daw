@@ -596,9 +596,36 @@ pub const DEVICE_VIEW: &str = "Device";
 pub const DEVICE_VIEW_TIP: &str = "Show or hide the Device View";
 pub const NO_DEVICE: &str = "No device on this track";
 pub const NO_TRACK: &str = "Select a track to see its devices";
-pub const ADD_PLUGIN: &str = "Add Plug-in";
-pub const SEARCH_PLUGINS: &str = "Search plug-ins";
-pub const NO_PLUGIN_FOUND: &str = "No audio effect plug-in found";
+pub const ADD_DEVICE: &str = "Add Device";
+pub const SEARCH_DEVICES: &str = "Search devices and plug-ins";
+pub const NO_PLUGIN_FOUND: &str = "Nothing found";
+pub const MIDI_EFFECT_RACK: &str = "MIDI Effect Rack";
+pub const AUDIO_EFFECT_RACK: &str = "Audio Effect Rack";
+pub const INSTRUMENT_RACK: &str = "Instrument Rack";
+pub const DRUM_RACK: &str = "Drum Rack";
+pub const CHAIN_VOLUME: &str = "Chain Volume";
+pub const CHAIN_PAN: &str = "Chain Pan";
+pub const CHAIN_SELECTOR: &str = "Chain Selector";
+pub const CHAIN_ACTIVATOR: &str = "Chain Activator";
+pub const ROLE_AUDIO: &str = "Audio Effect";
+pub const ROLE_MIDI: &str = "MIDI Effect";
+pub const ROLE_INSTRUMENT: &str = "Instrument";
+
+/// Texts of the devices of Nova: the tables of `nova_core::native` hold them in English, and
+/// they are translated here.
+pub fn native(key: &'static str) -> &'static str {
+    key
+}
+
+/// One of the values those tables name.
+pub fn native_text(value: &str) -> String {
+    value.to_owned()
+}
+
+pub fn macro_number(n: usize) -> String {
+    format!("Macro {n}")
+}
+
 pub const DEVICE_ACTIVATOR: &str = "Device Activator";
 pub const PLUGIN_WINDOW: &str = "Plug-in window";
 pub const SHOW_PARAMETERS: &str = "Show parameters";

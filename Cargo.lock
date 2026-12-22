@@ -2271,6 +2271,7 @@ dependencies = [
  "base64",
  "proptest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2278,6 +2279,7 @@ name = "nova-dsp"
 version = "0.1.0"
 dependencies = [
  "no_denormals",
+ "nova-core",
  "realfft",
  "signalsmith-stretch",
 ]

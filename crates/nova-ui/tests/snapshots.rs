@@ -1039,6 +1039,46 @@ fn device_harness(scale: f32) -> (Harness<'static, Nova>, fake::Hands) {
     (h, hands)
 }
 
+/// The devices of Nova on the first track, as they are when they are added.
+fn native_harness(scale: f32, models: &[nova_core::native::Model]) -> Harness<'static, Nova> {
+    let mut h = arrangement_harness(scale);
+    h.set_size(egui::vec2(1440.0, 760.0));
+    let n = h.state_mut();
+    let track = n.project().tracks[0].id;
+    n.arrange.selection = nova_ui::arrange::Selection::Tracks(vec![track]);
+    n.device_view.open = true;
+    models.iter().for_each(|m| nova_ui::device_view::add_native(n, *m));
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn native_utility() {
+    use nova_core::native::Model;
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = native_harness(scale, &[Model::Utility]);
+        assert_named(&h);
+        results.add(h.try_snapshot(format!("native_utility_{}", scale as u32)));
+    }
+    let mut h = native_harness(1.0, &[Model::Utility]);
+    let value = |h: &Harness<'static, Nova>, k: usize| {
+        let n = h.state().project().tracks[0].chain[0].native().unwrap();
+        n.model.specs()[k].plain(n.value(k as u32).unwrap())
+    };
+    use nova_core::native::utility;
+    h.get_by_label("Phase L").click();
+    h.run_steps(2);
+    assert_eq!(value(&h, utility::PHASE_L), 1.0);
+    h.get_by_label("Channels").click();
+    h.run_steps(2);
+    h.get_by_label("Swap").click();
+    h.run_steps(2);
+    assert_eq!(value(&h, utility::MODE), 3.0);
+    h.state_mut().history.undo();
+    assert_eq!(value(&h, utility::MODE), 2.0);
+}
+
 fn chain(h: &Harness<'static, Nova>, track: usize) -> Vec<String> {
     let t = &h.state().project().tracks[track];
     t.chain.iter().map(|d| d.plugin().unwrap().id.name.clone()).collect()
@@ -1228,7 +1268,7 @@ fn an_effect_is_added_from_the_search_field() {
     let ids: Vec<_> = h.state().project().tracks.iter().map(|t| t.id).collect();
     h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![ids[1]]);
     h.run_steps(2);
-    h.get_by_label("Add Plug-in").click();
+    h.get_by_label("Add Device").click();
     h.run_steps(3);
     // Instruments are not offered on an audio track.
     assert!(h.query_by_label("Test Synth").is_none());

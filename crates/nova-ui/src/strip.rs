@@ -446,8 +446,8 @@ pub fn tap_name(tap: Tap) -> &'static str {
 }
 
 fn plugin_output(p: &Project, device: DeviceId, bus: u8) -> String {
-    let found = p.all_tracks().flat_map(|t| &t.chain).find(|d| d.id == device).and_then(|d| d.plugin());
-    s::plugin_output(found.map_or("", |p| &p.id.name), bus as usize)
+    let found = nova_core::edit::find_device(p, device).map(|(_, d)| crate::params::device_name(d));
+    s::plugin_output(&found.unwrap_or_default(), bus as usize)
 }
 
 /// Applies a route to the selection; refused choices are greyed beforehand.
@@ -540,7 +540,7 @@ fn midi_output_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
     let track_name = |id: TrackId| p.track(id).map_or(String::new(), |t| t.name.clone());
     let device_name = |track: TrackId, device: DeviceId| {
         let d = p.track(track).and_then(|t| t.chain.iter().find(|d| d.id == device));
-        d.and_then(|d| d.plugin()).map_or(String::new(), |p| p.id.name.clone())
+        d.map_or(String::new(), |d| crate::params::device_name(d))
     };
     let text = match &t.midi.output {
         MidiTarget::None => s::NO_OUTPUT.to_owned(),
@@ -653,7 +653,7 @@ pub fn input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
         for src in p.all_tracks().filter(|o| o.id != t.id && o.kind != TrackKind::Main) {
             ui.menu_button(&src.name, |ui| {
                 let taps = [Tap::PreFx, Tap::PostFx, Tap::PostMixer].map(|t| (t, tap_name(t).to_owned()));
-                let extra = src.chain.iter().flat_map(|d| {
+                let extra = src.devices().into_iter().flat_map(|d| {
                     let n = nova.plugins.rack.hosted().get(&d.id).map_or(0, |h| h.extra_outputs());
                     (1..=n.min(u8::MAX as usize) as u8).map(|bus| (Tap::Aux { device: d.id, bus }, d.id, bus))
                 });

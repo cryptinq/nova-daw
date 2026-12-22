@@ -11,6 +11,7 @@ use nova_core::arrangement::{Device, DeviceId};
 use nova_core::automation::ParamId;
 use nova_core::plugin::{Blob, PluginId, Settings};
 use nova_core::project::Project;
+use nova_core::rack::each_mut;
 use nova_engine::graph::HostedDevices;
 
 use crate::catalog::Catalog;
@@ -155,7 +156,7 @@ impl Rack {
     /// Loads, ends and sets the plug-ins to match the document. Cheap when nothing changed.
     pub fn sync(&mut self, p: &Project, catalog: &Catalog, rate: u32) {
         let devices: HashMap<DeviceId, &Arc<Device>> =
-            p.all_tracks().flat_map(|t| &t.chain).filter(|d| d.plugin().is_some()).map(|d| (d.id, d)).collect();
+            p.all_tracks().flat_map(|t| t.devices()).filter(|d| d.plugin().is_some()).map(|d| (d.id, d)).collect();
         let mut automated: HashMap<DeviceId, BTreeSet<u32>> = HashMap::new();
         let modulated = modulated(p);
         for id in p.all_tracks().flat_map(|t| t.active_envelopes()).map(|(id, _)| id).chain(modulated) {
@@ -326,23 +327,21 @@ impl Rack {
     /// what it had.
     pub fn stamp(&self, p: &Project) -> Project {
         let mut p = p.clone();
-        for t in p.all_tracks_mut().filter(|t| t.chain.iter().any(|d| self.loaded.contains_key(&d.id))) {
-            for d in &mut Arc::make_mut(t).chain {
-                if !self.loaded.contains_key(&d.id) {
-                    continue;
-                }
+        let here = |d: &Device| d.plugin().is_some() && self.loaded.contains_key(&d.id);
+        for t in p.all_tracks_mut().filter(|t| t.devices().iter().any(|d| here(d))) {
+            each_mut(&mut Arc::make_mut(t).chain, &here, &mut |d| {
                 let id = d.id;
-                if let Some(plugin) = Arc::make_mut(d).plugin_mut() {
+                if let Some(plugin) = d.plugin_mut() {
                     plugin.now = self.capture(id, &plugin.now);
                 }
-            }
+            });
         }
         p
     }
 
     /// The document now holds what [`Rack::capture`] or [`Rack::stamp`] gave: nothing to pass on.
     pub fn adopt(&mut self, p: &Project) {
-        for d in p.all_tracks().flat_map(|t| &t.chain) {
+        for d in p.all_tracks().flat_map(|t| t.devices()) {
             if let (Some(l), Some(plugin)) = (self.loaded.get_mut(&d.id), d.plugin()) {
                 l.base = values(&*l.instance);
                 l.given = plugin.now.clone();

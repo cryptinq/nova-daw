@@ -5,10 +5,11 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{Response, Ui, pos2, vec2};
-use nova_core::arrangement::{DeviceKind, Track, TrackId, TrackKind};
+use nova_core::arrangement::{Track, TrackId, TrackKind};
 use nova_core::automation::{self as core, Envelope, Move, ParamId, Point};
 use nova_core::mixer::{MAX_SEND_DB, MAX_VOLUME_DB, Pan, level_at, level_pos};
 use nova_core::project::{MAIN, Project, TickRange};
+use nova_core::rack::Item;
 use nova_core::time::Ticks;
 
 use crate::app::Nova;
@@ -225,10 +226,7 @@ pub fn preview(nova: &Nova) -> Project {
 /// Values a stepped parameter has besides the first.
 pub fn steps(nova: &Nova, id: ParamId) -> Option<u32> {
     match id {
-        ParamId::Device(d, k) => {
-            let info = nova.plugins.rack.get(d)?.params().iter().find(|p| p.id == k)?;
-            Some(info.steps).filter(|n| *n > 0)
-        }
+        ParamId::Device(d, k) => crate::params::info(nova, nova.project(), d, k).map(|i| i.steps).filter(|n| *n > 0),
         id => id.is_switch().then_some(1),
     }
 }
@@ -262,10 +260,7 @@ pub fn name(nova: &Nova, p: &Project, id: ParamId) -> String {
         ParamId::Send(r) => s::send(&s::return_letter(p.returns.iter().position(|t| t.id == r).unwrap_or(0))),
         ParamId::TrackOn => s::TRACK_ACTIVATOR.to_owned(),
         ParamId::DeviceOn(_) => s::DEVICE_ACTIVATOR.to_owned(),
-        ParamId::Device(d, k) => {
-            let info = nova.plugins.rack.get(d).and_then(|i| i.params().iter().find(|p| p.id == k));
-            info.map_or_else(|| s::parameter(k), |i| i.name.clone())
-        }
+        ParamId::Device(d, k) => crate::params::info(nova, p, d, k).map_or_else(|| s::parameter(k), |i| i.name),
         ParamId::Tempo => s::SONG_TEMPO.to_owned(),
     }
 }
@@ -278,12 +273,7 @@ pub fn text(nova: &Nova, p: &Project, id: ParamId, v: f64) -> String {
         ParamId::Pan | ParamId::PanLeft | ParamId::PanRight => crate::strip::pan_text((v * 2.0 - 1.0) as f32),
         ParamId::TrackOn | ParamId::DeviceOn(_) => if v >= 0.5 { s::ON } else { s::OFF }.to_owned(),
         ParamId::Tempo => format!("{:.2} BPM", core::tempo_at(p, v)),
-        ParamId::Device(d, k) => {
-            let Some(i) = nova.plugins.rack.get(d) else { return format!("{:.1} %", v * 100.0) };
-            let unit = i.params().iter().find(|p| p.id == k).map_or("", |p| &p.unit);
-            let text = crate::device_view::short(i.text(k, v));
-            if unit.is_empty() || text.ends_with(unit) { text } else { format!("{text} {unit}") }
-        }
+        ParamId::Device(d, k) => crate::params::text(nova, p, d, k, v),
     }
 }
 
@@ -313,19 +303,7 @@ pub fn parse(nova: &Nova, p: &Project, id: ParamId, typed: &str) -> Option<f64> 
             _ => number(&low)?,
         },
         ParamId::Tempo => core::tempo_pos(p, number(&low)?),
-        ParamId::Device(d, k) => {
-            // Plug-ins only write their values: the one that reads closest is the one meant.
-            let Some(i) = nova.plugins.rack.get(d) else { return number(&low).map(|v| (v / 100.0).clamp(0.0, 1.0)) };
-            let n = steps(nova, id).unwrap_or(2_000).min(2_000);
-            let all = (0..=n).map(|x| f64::from(x) / f64::from(n));
-            let same = |v: &f64| i.text(k, *v).trim().to_lowercase() == low;
-            if let Some(v) = all.clone().find(same) {
-                return Some(v);
-            }
-            let want = number(&low)?;
-            let off = |v: f64| number(&i.text(k, v)).map(|x| (x - want).abs());
-            all.filter_map(|v| Some((v, off(v)?))).min_by(|a, b| a.1.total_cmp(&b.1))?.0
-        }
+        ParamId::Device(d, k) => crate::params::parse(nova, p, d, k, typed)?,
     };
     Some(v.clamp(0.0, 1.0))
 }
@@ -353,19 +331,19 @@ pub(crate) fn groups(nova: &Nova, p: &Project, t: &Track) -> Vec<Group> {
         mixer.extend(p.returns.iter().map(|r| r.id).filter(there).map(ParamId::Send));
     }
     let mut out = vec![Group { name: s::MIXER.to_owned(), device: None, params: mixer }];
-    for d in &t.chain {
-        let mut params = vec![ParamId::DeviceOn(d.id)];
-        if let Some(i) = nova.plugins.rack.get(d.id) {
-            params.extend(
-                i.params().iter().filter(|p| !p.read_only && p.automatable).map(|p| ParamId::Device(d.id, p.id)),
-            );
-        }
+    for i in nova_core::rack::items(&t.chain) {
+        let id = i.id();
+        let known = crate::params::all(nova, i).into_iter().map(|k| ParamId::Device(id, k));
+        let mut params: Vec<ParamId> = [ParamId::DeviceOn(id)].into_iter().chain(known).collect();
         // Those of a plug-in that is not there are known by their envelopes.
-        let more = t.automation.keys().filter(|k| k.device() == Some(d.id) && !params.contains(k)).copied();
+        let more = t.automation.keys().filter(|k| k.device() == Some(id) && !params.contains(k)).copied();
         let more: Vec<ParamId> = more.collect();
         params.extend(more);
-        let DeviceKind::Plugin(plugin) = &d.kind else { continue };
-        out.push(Group { name: plugin.id.name.clone(), device: Some(d.id), params });
+        let name = match i {
+            Item::Device(d) => crate::params::device_name(d),
+            Item::Chain(c) => c.name.clone(),
+        };
+        out.push(Group { name, device: Some(id), params });
     }
     out
 }

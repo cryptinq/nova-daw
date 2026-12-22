@@ -62,8 +62,15 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<Blob>,
     /// Normalized values, by parameter.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "by_number")]
     pub values: BTreeMap<u32, f64>,
+}
+
+/// JSON writes the keys as text, and `serde` does not turn them back into numbers inside a
+/// flattened structure.
+fn by_number<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u32, f64>, D::Error> {
+    let all = BTreeMap::<String, f64>::deserialize(d)?;
+    all.into_iter().map(|(k, v)| Ok((k.parse().map_err(serde::de::Error::custom)?, v))).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,5 +113,20 @@ impl Plugin {
             xy: [None; 2],
             mpe: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_parameters_are_read_back() {
+        let id = PluginId { format: PluginFormat::Vst3, uid: "u".into(), name: "N".into(), vendor: "V".into() };
+        let mut p = Plugin::new(id, false);
+        p.now.values = [(3, 0.25), (4_000_000_000, 1.0)].into();
+        p.other = Some(Settings { state: Some(Blob(vec![1, 2].into())), values: [(7, 0.5)].into() });
+        let text = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Plugin>(&text).unwrap(), p);
     }
 }

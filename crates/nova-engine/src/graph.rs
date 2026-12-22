@@ -10,17 +10,19 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 
-use nova_core::arrangement::{DeviceId, DeviceKind, Probe, TrackId, TrackKind};
+use nova_core::arrangement::{DeviceId, Probe, TrackId, TrackKind};
 use nova_core::automation::ParamId;
 use nova_core::clip_envelope::ClipParam;
 use nova_core::midi::Message;
 use nova_core::mixer::{self, EdgeKind, Input, MidiSource, MidiTarget, Monitor, Output, Tap, db_gain};
+use nova_core::native::Role;
 use nova_core::project::Project;
 
 use nova_dsp::stretch::Stretchers;
 use nova_dsp::voice::Voice;
 
-use crate::automation::{Curve, Curves, MixerMoves, Moving, POINTS_PER_CHUNK, ParamPoint, STEP, follow, send_gain};
+use crate::automation::{Curve, Curves, MixerMoves, Moving, ParamPoint, STEP, send_gain};
+use crate::chain::{self, DevicePlan, DeviceState};
 use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, MidiEvent, SPARE, Source, insert, is_panic};
 use crate::notes::{NoteDelay, NotePlan, NotePlayer};
 use crate::plan::{ClipEvent, RenderOptions, RenderPlan, prepare_events, render_events};
@@ -36,7 +38,7 @@ const RMS_SECONDS: f64 = 0.3;
 
 pub type Stereo<T> = [Vec<T>; 2];
 
-fn stereo<T: Clone + Default>() -> Stereo<T> {
+pub(crate) fn stereo<T: Clone + Default>() -> Stereo<T> {
     [vec![T::default(); CHUNK], vec![T::default(); CHUNK]]
 }
 
@@ -58,67 +60,6 @@ impl EdgePlan {
     fn same_layout(&self, o: &EdgePlan) -> bool {
         (self.src, self.tap, self.kind, self.delay, self.aux) == (o.src, o.tap, o.kind, o.delay, o.aux)
             && self.src_id == o.src_id
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DevicePlan {
-    pub id: DeviceId,
-    pub kind: DeviceKind,
-    /// Wait for a side-chain that comes later than the track's own signal.
-    pub delay: usize,
-    pub hosted: Option<HostedRef>,
-    /// Latency of the signal that enters it.
-    pub at: usize,
-    /// Share of the source in the side-chain; the rest is the device's own input.
-    pub mix: f32,
-    /// Notes keep their channels.
-    pub mpe: bool,
-    /// The device is turned on and off by automation.
-    pub switch: Option<Moving>,
-    /// Automated parameters.
-    pub params: Vec<(u32, Moving)>,
-}
-
-impl DevicePlan {
-    /// Whether a processor made for `o` still serves. A plug-in follows its document by itself.
-    fn same_processor(&self, o: &DevicePlan) -> bool {
-        self.id == o.id
-            && self.hosted == o.hosted
-            && match (&self.kind, &o.kind) {
-                (DeviceKind::Plugin(a), DeviceKind::Plugin(b)) => a.id == b.id,
-                (a, b) => a == b,
-            }
-    }
-
-    /// Whether what a device needs besides its processor is the same.
-    fn same_layout(&self, o: &DevicePlan) -> bool {
-        self.delay == o.delay
-            && self.switch.is_some() == o.switch.is_some()
-            && (self.switch.is_none() || self.latency() == o.latency())
-            && self.params.iter().map(|p| p.0).eq(o.params.iter().map(|p| p.0))
-    }
-
-    fn extra_outputs(&self) -> usize {
-        self.hosted.as_ref().map_or(0, |h| h.0.extra_outputs())
-    }
-
-    fn latency(&self) -> usize {
-        match (&self.hosted, &self.kind) {
-            (Some(h), _) => h.0.latency(),
-            (None, DeviceKind::Probe(Probe::Delay(n))) => *n as usize,
-            _ => 0,
-        }
-    }
-}
-
-/// Compared by identity.
-#[derive(Debug, Clone)]
-pub struct HostedRef(pub Arc<dyn Hosted>);
-
-impl PartialEq for HostedRef {
-    fn eq(&self, o: &HostedRef) -> bool {
-        Arc::ptr_eq(&self.0, &o.0)
     }
 }
 
@@ -196,7 +137,7 @@ impl NodePlan {
     }
 
     fn instrument(&self) -> Option<usize> {
-        self.devices.iter().position(|d| d.kind.is_instrument())
+        self.devices.iter().position(|d| d.role == Role::Instrument && !d.nested)
     }
 
     /// Whether the track's own sound is heard: its clips, or its instrument.
@@ -361,41 +302,24 @@ impl GraphPlan {
             let is_side = |e: &mixer::Edge| matches!(e.kind, EdgeKind::SideChain(_)) || e.kind.is_midi();
             let start =
                 incoming.iter().filter(|(_, e)| !is_side(e)).map(|(a, e)| arrives(*a, e, &after)).fold(0, i64::max);
-            let mut at = start;
-            let mut device_at = Vec::new();
-            let mut devices = Vec::new();
-            let mut extra = Vec::new();
-            for (i, d) in t.chain.iter().enumerate() {
+            let ready = |i: usize, at: i64| {
                 let enters = |k: EdgeKind| matches!(k, EdgeKind::SideChain(j) | EdgeKind::Feed(j, _) if j == i);
-                let switch = curves.get(t, ParamId::DeviceOn(d.id));
-                let runs = d.on || switch.is_some();
-                let side = incoming.iter().filter(|(_, e)| enters(e.kind) && runs);
-                let ready = side.map(|(a, e)| arrives(*a, e, &after)).fold(at, i64::max);
-                device_at.push(runs.then_some((ready, devices.len())));
-                if runs {
-                    let device = DevicePlan {
-                        id: d.id,
-                        kind: d.kind.clone(),
-                        delay: (ready - at) as usize,
-                        hosted: hosted.get(&d.id).cloned().map(HostedRef),
-                        at: ready.max(0) as usize,
-                        mix: d.sidechain.map_or(1.0, |s| s.mix),
-                        mpe: d.plugin().is_some_and(|p| p.mpe),
-                        switch,
-                        params: (curves.ids())
-                            .filter_map(|id| match id {
-                                ParamId::Device(of, k) if of == d.id => Some((k, curves.get(t, id)?)),
-                                _ => None,
-                            })
-                            .collect(),
-                    };
-                    at = ready + if on { device.latency() as i64 } else { 0 };
-                    if device.extra_outputs() > 0 {
-                        extra.push((d.id, (devices.len(), at)));
-                    }
-                    devices.push(device);
-                }
-            }
+                let side = incoming.iter().filter(|(_, e)| enters(e.kind));
+                side.map(|(a, e)| arrives(*a, e, &after)).fold(at, i64::max)
+            };
+            let mut row = chain::Compiler {
+                t,
+                curves,
+                hosted,
+                compensation: on,
+                rate,
+                ready: &ready,
+                devices: Vec::new(),
+                places: Vec::new(),
+                extra: Vec::new(),
+            };
+            let at = row.row(&t.chain, start, 0, false);
+            let chain::Compiler { devices, places: device_at, extra, .. } = row;
             let plans = incoming.iter().filter_map(|(a, e)| {
                 let (target, kind) = match e.kind {
                     EdgeKind::SideChain(i) => device_at[i].map(|(at, k)| (at, EdgeKind::SideChain(k)))?,
@@ -576,7 +500,7 @@ impl GraphPlan {
 
 /// A gain that reaches its target in a straight line.
 #[derive(Debug, Clone, Copy)]
-struct Ramp {
+pub struct Ramp {
     now: f32,
     target: f32,
     step: f32,
@@ -584,16 +508,16 @@ struct Ramp {
 }
 
 impl Ramp {
-    fn new(v: f32) -> Ramp {
+    pub(crate) fn new(v: f32) -> Ramp {
         Ramp { now: v, target: v, step: 0.0, left: 0 }
     }
 
     /// Starts at the first gain it is given.
-    fn unset() -> Ramp {
+    pub(crate) fn unset() -> Ramp {
         Ramp::new(f32::NAN)
     }
 
-    fn aim(&mut self, v: f32, len: u32) {
+    pub(crate) fn aim(&mut self, v: f32, len: u32) {
         if self.target.is_nan() {
             *self = Ramp::new(v);
         } else if v != self.target {
@@ -604,7 +528,7 @@ impl Ramp {
     }
 
     #[inline]
-    fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         if self.left > 0 {
             self.left -= 1;
             self.now = if self.left == 0 { self.target } else { self.now + self.step };
@@ -643,7 +567,7 @@ impl DelayLine {
     }
 
     /// Takes the content of `old` when it has the same length.
-    fn take_over(&mut self, old: &mut DelayLine) {
+    pub(crate) fn take_over(&mut self, old: &mut DelayLine) {
         if self.buf[0].len() == old.buf[0].len() {
             std::mem::swap(self, old);
         }
@@ -678,6 +602,12 @@ pub struct Block<'a> {
     pub params: &'a [ParamPoint],
     /// Extra outputs, to fill.
     pub aux: &'a mut [Stereo<f32>],
+    /// Places of the parameters of a device of Nova, except those that move by themselves.
+    pub values: &'a [f64],
+    pub moving: &'a [(u32, Moving)],
+    /// Notes that a MIDI effect passes on.
+    pub out: &'a mut Vec<MidiEvent>,
+    pub meter: &'a NodeMeter,
 }
 
 /// A device at work. `process` runs on an audio thread: no allocation, no blocking lock. At
@@ -738,51 +668,19 @@ impl Processor for ProbeState {
     }
 }
 
-/// Stands in for a plug-in that is missing: the audio passes unchanged.
-#[derive(Debug)]
-struct Through;
-
-impl Processor for Through {
-    fn process(&mut self, _: [&mut [f32]; 2], _: Block<'_>) {}
-}
-
-fn build(d: &DevicePlan) -> Box<dyn Processor> {
-    if let Some(h) = &d.hosted {
-        return h.0.processor();
-    }
-    Box::new(match &d.kind {
-        DeviceKind::Plugin(_) => return Box::new(Through),
-        DeviceKind::Probe(Probe::Delay(n)) => ProbeState::Delay(DelayLine::new(*n as usize)),
-        DeviceKind::Probe(Probe::Invert) => ProbeState::Invert,
-        DeviceKind::Probe(Probe::Subtract) => ProbeState::Subtract,
-        DeviceKind::Probe(Probe::Keys) => ProbeState::Keys(0),
+pub(crate) fn probe(p: Probe) -> Box<dyn Processor> {
+    Box::new(match p {
+        Probe::Delay(n) => ProbeState::Delay(DelayLine::new(n as usize)),
+        Probe::Invert => ProbeState::Invert,
+        Probe::Subtract => ProbeState::Subtract,
+        Probe::Keys => ProbeState::Keys(0),
     })
 }
 
 #[derive(Debug)]
-struct EdgeState {
+pub struct EdgeState {
     delay: DelayLine,
     gain: Ramp,
-}
-
-#[derive(Debug)]
-struct Switch {
-    /// The input, as late as the output.
-    dry: DelayLine,
-    wet: Ramp,
-    buf: Stereo<f32>,
-}
-
-#[derive(Debug)]
-struct DeviceState {
-    switch: Option<Switch>,
-    /// Automation of the chunk, and the last value given for each parameter.
-    points: Vec<ParamPoint>,
-    given: Vec<f64>,
-    delay: DelayLine,
-    processor: Box<dyn Processor>,
-    fresh: bool,
-    aux: Vec<Stereo<f32>>,
 }
 
 #[derive(Debug)]
@@ -811,9 +709,8 @@ struct NodeState {
     /// Keys that reach the track, heard or not, and what is held of them.
     logged: Vec<MidiEvent>,
     taken: HeldKeys<Source>,
-    /// What other tracks hold on the instrument.
-    fed: HeldKeys<TrackId>,
-    late_notes: NoteDelay,
+    /// Its notes once its MIDI effects are done with them.
+    played: Vec<MidiEvent>,
 }
 
 /// Levels of one track, written by the audio threads and read by the interface.
@@ -825,6 +722,8 @@ pub struct NodeMeter {
     load: AtomicU32,
     /// Highest velocity among the notes that started.
     notes: AtomicU32,
+    /// What a device of Nova shows of itself.
+    shows: [AtomicU32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -834,9 +733,14 @@ pub struct Levels {
     pub load: f32,
     /// 0 when no note started.
     pub velocity: u8,
+    pub shows: [f32; 4],
 }
 
 impl NodeMeter {
+    pub(crate) fn show(&self, v: [f32; 4]) {
+        self.shows.iter().zip(v).for_each(|(s, v)| s.store(v.to_bits(), Relaxed));
+    }
+
     /// Levels since the last call; the peaks start again from zero.
     pub fn take(&self) -> Levels {
         Levels {
@@ -844,10 +748,11 @@ impl NodeMeter {
             rms: [0, 1].map(|c| f32::from_bits(self.rms[c].load(Relaxed))),
             load: self.load.load(Relaxed) as f32 / 1_000.0,
             velocity: self.notes.swap(0, Relaxed) as u8,
+            shows: [0, 1, 2, 3].map(|k: usize| f32::from_bits(self.shows[k].load(Relaxed))),
         }
     }
 
-    fn raise_all(&self, audio: &Stereo<f32>, n: usize) {
+    pub(crate) fn raise_all(&self, audio: &Stereo<f32>, n: usize) {
         for (c, ch) in audio.iter().enumerate() {
             self.raise(c, ch[..n].iter().fold(0.0, |a, s| a.max(s.abs())));
         }
@@ -864,6 +769,8 @@ impl NodeMeter {
 pub struct ChainMeters {
     pub input: NodeMeter,
     pub devices: Vec<(DeviceId, NodeMeter)>,
+    /// Those of the racks among them.
+    pub chains: Vec<(DeviceId, NodeMeter)>,
 }
 
 #[derive(Debug)]
@@ -971,19 +878,6 @@ impl GraphState {
             s
         };
         let node = |n: &NodePlan| {
-            let device = |d: &DevicePlan| DeviceState {
-                switch: d.switch.as_ref().map(|_| Switch {
-                    dry: DelayLine::new(d.latency()),
-                    wet: Ramp::unset(),
-                    buf: stereo(),
-                }),
-                points: Vec::with_capacity(d.params.len() * POINTS_PER_CHUNK),
-                given: vec![f64::NAN; d.params.len()],
-                delay: DelayLine::new(d.delay),
-                processor: build(d),
-                fresh: true,
-                aux: (0..d.extra_outputs()).map(|_| stereo()).collect(),
-            };
             RwLock::new(NodeState {
                 pre: stereo(),
                 fx: stereo(),
@@ -994,7 +888,7 @@ impl GraphState {
                 busy: vec![false; CHUNK],
                 stretchers: n.stretchers(),
                 edges: n.edges.iter().map(input).collect(),
-                devices: n.devices.iter().map(device).collect(),
+                devices: n.devices.iter().map(DeviceState::new).collect(),
                 clip_delay: DelayLine::new(n.clip_delay),
                 clip_gain: Ramp::new(if n.own_sound() { 1.0 } else { 0.0 }),
                 external_gain: Ramp::new(if n.heard { 1.0 } else { 0.0 }),
@@ -1005,8 +899,7 @@ impl GraphState {
                 keys: HeldKeys::default(),
                 logged: Vec::with_capacity(MAX_EVENTS + SPARE),
                 taken: HeldKeys::default(),
-                fed: HeldKeys::default(),
-                late_notes: NoteDelay::default(),
+                played: Vec::with_capacity(MAX_EVENTS + SPARE),
             })
         };
         let waits = |t: &TakePlan| t.sources.iter().map(|s| DelayLine::new(s.delay)).collect();
@@ -1031,6 +924,7 @@ impl GraphState {
                 .map(|n| ChainMeters {
                     input: NodeMeter::default(),
                     devices: n.devices.iter().map(|d| (d.id, NodeMeter::default())).collect(),
+                    chains: chain::chain_meters(&n.devices),
                 })
                 .collect(),
         }
@@ -1062,13 +956,7 @@ impl GraphState {
             }
             for (d, ds) in n.devices.iter().zip(&mut s.devices) {
                 if let Some(j) = on.devices.iter().position(|x| x.same_processor(d)) {
-                    std::mem::swap(&mut ds.processor, &mut o.devices[j].processor);
-                    ds.fresh = o.devices[j].fresh;
-                    if let (Some(a), Some(b)) = (&mut ds.switch, &mut o.devices[j].switch) {
-                        a.wet = b.wet;
-                        a.dry.take_over(&mut b.dry);
-                    }
-                    ds.delay.take_over(&mut o.devices[j].delay);
+                    ds.take_over(&mut o.devices[j]);
                 }
             }
             s.clip_delay.take_over(&mut o.clip_delay);
@@ -1081,8 +969,6 @@ impl GraphState {
             std::mem::swap(&mut s.player, &mut o.player);
             std::mem::swap(&mut s.keys, &mut o.keys);
             std::mem::swap(&mut s.taken, &mut o.taken);
-            std::mem::swap(&mut s.fed, &mut o.fed);
-            std::mem::swap(&mut s.late_notes, &mut o.late_notes);
         }
         if let (Ok(mut s), Ok(mut o)) = (self.takes.try_write(), old.takes.try_write()) {
             for (t, waits) in plan.takes.iter().zip(s.iter_mut()) {
@@ -1209,82 +1095,16 @@ impl GraphState {
             }
             s.fx[c][..n].copy_from_slice(&s.pre[c][..n]);
         }
-        let chain = &self.chains[i];
+        let meters = &self.chains[i];
         if !np.devices.is_empty() {
-            chain.input.raise_all(&s.fx, n);
+            meters.input.raise_all(&s.fx, n);
         }
-        for (k, (d, dp)) in s.devices.iter_mut().zip(&np.devices).enumerate() {
-            for b in &mut s.side {
-                b[..n].fill(0.0);
-            }
-            let mut fed = false;
-            let [l, r] = &mut s.fx;
-            for f in 0..n {
-                (l[f], r[f]) = d.delay.next(l[f], r[f]);
-            }
-            for (e, es) in np.edges.iter().zip(&mut s.edges).filter(|(e, _)| e.kind == EdgeKind::SideChain(k)) {
-                let side = &mut s.side;
-                fed = true;
-                self.read(plan, e, es, chunk, |f, l, r| {
-                    side[0][f] += l;
-                    side[1][f] += r;
-                });
-            }
-            if fed && dp.mix < 1.0 {
-                for f in 0..n {
-                    s.side[0][f] = s.side[0][f] * dp.mix + l[f] * (1.0 - dp.mix);
-                    s.side[1][f] = s.side[1][f] * dp.mix + r[f] * (1.0 - dp.mix);
-                }
-            }
-            let plays = instrument == Some(k);
-            if plays {
-                for e in &s.player.events {
-                    let channel = if dp.mpe { e.channel } else { 0 };
-                    s.late_notes.push(MidiEvent { channel, ..*e }, dp.at);
-                }
-                self.feed(np, k, &mut s.fed, &mut s.late_notes);
-                s.late_notes.run(n);
-            }
-            d.points.clear();
-            for ((id, m), last) in dp.params.iter().zip(&mut d.given) {
-                follow(*id, m, n, last, |f| chunk.behind(f, dp.at), &mut d.points);
-            }
-            if let Some(w) = &mut d.switch {
-                for f in 0..n {
-                    (w.buf[0][f], w.buf[1][f]) = w.dry.next(l[f], r[f]);
-                }
-            }
-            let block = Block {
-                params: &d.points,
-                side: fed.then_some([&s.side[0][..n], &s.side[1][..n]]),
-                transport: render.transport(chunk, dp.at),
-                events: if plays { &s.late_notes.out } else { &[] },
-                fresh: std::mem::take(&mut d.fresh),
-                aux: &mut d.aux,
-            };
-            d.processor.process([&mut l[..n], &mut r[..n]], block);
-            if let (Some(w), Some(m)) = (&mut d.switch, &dp.switch) {
-                for f in 0..n {
-                    if f % STEP == 0 {
-                        let on = m.at(chunk.behind(f, dp.at)) >= 0.5;
-                        w.wet.aim(if on { 1.0 } else { 0.0 }, plan.ramp);
-                    }
-                    let g = w.wet.next();
-                    // An instrument that is off is silent.
-                    let dry = if plays { 0.0 } else { 1.0 - g };
-                    l[f] = l[f] * g + w.buf[0][f] * dry;
-                    r[f] = r[f] * g + w.buf[1][f] * dry;
-                }
-            }
-            if plays {
-                for f in 0..n {
-                    let g = s.clip_gain.next();
-                    l[f] *= g;
-                    r[f] *= g;
-                }
-            }
-            chain.devices[k].1.raise_all(&s.fx, n);
-        }
+        let pass = chain::Pass { graph: self, render, plan, np, chunk, meters };
+        let NodeState { devices, edges, side, fx, player, played, clip_gain, .. } = s;
+        played.clear();
+        let mut shared = chain::Shared { edges, side };
+        let ends = (Some(played), Some(clip_gain));
+        pass.row(0..np.devices.len(), devices, &mut shared, fx, &player.events, ends);
         if np.moves.is_none() {
             for (g, t) in s.matrix.iter_mut().zip(np.matrix) {
                 g.aim(t, plan.ramp);
@@ -1372,7 +1192,7 @@ impl GraphState {
         for e in np.edges.iter().filter(|e| e.kind == EdgeKind::Notes) {
             let Ok(src) = self.nodes[e.src].try_read() else { continue };
             let from = Source::Track(e.src_id);
-            for x in &src.player.events {
+            for x in &src.played {
                 // A track that sends its output here is heard whatever the input menu says.
                 let open = e.gain > 0.0 && np.channel.is_none_or(|c| c == x.channel);
                 take(from, x.offset, x.channel, x.message, open && monitored(x.offset));
@@ -1386,15 +1206,16 @@ impl GraphState {
         });
     }
 
-    /// Notes other tracks send straight to the instrument at `k`.
-    fn feed(&self, np: &NodePlan, k: usize, held: &mut HeldKeys<TrackId>, to: &mut NoteDelay) {
+    /// Notes other tracks send straight to the instrument at `k`, `less` samples sooner:
+    /// those it waits for by itself.
+    pub(crate) fn feed(&self, np: &NodePlan, k: usize, less: usize, held: &mut HeldKeys<TrackId>, to: &mut NoteDelay) {
         let feeds = |e: &&EdgePlan| matches!(e.kind, EdgeKind::Feed(d, _) if d == k);
         for e in np.edges.iter().filter(feeds) {
             let EdgeKind::Feed(_, channel) = e.kind else { continue };
             let Ok(src) = self.nodes[e.src].try_read() else { continue };
-            for x in &src.player.events {
+            for x in &src.played {
                 if held.pass(e.src_id, channel, x.message, e.gain > 0.0) {
-                    to.push(MidiEvent { channel, ..*x }, e.delay);
+                    to.push(MidiEvent { channel, ..*x }, e.delay.saturating_sub(less));
                 }
             }
         }
@@ -1462,7 +1283,7 @@ impl GraphState {
         for (np, s) in plan.nodes.iter().zip(&self.nodes) {
             let Some((port, channel)) = np.sends_to else { continue };
             let Ok(s) = s.try_read() else { continue };
-            s.player.events.iter().for_each(|e| f(np.id, port, channel, e));
+            s.played.iter().for_each(|e| f(np.id, port, channel, e));
         }
     }
 
@@ -1477,7 +1298,7 @@ impl GraphState {
     }
 
     /// Reads a connection: tap, delay, gain.
-    fn read(
+    pub(crate) fn read(
         &self,
         plan: &GraphPlan,
         e: &EdgePlan,

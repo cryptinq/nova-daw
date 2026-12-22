@@ -329,7 +329,7 @@ impl Cache {
             && t.active_envelopes().count() == e.len()
             && t.active_envelopes().zip(e).all(|(a, b)| same(a, b))
         {
-            return c.clone();
+            return Curves { links: Curves::links(t), ..c.clone() };
         }
         let c = Curves::compile(t, tempo, rate);
         self.curves.insert(t.id, (t.active_envelopes().map(|(id, e)| (id, e.clone())).collect(), c.clone()));

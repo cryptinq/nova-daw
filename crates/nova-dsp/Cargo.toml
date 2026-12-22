@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+nova-core = { path = "../nova-core" }
 no_denormals = "0.3"
 realfft = "3"
 signalsmith-stretch = { path = "../../vendor/signalsmith-stretch", version = "0.1" }

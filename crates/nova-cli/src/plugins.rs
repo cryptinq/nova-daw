@@ -49,9 +49,9 @@ fn installed(args: &[String]) -> Result<Catalog, String> {
 /// and pass the audio unchanged.
 pub fn rack_for(p: &Project, rate: u32, args: &[String]) -> Result<Rack, String> {
     let mut rack = Rack::default();
-    if p.all_tracks().flat_map(|t| &t.chain).any(|d| d.plugin().is_some()) {
+    if p.all_tracks().flat_map(|t| t.devices()).any(|d| d.plugin().is_some()) {
         rack.sync(p, &installed(args)?, rate);
-        for d in p.all_tracks().flat_map(|t| &t.chain) {
+        for d in p.all_tracks().flat_map(|t| t.devices()) {
             if let (Some(plugin), Some(t)) = (d.plugin(), rack.trouble(d.id)) {
                 eprintln!("{} left out: {t:?}", plugin.id.name);
             }
@@ -242,7 +242,18 @@ impl Feed {
             };
             let params = std::mem::take(&mut self.params);
             let aux = &mut self.aux;
-            let block = Block { side: None, transport, events: &notes, params: &params, fresh: false, aux };
+            let block = Block {
+                side: None,
+                transport,
+                events: &notes,
+                params: &params,
+                fresh: false,
+                aux,
+                values: &[],
+                moving: &[],
+                out: &mut Vec::new(),
+                meter: &Default::default(),
+            };
             nova_dsp::denormals::flush_to_zero(|| self.processor.process([&mut l, &mut r], block));
             out[0].extend(l);
             out[1].extend(r);
@@ -445,7 +456,7 @@ fn reload(all: &Catalog) -> Result<(), String> {
     if used < 10 {
         return Err(format!("only {used} effects repeat themselves, ten needed (not: {})", left_out.join(", ")));
     }
-    let ids: Vec<DeviceId> = p.all_tracks().flat_map(|t| &t.chain).map(|d| d.id).collect();
+    let ids: Vec<DeviceId> = p.all_tracks().flat_map(|t| t.devices()).map(|d| d.id).collect();
     let mut rack = Rack::default();
     rack.sync(&p, all, RATE);
     // Moves parameters in the document, then lets the plug-ins save themselves.

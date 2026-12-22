@@ -248,7 +248,7 @@ impl NotePlayer {
         while from < song.end {
             tell(from, again && from == song.start);
             let to = (from + STEP as i64).min(song.end);
-            c.curve.turns(from, to).for_each(|t| tell(t.0, false));
+            c.curve.turns(from, to).for_each(|t| tell(t, false));
             from = to;
         }
     }
@@ -358,25 +358,26 @@ pub struct NoteDelay {
     clock: u64,
     /// Keys whose start found no room, a bit each, by channel: their end is dropped too.
     dropped: [u128; 16],
+    room: usize,
     pub out: Vec<MidiEvent>,
 }
 
-impl Default for NoteDelay {
-    fn default() -> Self {
+impl NoteDelay {
+    /// Room for so many events, and for the ends of notes besides.
+    pub fn new(events: usize, spare: usize) -> NoteDelay {
         NoteDelay {
-            queue: std::collections::VecDeque::with_capacity(MAX_EVENTS + SPARE),
+            room: events,
+            queue: std::collections::VecDeque::with_capacity(events + spare),
             clock: 0,
             dropped: [0; 16],
-            out: Vec::with_capacity(MAX_EVENTS + SPARE),
+            out: Vec::with_capacity(events + spare),
         }
     }
-}
 
-impl NoteDelay {
     /// Adds an event of the coming block, `delay` samples later. Allocates nothing.
     pub fn push(&mut self, e: MidiEvent, delay: usize) {
         // Room is kept for the end of every note that sounds.
-        let full = self.queue.len() >= MAX_EVENTS;
+        let full = self.queue.len() >= self.room;
         let dropped = &mut self.dropped[(e.channel & 15) as usize];
         let skip = match e.message {
             Message::On { key, .. } => {

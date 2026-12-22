@@ -108,7 +108,7 @@ impl Place<'_> {
             };
             let marks = w.map.markers().iter().map(|m| m.at + shift);
             let mut cuts: Vec<i64> = marks
-                .chain(self.tempo.points.iter().map(|p| p.at))
+                .chain(self.tempo.active_points().unwrap_or_default().iter().map(|p| p.at))
                 .map(|t| self.tempo.sample_at(t, self.rate))
                 .filter(|&s| s > s0 && s < s1)
                 .collect();

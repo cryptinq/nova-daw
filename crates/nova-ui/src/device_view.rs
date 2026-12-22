@@ -1,4 +1,4 @@
-//! The Device View (`docs/spec/08-devices-racks.md` §1, `docs/spec/09-plugins.md`): the chain
+//! The Device View (`docs/spec/08-devices.md` §1, `docs/spec/09-plugins.md`): the chain
 //! of the selected track, from left to right, with a meter between devices.
 
 use std::collections::{HashMap, HashSet};
@@ -11,7 +11,8 @@ use nova_core::arrangement::{Device, DeviceId, DeviceKind, SideChain, TrackId, T
 use nova_core::automation::ParamId;
 use nova_core::edit::{self, device_mut, find_device};
 use nova_core::mixer::{self, Tap};
-use nova_core::plugin::{Plugin, PluginFormat, PluginId};
+use nova_core::native::{Model, Native, Role as Kind};
+use nova_core::plugin::{Plugin, PluginFormat, PluginId, Settings};
 use nova_core::project::Project;
 use nova_plugins::rack::Trouble;
 
@@ -22,19 +23,20 @@ use crate::plugins::{self, edit_with_states};
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets::{self, MeterView, NumField, Slide, SlideOutput};
+use crate::{native_view, params};
 
 pub const DEFAULT_HEIGHT: f32 = 60.0 * theme::GRID;
 pub const MIN_HEIGHT: f32 = 44.0 * theme::GRID;
 pub const MAX_HEIGHT: f32 = 120.0 * theme::GRID;
-const TITLE: f32 = 7.0 * theme::GRID;
+pub const TITLE: f32 = 7.0 * theme::GRID;
 /// Width of a folded device.
 const FOLDED: f32 = 7.0 * theme::GRID;
 const MIN_CARD: f32 = 60.0 * theme::GRID;
 const METER: f32 = 3.0 * theme::GRID;
-const CELL: egui::Vec2 = vec2(30.0 * theme::GRID, 9.0 * theme::GRID);
+pub const CELL: egui::Vec2 = vec2(30.0 * theme::GRID, 9.0 * theme::GRID);
 const SIDE: f32 = 40.0 * theme::GRID;
 const PAD_MENU: f32 = 5.0 * theme::GRID;
-const GAP: f32 = theme::GRID;
+pub const GAP: f32 = theme::GRID;
 /// Peak fall of the meters, in dB per second.
 const FALL: f32 = 24.0;
 /// Gain of a side-chain source, in dB.
@@ -177,9 +179,17 @@ fn delete(nova: &mut Nova, ids: &[DeviceId]) {
 
 /// Adds a plug-in to the shown track.
 pub fn add_plugin(nova: &mut Nova, id: &PluginId, instrument: bool) {
+    add_device(nova, DeviceKind::Plugin(Box::new(Plugin::new(id.clone(), instrument))));
+}
+
+pub fn add_native(nova: &mut Nova, model: Model) {
+    add_device(nova, DeviceKind::Native(Box::new(Native::new(model))));
+}
+
+pub fn add_device(nova: &mut Nova, kind: DeviceKind) {
     let Some(track) = shown_track(nova) else { return };
     let at = insertion(nova, track);
-    let kind = DeviceKind::Plugin(Box::new(Plugin::new(id.clone(), instrument)));
+    let (instrument, window) = (kind.is_instrument(), matches!(kind, DeviceKind::Plugin(_)));
     let mut new = None;
     let alone = nova.mixer.exclusive_arm;
     nova.history.edit(s::UNDO_ADD_DEVICE, |p| {
@@ -195,7 +205,7 @@ pub fn add_plugin(nova: &mut Nova, id: &PluginId, instrument: bool) {
     });
     if let Some(new) = new {
         nova.device_view.selected = vec![new];
-        if nova.plugins.prefs.auto_open {
+        if window && nova.plugins.prefs.auto_open {
             nova.plugins.want_window(new, false);
         }
     }
@@ -213,40 +223,52 @@ fn set_panel(nova: &mut Nova, id: DeviceId, panel: Vec<u32>) {
     edit_plugin(nova, id, s::UNDO_CONFIGURE, |p| p.panel = Some(panel));
 }
 
-/// Moves controls of a plug-in.
+/// Moves controls of a device or a chain.
 pub fn set_parameters(nova: &mut Nova, id: DeviceId, values: &[(u32, f64)]) {
     automation::control(nova, s::UNDO_PARAMETER, |p| {
-        if let Some(plugin) = device_mut(p, id).and_then(|d| d.plugin_mut()) {
-            plugin.now.values.extend(values.iter().copied());
+        if let Some(d) = device_mut(p, id) {
+            values.iter().for_each(|(k, v)| d.set_value(*k, Some(*v)));
+        } else if let Some(c) = edit::chain_mut(p, id) {
+            values.iter().for_each(|(k, v)| c.set_value(*k, *v));
         }
     });
 }
 
-/// A parameter as it is heard.
-fn value(nova: &Nova, id: DeviceId, param: u32) -> f64 {
-    let p = nova.project();
-    let which = ParamId::Device(id, param);
-    let held = nova.automation.held().into_iter().find(|m| m.param == which).map(|m| m.value);
-    let track = find_device(p, id).and_then(|(t, _)| p.track(t));
-    let driven = || Some(track?.active_envelope(which)?.value_at(nova.shown_position()));
-    held.or_else(driven).or_else(|| Some(nova.plugins.rack.get(id)?.value(param))).unwrap_or(0.0)
-}
-
 /// Switches between the two versions of a device's settings.
 pub fn compare(nova: &mut Nova, id: DeviceId) {
-    let Some(plugin) = plugin_of(nova.project(), id).cloned() else { return };
-    let now = nova.plugins.rack.capture(id, &plugin.now);
-    edit_plugin(nova, id, s::UNDO_COMPARE, |p| {
-        p.now = p.other.take().unwrap_or_else(|| now.clone());
-        p.other = Some(now);
-        p.on_b = !p.on_b;
+    let Some(now) = settings(nova, id) else { return };
+    edit_versions(nova, id, s::UNDO_COMPARE, |current, other, on_b| {
+        *current = other.take().unwrap_or_else(|| now.clone());
+        *other = Some(now);
+        *on_b = !*on_b;
     });
 }
 
 pub fn copy_to_other(nova: &mut Nova, id: DeviceId) {
-    let Some(plugin) = plugin_of(nova.project(), id).cloned() else { return };
-    let now = nova.plugins.rack.capture(id, &plugin.now);
-    edit_plugin(nova, id, s::COPY_TO_OTHER, |p| p.other = Some(now));
+    let Some(now) = settings(nova, id) else { return };
+    edit_versions(nova, id, s::COPY_TO_OTHER, |_, other, _| *other = Some(now));
+}
+
+/// What a device is set to now.
+fn settings(nova: &Nova, id: DeviceId) -> Option<Settings> {
+    match &find_device(nova.project(), id)?.1.kind {
+        DeviceKind::Plugin(p) => Some(nova.plugins.rack.capture(id, &p.now)),
+        DeviceKind::Native(n) => Some(n.now.clone()),
+        _ => None,
+    }
+}
+
+fn edit_versions(
+    nova: &mut Nova,
+    id: DeviceId,
+    label: &'static str,
+    f: impl FnOnce(&mut Settings, &mut Option<Settings>, &mut bool),
+) {
+    nova.history.edit(label, |p| match device_mut(p, id).map(|d| &mut d.kind) {
+        Some(DeviceKind::Plugin(p)) => f(&mut p.now, &mut p.other, &mut p.on_b),
+        Some(DeviceKind::Native(n)) => f(&mut n.now, &mut n.other, &mut n.on_b),
+        _ => {}
+    });
 }
 
 pub fn load_preset(nova: &mut Nova, id: DeviceId, path: &Path) {
@@ -266,8 +288,7 @@ pub fn save_preset(nova: &mut Nova, id: DeviceId, path: &Path) {
 }
 
 fn plugin_of(p: &Project, id: DeviceId) -> Option<&Plugin> {
-    let (t, i) = find_device(p, id)?;
-    p.track(t)?.chain[i].plugin()
+    find_device(p, id)?.1.plugin()
 }
 
 /// Levels along the chain, once per frame.
@@ -345,7 +366,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
 }
 
 fn name(d: &Device) -> String {
-    d.plugin().map_or(String::new(), |p| p.id.name.clone())
+    params::device_name(d)
 }
 
 fn meter(ui: &mut Ui, h: f32, m: MeterView, name: &str) {
@@ -362,13 +383,20 @@ fn meter(ui: &mut Ui, h: f32, m: MeterView, name: &str) {
 }
 
 /// Rows of parameters that fit under the title.
-fn rows(h: f32) -> usize {
+pub fn rows(h: f32) -> usize {
     (((h - TITLE - 2.0 * GAP) / CELL.y).floor() as usize).max(1)
 }
 
 fn width(nova: &Nova, d: &Device, h: f32) -> f32 {
     if nova.device_view.folded.contains(&d.id) {
         return FOLDED;
+    }
+    if let Some(n) = d.native() {
+        return if nova.device_view.compact.contains(&d.id) {
+            MIN_CARD
+        } else {
+            native_view::width(n, h).max(MIN_CARD)
+        };
     }
     let Some(i) = nova.plugins.rack.get(d.id) else { return MIN_CARD };
     let side = if i.side_input() { SIDE + GAP } else { 0.0 };
@@ -382,7 +410,7 @@ fn width(nova: &Nova, d: &Device, h: f32) -> f32 {
 
 fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, color: egui::Color32) {
     let th = Theme::current(ui.ctx());
-    let Some(plugin) = d.plugin() else { return };
+    let label = name(d);
     let selected = nova.device_view.selected.contains(&d.id);
     let folded = nova.device_view.folded.contains(&d.id);
     let edge = if selected { th.accent } else { th.line };
@@ -391,7 +419,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
 
     // Behind the buttons: selection, folding, dragging.
     let back = ui.interact(title, ui.scope_id().with("title"), Sense::click_and_drag());
-    back.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &plugin.id.name));
+    back.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &label));
     if back.clicked() || back.drag_started() {
         let more = ui.input(|i| i.modifiers.command || i.modifiers.shift);
         let v = &mut nova.device_view.selected;
@@ -417,8 +445,8 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
     title_menu(nova, &back, d.id);
 
     let activator = |nova: &mut Nova, ui: &mut Ui| {
-        let label = s::of(s::DEVICE_ACTIVATOR, &plugin.id.name);
-        let r = widgets::toggle(ui, d.on, icon::POWER, &label, color, s::DEVICE_ACTIVATOR);
+        let what = s::of(s::DEVICE_ACTIVATOR, &label);
+        let r = widgets::toggle(ui, d.on, icon::POWER, &what, color, s::DEVICE_ACTIVATOR);
         let id = d.id;
         if let Some((track, _)) = find_device(p, id) {
             automation::attach(nova, ui, &r, track, ParamId::DeviceOn(id));
@@ -435,7 +463,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
     if folded {
         ui.scope_builder(UiBuilder::new().max_rect(r), |ui| activator(nova, ui));
         // The name reads from bottom to top.
-        let galley = ui.painter().layout_no_wrap(plugin.id.name.clone(), theme::body(theme::SIZE_BODY), text);
+        let galley = ui.painter().layout_no_wrap(label.clone(), theme::body(theme::SIZE_BODY), text);
         let clip = Rect::from_min_max(pos2(r.left(), r.top() + TITLE), r.max);
         let at = pos2(r.center().x - galley.size().y / 2.0, r.bottom() - 2.0 * GAP);
         let shape = egui::epaint::TextShape::new(at, galley, text).with_angle(-std::f32::consts::FRAC_PI_2);
@@ -450,7 +478,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
     ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = theme::GRID / 2.0;
-            title_buttons(nova, ui, d.id, plugin);
+            title_buttons(nova, ui, d);
             right = ui.min_rect().left();
         });
     });
@@ -460,7 +488,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
         left = ui.min_rect().right();
     });
     let space = Rect::from_min_max(pos2(left + GAP, bar.top()), pos2(right - GAP, bar.bottom()));
-    let mut job = egui::text::LayoutJob::simple_singleline(plugin.id.name.clone(), theme::body(theme::SIZE_BODY), text);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), theme::body(theme::SIZE_BODY), text);
     job.wrap = egui::text::TextWrapping::truncate_at_width(space.width().max(0.0));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     ui.painter().galley(space.left_center() - vec2(0.0, galley.size().y / 2.0), galley, text);
@@ -499,37 +527,25 @@ fn title_menu(nova: &mut Nova, back: &egui::Response, id: DeviceId) {
 }
 
 /// From right to left.
-fn title_buttons(nova: &mut Nova, ui: &mut Ui, id: DeviceId, plugin: &Plugin) {
+fn title_buttons(nova: &mut Nova, ui: &mut Ui, d: &Device) {
     let th = Theme::current(ui.ctx());
-    let Some(instance) = nova.plugins.rack.get(id) else { return };
-    let has_editor = instance.has_editor();
-    let of = |what: &str| s::of(what, &plugin.id.name);
-
-    let r = widgets::icon_button(ui, icon::FLOPPY_DISK, &of(s::PRESETS), None, s::PRESETS);
-    egui::Popup::menu(&r).show(|ui| {
-        let vst3 = plugin.id.format == PluginFormat::Vst3;
-        let filter: &[&str] = if vst3 { &["vstpreset"] } else { &["fxp", "fxb"] };
-        if ui.button(s::LOAD_PRESET).clicked() {
-            if let Some(path) = rfd::FileDialog::new().add_filter(s::PRESETS, filter).pick_file() {
-                load_preset(nova, id, &path);
-            }
-            ui.close();
+    let id = d.id;
+    let label = name(d);
+    let of = |what: &str| s::of(what, &label);
+    let has_editor = nova.plugins.rack.get(id).is_some_and(|i| i.has_editor());
+    let on_b = match &d.kind {
+        // Nothing to set on a plug-in that is not there.
+        DeviceKind::Plugin(_) if nova.plugins.rack.get(id).is_none() => return,
+        DeviceKind::Plugin(p) => {
+            plugin_presets(nova, ui, id, p);
+            p.on_b
         }
-        if ui.button(s::SAVE_PRESET).clicked() {
-            let suggested = format!("{}.{}", plugin.id.name, filter[0]);
-            let dialog = rfd::FileDialog::new().add_filter(s::PRESETS, filter).set_file_name(suggested);
-            if let Some(mut path) = dialog.save_file() {
-                if path.extension().is_none() {
-                    path.set_extension(filter[0]);
-                }
-                save_preset(nova, id, &path);
-            }
-            ui.close();
-        }
-    });
+        DeviceKind::Native(n) => n.on_b,
+        _ => return,
+    };
 
-    let side = if plugin.on_b { "B" } else { "A" };
-    let r = widgets::toggle(ui, plugin.on_b, side, &of(s::COMPARE), th.accent, s::COMPARE_TIP);
+    let side = if on_b { "B" } else { "A" };
+    let r = widgets::toggle(ui, on_b, side, &of(s::COMPARE), th.accent, s::COMPARE_TIP);
     if r.clicked() {
         compare(nova, id);
     }
@@ -567,8 +583,37 @@ fn title_buttons(nova: &mut Nova, ui: &mut Ui, id: DeviceId, plugin: &Plugin) {
     }
 }
 
+fn plugin_presets(nova: &mut Nova, ui: &mut Ui, id: DeviceId, plugin: &Plugin) {
+    let of = |what: &str| s::of(what, &plugin.id.name);
+    let r = widgets::icon_button(ui, icon::FLOPPY_DISK, &of(s::PRESETS), None, s::PRESETS);
+    egui::Popup::menu(&r).show(|ui| {
+        let vst3 = plugin.id.format == PluginFormat::Vst3;
+        let filter: &[&str] = if vst3 { &["vstpreset"] } else { &["fxp", "fxb"] };
+        if ui.button(s::LOAD_PRESET).clicked() {
+            if let Some(path) = rfd::FileDialog::new().add_filter(s::PRESETS, filter).pick_file() {
+                load_preset(nova, id, &path);
+            }
+            ui.close();
+        }
+        if ui.button(s::SAVE_PRESET).clicked() {
+            let suggested = format!("{}.{}", plugin.id.name, filter[0]);
+            let dialog = rfd::FileDialog::new().add_filter(s::PRESETS, filter).set_file_name(suggested);
+            if let Some(mut path) = dialog.save_file() {
+                if path.extension().is_none() {
+                    path.set_extension(filter[0]);
+                }
+                save_preset(nova, id, &path);
+            }
+            ui.close();
+        }
+    });
+}
+
 fn body_ui(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<Device>, color: egui::Color32) {
     let th = Theme::current(ui.ctx());
+    if d.native().is_some() && !nova.device_view.compact.contains(&d.id) {
+        native_view::body(nova, ui, body, p, d, color);
+    }
     let Some(plugin) = d.plugin() else { return };
     let notice = match (nova.plugins.rack.trouble(d.id), nova.plugins.rack.get(d.id)) {
         (Some(Trouble::Missing), _) => Some((s::PLUGIN_MISSING.to_owned(), false)),
@@ -602,9 +647,10 @@ fn body_ui(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<De
         return;
     }
     let side = body.height() - PAD_MENU;
-    xy_ui(nova, ui, Rect::from_min_size(body.min, vec2(side, body.height())), d.id, plugin, color);
+    let area = Rect::from_min_size(body.min, vec2(side, body.height()));
+    xy_ui(nova, ui, area, p, (d.id, plugin), color);
     body.min.x += side + GAP;
-    params_ui(nova, ui, body, d.id, plugin, color);
+    params_ui(nova, ui, body, p, (d.id, plugin), color);
 }
 
 /// Many plug-ins write numbers with six decimals, more than the panel has room for.
@@ -622,7 +668,14 @@ pub(crate) fn short(text: String) -> String {
 }
 
 /// The parameters of the panel, from top to bottom then left to right.
-fn params_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Plugin, color: egui::Color32) {
+fn params_ui(
+    nova: &mut Nova,
+    ui: &mut Ui,
+    area: Rect,
+    p: &Project,
+    (id, plugin): (DeviceId, &Plugin),
+    color: egui::Color32,
+) {
     let th = Theme::current(ui.ctx());
     let panel = plugins::panel(nova, id);
     let configuring = nova.plugins.configure == Some(id);
@@ -646,7 +699,7 @@ fn params_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Pl
     for (k, param) in panel.iter().enumerate() {
         let Some(instance) = nova.plugins.rack.get(id) else { return };
         let Some(info) = instance.params().iter().find(|p| p.id == *param).cloned() else { continue };
-        let value = value(nova, id, *param);
+        let value = params::heard(nova, p, id, *param);
         let mut text = short(instance.text(*param, value));
         if !info.unit.is_empty() && !text.ends_with(&info.unit) {
             text = format!("{text} {}", info.unit);
@@ -657,19 +710,21 @@ fn params_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Pl
             configure_cell(nova, &mut ui, r, id, &info.name, *param, &panel, &cell);
             continue;
         }
+        let which = ParamId::Device(id, *param);
+        // What a macro moves can only be moved by it.
+        let free = track.and_then(|t| p.track(t)).is_none_or(|t| t.mapped(which).is_none());
         let slide = Slide {
             label: &info.name,
             pos: value as f32,
             default: info.default as f32,
             text,
-            enabled: !info.read_only,
+            enabled: !info.read_only && free,
         };
         let mut out = slide.bar(&mut ui, r.size(), color);
         if let (Some(pos), true) = (&mut out.pos, info.steps > 0) {
             *pos = (*pos * info.steps as f32).round() / info.steps as f32;
         }
         gesture(nova, &out, s::UNDO_PARAMETER, |nova, pos| set_parameters(nova, id, &[(*param, pos as f64)]));
-        let which = ParamId::Device(id, *param);
         if let Some(track) = track {
             automation::mark(nova, &ui, &out.response, track, which);
         }
@@ -737,7 +792,7 @@ fn configure_cell(
 }
 
 /// Undo step of a drag.
-fn gesture(nova: &mut Nova, out: &SlideOutput, label: &'static str, apply: impl FnOnce(&mut Nova, f32)) {
+pub fn gesture(nova: &mut Nova, out: &SlideOutput, label: &'static str, apply: impl FnOnce(&mut Nova, f32)) {
     if out.began {
         nova.history.begin_gesture(label);
     }
@@ -749,14 +804,21 @@ fn gesture(nova: &mut Nova, out: &SlideOutput, label: &'static str, apply: impl 
     }
 }
 
-fn xy_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Plugin, color: egui::Color32) {
+fn xy_ui(
+    nova: &mut Nova,
+    ui: &mut Ui,
+    area: Rect,
+    p: &Project,
+    (id, plugin): (DeviceId, &Plugin),
+    color: egui::Color32,
+) {
     let th = Theme::current(ui.ctx());
     let pad = Rect::from_min_size(area.min, vec2(area.width(), area.height() - PAD_MENU)).shrink(1.0);
     let resp = ui.interact(pad, ui.scope_id().with("xy"), Sense::click_and_drag());
     let label = s::of(s::XY_PAD, &plugin.id.name);
     resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, &label));
     ui.painter().rect(pad, theme::RADIUS, th.lane, Stroke::new(1.0, th.line), StrokeKind::Inside);
-    let value = |k: Option<u32>| k.map(|k| value(nova, id, k) as f32);
+    let value = |k: Option<u32>| k.map(|k| params::heard(nova, p, id, k) as f32);
     let (x, y) = (value(plugin.xy[0]), value(plugin.xy[1]));
     let inner = pad.shrink(theme::GRID);
     let at = pos2(
@@ -898,10 +960,18 @@ fn sidechain_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, p: &Project, d: &Arc<D
     }
 }
 
-/// The button at the end of the chain: every effect that is installed, with a search field.
+/// Something that can be added to a chain.
+#[derive(Debug, Clone)]
+enum Offer {
+    Native(Model),
+    Plugin(PluginId, bool),
+}
+
+/// The button at the end of the chain: the devices of Nova, then every plug-in that is
+/// installed, with a search field.
 fn add_button(nova: &mut Nova, ui: &mut Ui) {
-    let r = ui.button(format!("{} {}", icon::PLUS, s::ADD_PLUGIN));
-    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, s::ADD_PLUGIN));
+    let r = ui.button(format!("{} {}", icon::PLUS, s::ADD_DEVICE));
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, s::ADD_DEVICE));
     if r.clicked() {
         nova.device_view.search.clear();
     }
@@ -909,60 +979,72 @@ fn add_button(nova: &mut Nova, ui: &mut Ui) {
     egui::Popup::menu(&r).close_behavior(close).show(|ui| {
         ui.set_min_width(80.0 * theme::GRID);
         let field = egui::TextEdit::singleline(&mut nova.device_view.search)
-            .hint_text(s::SEARCH_PLUGINS)
+            .hint_text(s::SEARCH_DEVICES)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY);
         let field = ui.add(field);
-        field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, s::SEARCH_PLUGINS));
+        field.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, s::SEARCH_DEVICES));
         if r.clicked() {
             field.request_focus();
         }
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let words: Vec<String> = nova.device_view.search.split_whitespace().map(str::to_lowercase).collect();
-        // Instruments go on MIDI tracks only.
-        let midi = shown_track(nova).and_then(|t| nova.project().track(t)).is_some_and(|t| t.kind == TrackKind::Midi);
-        let found: Vec<_> = nova
-            .plugins
-            .catalog
-            .entries()
-            .into_iter()
-            .filter(|e| midi || !e.instrument)
-            .filter(|e| {
-                let kinds = e.categories.join(" ");
-                let text = format!("{} {} {} {kinds}", e.id.name, e.id.vendor, e.id.format.name()).to_lowercase();
-                words.iter().all(|w| text.contains(w))
-            })
-            .cloned()
-            .collect();
-        let mut chosen = found.first().filter(|_| enter).cloned();
+        let found = offers(nova);
+        let mut chosen = found.first().filter(|_| enter).map(|f| f.0.clone());
         if found.is_empty() {
             ui.label(s::NO_PLUGIN_FOUND);
         }
         let line = theme::CONTROL_HEIGHT;
         egui::ScrollArea::vertical().max_height(80.0 * theme::GRID).show_rows(ui, line, found.len(), |ui, range| {
             let th = Theme::current(ui.ctx());
-            for e in &found[range] {
+            for (offer, label, about) in &found[range] {
                 let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), line), Sense::click());
-                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &e.id.name));
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
                 if resp.hovered() {
                     ui.painter().rect_filled(row, theme::RADIUS, th.lane);
                 }
                 let (name, info) = (theme::body(theme::SIZE_BODY), theme::body(theme::SIZE_SMALL));
                 let at = row.left_center() + vec2(theme::GRID, 0.0);
-                ui.painter().text(at, Align2::LEFT_CENTER, &e.id.name, name, th.text);
-                let text = format!("{} · {}", e.id.vendor, e.id.format.name());
+                ui.painter().text(at, Align2::LEFT_CENTER, label, name, th.text);
                 let at = row.right_center() - vec2(theme::GRID, 0.0);
-                ui.painter().text(at, Align2::RIGHT_CENTER, text, info, th.text3);
+                ui.painter().text(at, Align2::RIGHT_CENTER, about, info, th.text3);
                 if resp.clicked() {
-                    chosen = Some(e.clone());
+                    chosen = Some(offer.clone());
                 }
             }
         });
-        if let Some(e) = chosen {
-            add_plugin(nova, &e.id, e.instrument);
+        if let Some(o) = chosen {
+            match o {
+                Offer::Native(m) => add_native(nova, m),
+                Offer::Plugin(id, instrument) => add_plugin(nova, &id, instrument),
+            }
             ui.close();
         }
     });
+}
+
+/// What the shown track takes and the search keeps: the name, and what it is.
+fn offers(nova: &Nova) -> Vec<(Offer, String, String)> {
+    let words: Vec<String> = nova.device_view.search.split_whitespace().map(str::to_lowercase).collect();
+    let keep = |text: String| words.iter().all(|w| text.to_lowercase().contains(w));
+    // Instruments and MIDI effects go on MIDI tracks only.
+    let midi = shown_track(nova).and_then(|t| nova.project().track(t)).is_some_and(|t| t.kind == TrackKind::Midi);
+    let own = Model::ALL.into_iter().filter(|m| midi || m.role() == Kind::Audio).map(|m| {
+        let kind = match m.role() {
+            Kind::Midi => s::ROLE_MIDI,
+            Kind::Instrument => s::ROLE_INSTRUMENT,
+            Kind::Audio => s::ROLE_AUDIO,
+        };
+        (Offer::Native(m), s::native(m.name()).to_owned(), kind.to_owned())
+    });
+    let own = own.filter(|(_, name, kind)| keep(format!("{name} {kind}")));
+    let plugins = nova.plugins.catalog.entries().into_iter().filter(|e| midi || !e.instrument);
+    let plugins = plugins
+        .filter(|e| keep(format!("{} {} {} {}", e.id.name, e.id.vendor, e.id.format.name(), e.categories.join(" "))));
+    let plugins = plugins.map(|e| {
+        let about = format!("{} · {}", e.id.vendor, e.id.format.name());
+        (Offer::Plugin(e.id.clone(), e.instrument), e.id.name.clone(), about)
+    });
+    own.chain(plugins).collect()
 }
 
 /// Devices dragged by their title: in this chain, or onto the header or strip of a track.

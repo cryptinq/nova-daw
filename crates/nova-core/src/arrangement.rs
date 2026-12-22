@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::automation::{Envelope, ParamId};
 use crate::clip_envelope::ClipEnvelopes;
 use crate::mixer::{Input, MidiRouting, Mixer, Monitor, Routing, Tap};
+use crate::native::{Native, Role};
 use crate::notes::Midi;
 use crate::plugin::Plugin;
+use crate::rack::Rack;
 use crate::time::Ticks;
 use crate::warp::Warp;
 
@@ -87,19 +89,58 @@ pub enum DeviceKind {
     /// For the tests of the engine; never offered in the interface.
     Probe(Probe),
     Plugin(Box<Plugin>),
+    Native(Box<Native>),
+    Rack(Box<Rack>),
 }
 
 impl DeviceKind {
+    pub fn role(&self) -> Role {
+        match self {
+            DeviceKind::Probe(p) if *p == Probe::Keys => Role::Instrument,
+            DeviceKind::Plugin(p) if p.instrument => Role::Instrument,
+            DeviceKind::Probe(_) | DeviceKind::Plugin(_) => Role::Audio,
+            DeviceKind::Native(n) => n.model.role(),
+            DeviceKind::Rack(r) => r.kind.role(),
+        }
+    }
+
     /// Turns notes into sound.
     pub fn is_instrument(&self) -> bool {
-        match self {
-            DeviceKind::Probe(p) => *p == Probe::Keys,
-            DeviceKind::Plugin(p) => p.instrument,
-        }
+        self.role() == Role::Instrument
     }
 }
 
 impl Device {
+    pub fn native(&self) -> Option<&Native> {
+        if let DeviceKind::Native(n) = &self.kind { Some(n) } else { None }
+    }
+
+    pub fn native_mut(&mut self) -> Option<&mut Native> {
+        if let DeviceKind::Native(n) = &mut self.kind { Some(n) } else { None }
+    }
+
+    pub fn rack(&self) -> Option<&Rack> {
+        if let DeviceKind::Rack(r) = &self.kind { Some(r) } else { None }
+    }
+
+    pub fn rack_mut(&mut self) -> Option<&mut Rack> {
+        if let DeviceKind::Rack(r) = &mut self.kind { Some(r) } else { None }
+    }
+
+    /// Puts a parameter somewhere; `None` takes back what the document knew.
+    pub fn set_value(&mut self, param: u32, v: Option<f64>) {
+        let settings = match &mut self.kind {
+            DeviceKind::Plugin(p) => &mut p.now,
+            DeviceKind::Native(n) if n.model.spec(param).is_some() => &mut n.now,
+            DeviceKind::Rack(r) => return v.into_iter().for_each(|v| r.set_value(param, v)),
+            _ => return,
+        };
+        match v {
+            Some(v) => settings.values.insert(param, v),
+            None => settings.values.remove(&param),
+        };
+    }
+
     pub fn plugin(&self) -> Option<&Plugin> {
         match &self.kind {
             DeviceKind::Plugin(p) => Some(p),

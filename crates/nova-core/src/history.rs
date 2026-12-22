@@ -42,6 +42,7 @@ impl History {
         let before = self.project.clone();
         f(&mut self.project);
         crate::lead::refresh(&mut self.project);
+        crate::rack::refresh(&mut self.project);
         if self.project == before {
             return;
         }
@@ -63,6 +64,7 @@ impl History {
         let f = |p: &mut Project| {
             f(p);
             crate::lead::refresh(p);
+            crate::rack::refresh(p);
         };
         f(&mut self.project);
         self.undo.iter_mut().chain(&mut self.redo).for_each(|s| f(&mut s.before));

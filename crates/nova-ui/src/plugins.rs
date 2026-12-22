@@ -310,7 +310,7 @@ fn apply(nova: &mut Nova, ctx: &egui::Context, change: Change, now: f64) {
 pub fn take_state(nova: &mut Nova, id: DeviceId, label: &'static str) {
     let project = nova.history.project();
     let Some(now) = find_device(project, id)
-        .and_then(|(t, i)| Some(project.track(t)?.chain[i].plugin()?.now.clone()))
+        .and_then(|(_, d)| Some(d.plugin()?.now.clone()))
         .map(|now| nova.plugins.rack.capture(id, &now))
     else {
         return;
@@ -347,7 +347,7 @@ pub fn edit_with_states<R: Default>(
 /// Parameters shown for a device, in order.
 pub fn panel(nova: &Nova, id: DeviceId) -> Vec<u32> {
     let p = nova.project();
-    let chosen = find_device(p, id).and_then(|(t, i)| p.track(t)?.chain[i].plugin()?.panel.clone());
+    let chosen = find_device(p, id).and_then(|(_, d)| d.plugin()?.panel.clone());
     let Some(instance) = nova.plugins.rack.get(id) else { return Vec::new() };
     let mut v = match chosen {
         Some(v) => v.into_iter().filter(|k| instance.params().iter().any(|p| p.id == *k)).collect(),
