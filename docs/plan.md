@@ -13,7 +13,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 6 | Automation | fait |
 | 7 | Enregistrement et comping | fait |
 | 8 | Warp | fait |
-| 9 | Devices natifs et racks | à faire |
+| 9 | Devices natifs et racks | fait |
 | 10 | Navigateur, projets, export | à faire |
 | 11 | Finitions et distribution | à faire |
 
@@ -224,6 +224,14 @@ Critères :
 - Réponse mesurée de l'EQ à 0,1 dB de la théorie. Courbe statique du compresseur à 0,2 dB près.
 - Zones de touches, de vélocité et de chaînes, choke groups et macros couverts par des tests.
 - Aucun paramètre ne produit de clic audible quand on le balaie (spectre vérifié sur une sinusoïde).
+
+État au 22/12/2026 (`decisions/0021`, `0022`, `0023`) :
+
+- Racks MIDI, audio, instrument et Drum Rack : chaînes imbriquées, zones, choke, retours, seize macros, mappage, variations. Une piste ou un side-chain peut prendre le son d'une chaîne, avant ou après son mixer.
+- Devices : utilitaire, EQ 8 bandes, compresseur, filtre, delay, réverbération, saturation, limiteur, sampler, synthé soustractif, et les sept effets MIDI.
+- « Slice to New MIDI Track » : identique au clip au bit près, hors des 2 ms de fondu à la fin de chaque tranche.
+- Critères : EQ à 0,1 dB, compresseur à 0,2 dB, zones, choke et macros testés, aucun clic au balayage de tous les paramètres. Le rendu n'alloue rien, vérifié avec chaque device automatisé dans un rack.
+- Reporté, absent de l'interface : warp dans le sampler ; Hot-Swap et presets des devices et des racks (phase 10) ; groove de l'arpégiateur (phase 11) ; sortie d'un retour de Drum Rack vers ceux du morceau ; extraction d'une chaîne avec ses notes ; devices de priorité 2, à ta demande.
 
 ## Phase 10 : navigateur, projets, export
 

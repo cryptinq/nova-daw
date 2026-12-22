@@ -124,7 +124,8 @@ pub enum Tap {
     PostFx,
     #[default]
     PostMixer,
-    /// Extra output of a device, counted from 1.
+    /// Extra output of a device, counted from 1. Of a chain of a rack, which shares the ids
+    /// of devices: 1 before its mixer, 2 after.
     Aux {
         device: DeviceId,
         bus: u8,

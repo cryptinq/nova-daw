@@ -120,3 +120,17 @@ Lancement : `pw-jack cargo run --release -p nova-app`. Sélectionne un clip audi
 - [ ] **Lead.** Mets un morceau en « Lead » : le tempo et le métronome le suivent. Clic droit sur le tempo, « Unfollow Tempo Automation ».
 - [ ] **Modulation.** Onglet « Envelopes », « Transposition » puis « Sample Offset » sur une boucle en Beats.
 - [ ] **Beaucoup de pistes Complex.** Lance la lecture au milieu d'un projet qui en a dix ou plus : note s'il y a une coupure au départ.
+
+## Phase 9 : devices natifs et racks
+
+Lancement : `pw-jack cargo run --release -p nova-app`. Sélectionne une piste, `Ctrl+Alt+4`, « Add Device ».
+
+- [ ] **Effets à l'oreille.** Chacun des huit sur une boucle connue, réglages extrêmes compris. Tourne les réglages pendant la lecture : aucun clic.
+- [ ] **EQ.** Glisse les poignées, molette pour la largeur, casque pour écouter une bande. Le spectre suit le son.
+- [ ] **Compresseur.** Side-chain depuis une grosse caisse : la réduction affichée correspond à ce que tu entends.
+- [ ] **Effets MIDI.** Arpégiateur puis gamme devant un instrument, joue au clavier : ni note bloquée, ni retard.
+- [ ] **Sampler.** Dépose un son dans la vue des devices. Règle début, longueur, boucle et fondu à la souris. Passe en « Slicing » : joue les tranches à partir de C1, double-clic pour en ajouter une.
+- [ ] **Synthé.** Fais une basse, une nappe et un lead. « Mono » avec Legato et Glide, « Unison », modulation par la molette.
+- [ ] **Racks.** `Ctrl+G` sur deux devices, ajoute une chaîne, mappe un réglage sur une macro, enregistre une variation. `Ctrl+Shift+G` défait le rack.
+- [ ] **Drum Rack.** Dépose plusieurs sons sur un pad vide : ils remplissent les suivants. Échange deux pads, puis réunis-les avec `Alt`. Mets les deux charlestons dans le même « Choke ». `D` passe du rack au pad.
+- [ ] **Tranches.** Clic droit sur une boucle de batterie, « Slice to New MIDI Track… ». Coupe l'original : le résultat sonne pareil. Déplace des notes.

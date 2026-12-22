@@ -883,6 +883,38 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_is_taken_before_and_after_its_mixer() {
+        use nova_core::edit::Home;
+        use nova_core::rack::{Rack, RackKind};
+        let (mut p, lib, t) = twins(2);
+        // The first track plays through a rack: a late chain, and one that is quieter.
+        let kind = DeviceKind::Rack(Box::new(Rack::new(RackKind::Audio)));
+        let rack = nova_core::edit::insert_device(&mut p, t[0], 0, kind).unwrap();
+        let a = nova_core::rack_edit::add_chain(&mut p, rack, false).unwrap();
+        let b = nova_core::rack_edit::add_chain(&mut p, rack, false).unwrap();
+        nova_core::edit::insert_device(&mut p, Home::Chain(a), 0, DeviceKind::Probe(Probe::Delay(480))).unwrap();
+        nova_core::edit::chain_mut(&mut p, b).unwrap().volume_db = -6.0;
+        track_mut(&mut p, t[0]).unwrap().routing.output = Output::SendsOnly;
+        // The other one, inverted, against what is taken of it.
+        insert(&mut p, t[1], Probe::Invert, None);
+        let bus = add_track(&mut p, TrackKind::Audio, None);
+        let first = t[0];
+        let take = |p: &mut Project, chain, bus_: u8, db: f32| {
+            let t = track_mut(p, bus).unwrap();
+            t.routing.input = Input::Track { track: first, tap: Tap::Aux { device: chain, bus: bus_ } };
+            t.routing.monitor = Monitor::In;
+            t.mixer.volume_db = db;
+        };
+        for (chain, bus, db_) in [(a, 1, 0.0), (a, 2, 0.0), (b, 1, 0.0), (b, 2, 6.0)] {
+            take(&mut p, chain, bus, db_);
+            assert!(db(&out(&p, &lib, 48_000)) < -110.0, "{chain:?} {bus}");
+        }
+        // Gone with its chain.
+        nova_core::rack_edit::delete_chains(&mut p, &[b]);
+        assert_eq!(p.track(bus).unwrap().routing.input, Input::None);
+    }
+
+    #[test]
     fn plugins_get_the_transport_of_what_they_hear() {
         let (mut p, mut lib, t) = twins(1);
         p.loop_on = true;

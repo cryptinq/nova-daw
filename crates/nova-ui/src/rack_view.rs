@@ -283,7 +283,7 @@ pub fn body(nova: &mut Nova, ui: &mut Ui, body: Rect, p: &Project, d: &Arc<Devic
 }
 
 /// A return without a name has its letter.
-fn row_name(p: &Project, r: &Rack, c: &Chain) -> String {
+pub fn row_name(p: &Project, r: &Rack, c: &Chain) -> String {
     let k = r.returns.iter().position(|x| x.id == c.id).filter(|_| c.name_is_auto);
     k.map_or_else(|| chain_name(p, c), s::return_chain)
 }

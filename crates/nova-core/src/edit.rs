@@ -485,7 +485,7 @@ pub fn delete_devices(p: &mut Project, ids: &[DeviceId]) {
 pub(crate) fn follow_devices(p: &mut Project) {
     automation::follow(p);
     let at: Vec<(DeviceId, TrackId)> =
-        p.all_tracks().flat_map(|t| t.devices().into_iter().map(|d| (d.id, t.id))).collect();
+        p.all_tracks().flat_map(|t| rack::items(&t.chain).into_iter().map(|i| (i.id(), t.id))).collect();
     let home = |tap: &Tap, track: TrackId| match tap {
         Tap::Aux { device, .. } => at.iter().find(|(d, _)| d == device).map(|(_, t)| *t),
         _ => Some(track),

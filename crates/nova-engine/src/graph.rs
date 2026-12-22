@@ -277,7 +277,14 @@ impl GraphPlan {
         let mut after = vec![0i64; tracks.len()];
         let mut nodes: Vec<Option<NodePlan>> = tracks.iter().map(|_| None).collect();
         // Latency at the output of each device that has extra outputs.
-        let mut aux_at: std::collections::HashMap<DeviceId, (usize, i64)> = Default::default();
+        let mut aux_at: std::collections::HashMap<DeviceId, chain::Extra> = Default::default();
+        let taken = |tap: Tap| if let Tap::Aux { device, .. } = tap { Some(device) } else { None };
+        let inputs = tracks.iter().filter_map(|t| match t.routing.input {
+            Input::Track { tap, .. } => taken(tap),
+            _ => None,
+        });
+        let sides = tracks.iter().flat_map(|t| t.devices()).filter_map(|d| taken(d.sidechain?.tap));
+        let tapped: std::collections::HashSet<DeviceId> = inputs.chain(sides).collect();
         // Negative track delays play earlier: the others wait.
         let shift = |i: usize, tap: Tap, kind: EdgeKind| -> i64 {
             let moved = tap == Tap::PostMixer || kind == EdgeKind::Send;
@@ -295,7 +302,7 @@ impl GraphPlan {
                 }
                 let l = match e.tap {
                     Tap::PreFx => before[a],
-                    Tap::Aux { device, .. } => aux_at.get(&device).map_or(after[a], |(_, at)| *at),
+                    Tap::Aux { device, .. } => aux_at.get(&device).map_or(after[a], |x| x.at),
                     _ => after[a],
                 };
                 l - shift(a, e.tap, e.kind)
@@ -318,6 +325,7 @@ impl GraphPlan {
                 ready: &ready,
                 devices: Vec::new(),
                 places: Vec::new(),
+                tapped: &|id| tapped.contains(&id),
                 extra: Vec::new(),
             };
             let at = row.row(&t.chain, start, 0, false);
@@ -332,11 +340,7 @@ impl GraphPlan {
                 };
                 let aux = match e.tap {
                     // Silent when the device is off, missing, or has fewer outputs.
-                    Tap::Aux { device, bus } => {
-                        let k = aux_at.get(&device)?.0;
-                        let n = nodes[*a].as_ref()?.devices[k].extra_outputs();
-                        Some((k, (bus as usize).checked_sub(1).filter(|b| *b < n)?))
-                    }
+                    Tap::Aux { device, bus } => Some(aux_at.get(&device)?.bus(bus)?),
                     _ => None,
                 };
                 let sent = matches!(e.kind, EdgeKind::Send) && e.db != CUT;
@@ -413,9 +417,8 @@ impl GraphPlan {
                 let (aux, at) = match tap {
                     Tap::PreFx => (None, before[src]),
                     Tap::Aux { device, bus } => {
-                        let (k, at) = *aux_at.get(&device)?;
-                        let n = nodes[src].as_ref()?.devices[k].extra_outputs();
-                        (Some((k, (bus as usize).checked_sub(1).filter(|b| *b < n)?)), at)
+                        let x = aux_at.get(&device)?;
+                        (Some(x.bus(bus)?), x.at)
                     }
                     _ => (None, after[src]),
                 };

@@ -1273,7 +1273,9 @@ fn sidechain_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, p: &Project, d: &Arc<D
             ui.close();
         }
         for t in p.all_tracks().filter(|t| Some(t.id) != home && t.kind != TrackKind::Main) {
-            let tap = side.map_or(Tap::PostFx, |c| c.tap);
+            // An output of the other track says nothing of this one.
+            let kept = side.map(|c| c.tap).filter(|t| !matches!(t, Tap::Aux { .. }));
+            let tap = kept.unwrap_or(Tap::PostFx);
             let new = Some(SideChain { track: t.id, tap, ..side.unwrap_or(SideChain::new(t.id, tap)) });
             let ok = mixer::allowed(p, |p| {
                 if let Some(d) = device_mut(p, d.id) {
@@ -1289,9 +1291,12 @@ fn sidechain_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, p: &Project, d: &Arc<D
         }
     });
     let Some(side) = side else { return };
-    widgets::menu_button(ui, crate::strip::tap_name(side.tap), &s::of(s::SIDECHAIN_TAP, &dev), w, |ui| {
-        for tap in [Tap::PreFx, Tap::PostFx, Tap::PostMixer] {
-            if ui.radio(side.tap == tap, crate::strip::tap_name(tap)).clicked() {
+    let extra = p.track(side.track).map_or(Vec::new(), |t| crate::strip::extra_taps(nova, t));
+    let now = crate::strip::tap_text(p, side.tap);
+    widgets::menu_button(ui, &now, &s::of(s::SIDECHAIN_TAP, &dev), w, |ui| {
+        let own = [Tap::PreFx, Tap::PostFx, Tap::PostMixer].into_iter();
+        for tap in own.chain(extra.into_iter().flat_map(|x| x.1)) {
+            if ui.radio(side.tap == tap, crate::strip::tap_text(p, tap)).clicked() {
                 set(nova, Some(SideChain { tap, ..side }));
                 ui.close();
             }

@@ -115,6 +115,8 @@ pub struct RackPlan {
     selector: f64,
     select: Option<Moving>,
     filter_controllers: bool,
+    /// Chains that something listens to: each has two outputs, before and after its mixer.
+    taps: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,7 +175,8 @@ impl DevicePlan {
     }
 
     pub fn extra_outputs(&self) -> usize {
-        self.hosted.as_ref().map_or(0, |h| h.0.extra_outputs())
+        let taps = self.rack.as_ref().map_or(0, |r| 2 * r.taps.len());
+        self.hosted.as_ref().map_or(taps, |h| h.0.extra_outputs())
     }
 }
 
@@ -182,7 +185,27 @@ impl RackPlan {
         let chain = |(a, b): (&ChainPlan, &ChainPlan)| {
             (a.id, &a.devices, a.wait, a.send_wait) == (b.id, &b.devices, b.wait, b.send_wait)
         };
-        (self.chains.len(), self.returns) == (o.chains.len(), o.returns) && self.chains.iter().zip(&o.chains).all(chain)
+        (self.chains.len(), self.returns, &self.taps) == (o.chains.len(), o.returns, &o.taps)
+            && self.chains.iter().zip(&o.chains).all(chain)
+    }
+}
+
+/// Where the outputs of a device, or of a chain, are.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Extra {
+    /// The device that has them, the first one, and how many there are.
+    pub device: usize,
+    pub first: usize,
+    pub n: usize,
+    /// Latency there.
+    pub at: i64,
+}
+
+impl Extra {
+    /// Place of one, counted from 1. `None`: there is no such output.
+    pub fn bus(&self, bus: u8) -> Option<(usize, usize)> {
+        let k = usize::from(bus).checked_sub(1).filter(|k| *k < self.n)?;
+        Some((self.device, self.first + k))
     }
 }
 
@@ -201,8 +224,10 @@ pub(crate) struct Compiler<'a> {
     pub devices: Vec<DevicePlan>,
     /// Of each device of the document, when it runs: where it starts, and its place here.
     pub places: Vec<Option<(i64, usize)>>,
-    /// Latency after the devices that have extra outputs.
-    pub extra: Vec<(DeviceId, (usize, i64))>,
+    /// Chains that are taken from.
+    pub tapped: &'a dyn Fn(DeviceId) -> bool,
+    /// Devices and chains with outputs of their own.
+    pub extra: Vec<(DeviceId, Extra)>,
 }
 
 impl Compiler<'_> {
@@ -259,13 +284,14 @@ impl Compiler<'_> {
             });
             at = ready + if self.compensation { latency as i64 } else { 0 };
             if let Some(r) = d.rack() {
-                let (plan, end) = self.rack(d.id, r, ready, upstream);
+                let (plan, end) = self.rack((d.id, k), r, ready, upstream);
                 (self.devices[k].rack, self.devices[k].end) = (Some(plan), self.devices.len());
                 self.devices[k].latency = (end - ready).max(0) as usize;
                 at = end;
             }
-            if self.devices[k].extra_outputs() > 0 {
-                self.extra.push((d.id, (k, at)));
+            let n = self.devices[k].extra_outputs();
+            if n > 0 && d.rack().is_none() {
+                self.extra.push((d.id, Extra { device: k, first: 0, n, at }));
             }
             if d.kind.role() == Role::Midi {
                 upstream = mixed(upstream, d.id.0);
@@ -280,12 +306,13 @@ impl Compiler<'_> {
         self.places.extend(std::iter::repeat_n(None, n));
     }
 
-    fn rack(&mut self, id: DeviceId, r: &Rack, at: i64, upstream: u64) -> (RackPlan, i64) {
+    fn rack(&mut self, (id, k): (DeviceId, usize), r: &Rack, at: i64, upstream: u64) -> (RackPlan, i64) {
         let mut chains: Vec<(ChainPlan, i64)> = Vec::new();
         let mut end = at;
         // The returns start once every chain is done.
         let mut bottom = at;
         let mut returns = 0;
+        let mut taps = Vec::new();
         let running = |c: &Chain| c.on || self.curves.get(self.t, ParamId::DeviceOn(c.id)).is_some();
         let on: Vec<bool> = r.all_chains().map(running).collect();
         let kept: Vec<usize> = (0..r.returns.len()).filter(|i| on[r.chains.len() + i]).collect();
@@ -302,6 +329,10 @@ impl Compiler<'_> {
             let first = self.devices.len();
             let out = self.row(&c.devices, if back { bottom } else { at }, mixed(upstream, c.id.0), true);
             end = end.max(out);
+            if r.kind != RackKind::Midi && (self.tapped)(c.id) {
+                self.extra.push((c.id, Extra { device: k, first: 2 * taps.len(), n: 2, at: out }));
+                taps.push(chains.len());
+            }
             let moving = |k: u32| self.curves.get(self.t, ParamId::Device(c.id, k));
             let still = |k: u32| Moving::still(c.value(k).unwrap_or(0.0));
             let parts = [moving(rack::VOLUME), moving(rack::PAN), self.curves.get(self.t, ParamId::DeviceOn(c.id))];
@@ -351,6 +382,7 @@ impl Compiler<'_> {
             selector: r.selector,
             select: self.curves.get(self.t, ParamId::Device(id, SELECTOR)),
             filter_controllers: r.filter_controllers,
+            taps,
         };
         (plan, end)
     }
@@ -717,7 +749,7 @@ impl Pass<'_> {
             }
         }
         if let (Some(rp), Some(rs)) = (&dp.rack, &mut d.rack) {
-            self.rack(k, (rp, rs, inner), shared, io, &mut d.notes);
+            self.rack(k, (rp, rs, inner, &mut d.aux), shared, io, &mut d.notes);
         } else if let Some(p) = &mut d.processor {
             let mut none = Vec::new();
             let (events, out, active) = match &mut d.notes {
@@ -769,7 +801,7 @@ impl Pass<'_> {
     fn rack(
         &self,
         k: usize,
-        (rp, rs, inner): (&RackPlan, &mut RackState, &mut [DeviceState]),
+        (rp, rs, inner, aux): (&RackPlan, &mut RackState, &mut [DeviceState], &mut [Stereo<f32>]),
         shared: &mut Shared<'_>,
         io: &mut Stereo<f32>,
         notes: &mut Option<Notes>,
@@ -832,6 +864,13 @@ impl Pass<'_> {
             }
             let ChainState { events, buf, .. } = cs;
             self.row(cp.devices.clone(), mine, shared, buf, events, (None, None));
+            let tap = rp.taps.iter().position(|t| *t == i);
+            let mut keep = |k: usize, buf: &Stereo<f32>| {
+                if let Some(t) = tap {
+                    aux[2 * t + k].iter_mut().zip(buf).for_each(|(a, b)| a[..n].copy_from_slice(&b[..n]));
+                }
+            };
+            keep(0, buf);
             for f in 0..n {
                 if f % STEP == 0 {
                     let end = (f + STEP).min(n);
@@ -861,6 +900,7 @@ impl Pass<'_> {
                 rs.sum[0][f] += f64::from(l);
                 rs.sum[1][f] += f64::from(r);
             }
+            keep(1, &cs.buf);
             if let Some((_, m)) = self.meters.chains.iter().find(|(id, _)| *id == cp.id) {
                 m.raise_all(&cs.buf, n);
             }

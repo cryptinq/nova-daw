@@ -445,9 +445,42 @@ pub fn tap_name(tap: Tap) -> &'static str {
     }
 }
 
-fn plugin_output(p: &Project, device: DeviceId, bus: u8) -> String {
-    let found = nova_core::edit::find_device(p, device).map(|(_, d)| crate::params::device_name(d));
-    s::plugin_output(&found.unwrap_or_default(), bus as usize)
+/// Name of an output of a device, or of a chain.
+fn extra_name(p: &Project, id: DeviceId, bus: u8) -> String {
+    let edit = nova_core::edit::find_device(p, id).map(|(_, d)| crate::params::device_name(d));
+    if let Some(name) = edit {
+        return s::plugin_output(&name, bus as usize);
+    }
+    let rack = nova_core::edit::rack_of(p, id);
+    let chain = rack.and_then(|d| Some((d, d.rack()?, d.rack()?.chain(id)?)));
+    let Some((d, r, c)) = chain else { return s::PLUGIN_OUTPUT.to_owned() };
+    let place = if bus == 1 { s::POST_FX } else { s::POST_MIXER };
+    format!("{} · {} · {place}", crate::params::device_name(d), crate::rack_view::row_name(p, r, c))
+}
+
+/// Text of a place where a track is taken from.
+pub fn tap_text(p: &Project, tap: Tap) -> String {
+    match tap {
+        Tap::Aux { device, bus } => extra_name(p, device, bus),
+        tap => tap_name(tap).to_owned(),
+    }
+}
+
+/// Places where a track can be taken from, in its devices and its racks: a menu for each rack.
+pub fn extra_taps(nova: &Nova, src: &Track) -> Vec<(Option<String>, Vec<Tap>)> {
+    let hosted = nova.plugins.rack.hosted();
+    let mut out = Vec::new();
+    for d in src.devices() {
+        let n = hosted.get(&d.id).map_or(0, |h| h.extra_outputs()).min(u8::MAX as usize) as u8;
+        if n > 0 {
+            out.push((None, (1..=n).map(|bus| Tap::Aux { device: d.id, bus }).collect()));
+        }
+        if let Some(r) = d.rack().filter(|r| r.kind != nova_core::rack::RackKind::Midi) {
+            let of = |c: &nova_core::rack::Chain| [1, 2].map(|bus| Tap::Aux { device: c.id, bus });
+            out.push((Some(crate::params::device_name(d)), r.all_chains().flat_map(of).collect()));
+        }
+    }
+    out
 }
 
 /// Applies a route to the selection; refused choices are greyed beforehand.
@@ -611,7 +644,7 @@ pub fn input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
         Input::None => s::NO_INPUT.to_owned(),
         Input::External { first, stereo } => input_text(first, stereo),
         Input::Main => s::RESAMPLING.to_owned(),
-        Input::Track { tap: Tap::Aux { device, bus }, .. } => plugin_output(&p, device, bus),
+        Input::Track { tap: tap @ Tap::Aux { .. }, .. } => tap_text(&p, tap),
         Input::Track { track, tap } => {
             format!("{} · {}", p.track(track).map_or("", |t| &t.name), tap_name(tap))
         }
@@ -652,23 +685,30 @@ pub fn input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
         ui.separator();
         for src in p.all_tracks().filter(|o| o.id != t.id && o.kind != TrackKind::Main) {
             ui.menu_button(&src.name, |ui| {
-                let taps = [Tap::PreFx, Tap::PostFx, Tap::PostMixer].map(|t| (t, tap_name(t).to_owned()));
-                let extra = src.devices().into_iter().flat_map(|d| {
-                    let n = nova.plugins.rack.hosted().get(&d.id).map_or(0, |h| h.extra_outputs());
-                    (1..=n.min(u8::MAX as usize) as u8).map(|bus| (Tap::Aux { device: d.id, bus }, d.id, bus))
-                });
-                let extra: Vec<_> = extra.map(|(tap, d, bus)| (tap, plugin_output(&p, d, bus))).collect();
-                for (tap, text) in taps.into_iter().chain(extra) {
+                let taps = [Tap::PreFx, Tap::PostFx, Tap::PostMixer];
+                let extra = extra_taps(nova, src);
+                let mut item = |ui: &mut Ui, tap: Tap| {
                     let input = Input::Track { track: src.id, tap };
                     // Checked as if the input were heard, whatever the monitoring now.
                     let ok = route_allowed(&p, t.id, |t| {
                         t.routing.input = input;
                         t.routing.monitor = Monitor::In;
                     });
+                    let text = tap_text(&p, tap);
                     let r = ui.add_enabled(ok, egui::RadioButton::new(t.routing.input == input, text));
                     if r.on_disabled_hover_text(s::ROUTE_LOOPS).clicked() {
                         set_route(nova, t.id, s::UNDO_INPUT, |t| t.routing.input = input);
                         ui.close();
+                    }
+                };
+                taps.into_iter().for_each(|tap| item(ui, tap));
+                for (rack, taps) in extra {
+                    match rack {
+                        None => taps.into_iter().for_each(|tap| item(ui, tap)),
+                        Some(name) if !taps.is_empty() => {
+                            ui.menu_button(name, |ui| taps.into_iter().for_each(|tap| item(ui, tap)));
+                        }
+                        Some(_) => {}
                     }
                 }
             });
