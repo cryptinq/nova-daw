@@ -4,7 +4,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 
 | Phase | Contenu | État |
 |---|---|---|
-| 0 | Socle et preuves de risque | presque finie : reste le test d'écoute de 10 min (à la main) |
+| 0 | Socle et preuves de risque | fait |
 | 1 | Moteur, transport, rendu hors ligne | à faire |
 | 2 | Arrangement et clips audio | à faire |
 | 3 | Mixer, routing, compensation de latence | à faire |
@@ -35,7 +35,7 @@ Une phase est finie quand tous ses critères sont vérifiés par un test automat
 - Plugins (`decisions/0004`) : VST3 41/43 aux contrôles de l'hôte, VST2 39/39, éditeur ouvert 20 fois pendant le traitement sans bloc manqué.
 - Canevas (`decisions/0002`) : p95 1,73 ms par image pour 6 ms de budget.
 - Audio (`decisions/0003`) : backend JACK via PipeWire, latence estimée 8 ms à 128 échantillons sans câble, 10 min de boucle sans retard de callback hors compilation lourde.
-- Reste : dix minutes d'écoute à 128 échantillons sur ta machine.
+- Essais à la main (écoute de dix minutes, trackpad) : listés dans `a-tester.md`.
 - Reporté en phase 1 : nom de client et taille de bloc JACK dans `cpal`, `mlockall`, affichage de la taille de bloc réelle. Reporté en phase 4 : coupure d'un plugin qui sort des NaN, notes MIDI dans le banc VST2.
 
 Critères :
