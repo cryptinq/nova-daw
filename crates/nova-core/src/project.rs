@@ -1,7 +1,11 @@
-//! The document. Phase 1 holds the song-wide settings; tracks arrive in phase 2.
+//! The document: song-wide settings, tracks and the files they use.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::arrangement::{Asset, AssetId, Track, TrackId};
 use crate::time::{Meter, TempoMap, Ticks};
 
 /// A half-open musical range `[start, start + len)`.
@@ -12,8 +16,23 @@ pub struct TickRange {
 }
 
 impl TickRange {
+    pub fn new(a: Ticks, b: Ticks) -> TickRange {
+        TickRange { start: a.min(b), len: Ticks((b.0 - a.0).abs()) }
+    }
+
     pub fn end(self) -> Ticks {
         self.start + self.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len.0 <= 0
+    }
+
+    /// Overlap of two ranges, if not empty.
+    pub fn intersect(self, o: TickRange) -> Option<TickRange> {
+        let a = self.start.max(o.start);
+        let b = self.end().min(o.end());
+        (a < b).then(|| TickRange { start: a, len: b - a })
     }
 }
 
@@ -55,6 +74,34 @@ pub struct Project {
     pub punch_in: bool,
     pub punch_out: bool,
     pub metronome: Metronome,
+    /// Tracks in display order.
+    #[serde(default)]
+    pub tracks: Vec<Arc<Track>>,
+    #[serde(default)]
+    pub assets: BTreeMap<AssetId, Asset>,
+    /// Next free id for tracks, placements and assets.
+    #[serde(default)]
+    pub next_id: u64,
+}
+
+impl Project {
+    pub fn alloc_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<&Arc<Track>> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn track_index(&self, id: TrackId) -> Option<usize> {
+        self.tracks.iter().position(|t| t.id == id)
+    }
+
+    /// End of the last clip: the song's length.
+    pub fn content_end(&self) -> Ticks {
+        self.tracks.iter().filter_map(|t| t.clips.last().map(|c| c.end())).max().unwrap_or(Ticks::ZERO)
+    }
 }
 
 impl Default for Project {
@@ -67,6 +114,9 @@ impl Default for Project {
             punch_in: false,
             punch_out: false,
             metronome: Metronome::default(),
+            tracks: Vec::new(),
+            assets: BTreeMap::new(),
+            next_id: 0,
         }
     }
 }

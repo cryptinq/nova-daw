@@ -93,6 +93,11 @@ mod tests {
             vec![TempoPoint { at: Ticks::ZERO, bpm: 128.5 }, TempoPoint { at: Ticks::quarters(8), bpm: 90.0 }];
         p.meter.changes.push(SignatureChange { at: Ticks::quarters(16), signature: Signature::new(7, 8).unwrap() });
         p.metronome.on = true;
+        let t = nova_core::edit::add_track(&mut p, nova_core::arrangement::TrackKind::Audio, None);
+        let asset =
+            nova_core::arrangement::Asset { path: "/tmp/a.wav".into(), rate: 44_100, channels: 2, frames: 441_000 };
+        nova_core::edit::import_audio(&mut p, t, asset, Ticks::quarters(2), "a");
+        nova_core::edit::split(&mut p, &[t], Ticks::quarters(5));
         p
     }
 

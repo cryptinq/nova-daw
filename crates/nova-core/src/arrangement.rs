@@ -1,0 +1,98 @@
+//! Tracks, clips and the files they play (`docs/architecture.md`, « Document et historique »).
+//!
+//! A [`Clip`] does not know where it sits: the [`Placement`] does. A future Session View can
+//! put the same clip type in slots.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::time::Ticks;
+
+macro_rules! id_type {
+    ($name:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub struct $name(pub u64);
+    };
+}
+
+id_type!(TrackId);
+id_type!(PlacementId);
+id_type!(AssetId);
+
+/// An audio file the project refers to. The file itself is never modified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    pub path: String,
+    pub rate: u32,
+    pub channels: u16,
+    pub frames: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackKind {
+    Audio,
+}
+
+/// Number of track colours (`docs/design-ui.md`: 24 OKLCH hues).
+pub const COLORS: u8 = 24;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: TrackId,
+    pub kind: TrackKind,
+    pub name: String,
+    /// The name follows the first content dropped in until the user renames the track.
+    pub name_is_auto: bool,
+    pub color: u8,
+    /// Track activator: an inactive track is silent.
+    pub active: bool,
+    /// The main lane: placements sorted by start, never overlapping.
+    pub clips: Vec<Placement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Placement {
+    pub id: PlacementId,
+    pub start: Ticks,
+    pub len: Ticks,
+    pub clip: Arc<Clip>,
+}
+
+impl Placement {
+    pub fn end(&self) -> Ticks {
+        self.start + self.len
+    }
+}
+
+/// Fade lengths and shapes. Curvature runs from −1 (fast) to 1 (slow); 0 is linear.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Fades {
+    pub fade_in: Ticks,
+    pub fade_out: Ticks,
+    pub in_curve: f32,
+    pub out_curve: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub name: String,
+    pub color: u8,
+    /// Clip activator: a deactivated clip is silent and greyed.
+    pub active: bool,
+    pub gain_db: f32,
+    pub fades: Fades,
+    pub content: ClipContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipContent {
+    /// Unwarped audio: the file plays at its own speed from `offset`, its frame at the
+    /// placement's start.
+    Audio { asset: AssetId, offset: i64 },
+}
+
+/// Highest clip gain (`docs/spec/04-audio-warp.md` §2).
+pub const MAX_CLIP_GAIN_DB: f32 = 24.0;
+/// Fades the "Create Fades on Clip Edges" option puts on every clip edge: 4 ms.
+pub const EDGE_FADE_SECONDS: f64 = 0.004;
