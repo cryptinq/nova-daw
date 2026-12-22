@@ -3,18 +3,16 @@
 //! another one so they are freed on the interface thread, and the status goes through a
 //! triple buffer.
 
-use std::sync::Arc;
-
 use nova_core::time::Ticks;
 
-use crate::plan::RenderPlan;
+use crate::plan::PlanUpdate;
 use crate::render::{Renderer, Status};
 
 const QUEUE: usize = 256;
 
 #[derive(Debug)]
 pub enum Command {
-    Plan(Arc<RenderPlan>),
+    Plan(PlanUpdate),
     Play(Ticks),
     Resume,
     Stop,
@@ -32,13 +30,13 @@ pub enum Command {
 pub struct AudioEngine {
     renderer: Renderer,
     commands: rtrb::Consumer<Command>,
-    retired: rtrb::Producer<Arc<RenderPlan>>,
+    retired: rtrb::Producer<PlanUpdate>,
     status: triple_buffer::Input<Status>,
 }
 
 pub struct EngineHandle {
     commands: rtrb::Producer<Command>,
-    retired: rtrb::Consumer<Arc<RenderPlan>>,
+    retired: rtrb::Consumer<PlanUpdate>,
     status: triple_buffer::Output<Status>,
 }
 
@@ -48,13 +46,13 @@ impl std::fmt::Debug for EngineHandle {
     }
 }
 
-/// Builds a connected engine and handle. `max_frames` is the largest callback size.
-pub fn engine(plan: Arc<RenderPlan>, max_frames: usize) -> (AudioEngine, EngineHandle) {
+/// Builds a connected engine and handle.
+pub fn engine(plan: PlanUpdate) -> (AudioEngine, EngineHandle) {
     let (cp, cc) = rtrb::RingBuffer::new(QUEUE);
     let (rp, rc) = rtrb::RingBuffer::new(QUEUE);
     let (si, so) = triple_buffer::triple_buffer(&Status::default());
     (
-        AudioEngine { renderer: Renderer::new(plan, max_frames), commands: cc, retired: rp, status: si },
+        AudioEngine { renderer: Renderer::new(plan), commands: cc, retired: rp, status: si },
         EngineHandle { commands: cp, retired: rc, status: so },
     )
 }
@@ -87,6 +85,11 @@ impl AudioEngine {
         self.status.write(st);
     }
 
+    /// Shares the work with helper threads. Call before the callback starts.
+    pub fn set_pool(&mut self, pool: crate::pool::Pool) {
+        self.renderer.set_pool(pool);
+    }
+
     /// Moves the transport to `status` (used when the device is reopened).
     pub fn restore(&mut self, status: &Status) {
         self.renderer.locate(status.position);
@@ -116,19 +119,22 @@ impl EngineHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::RenderPlan;
     use nova_core::project::Project;
+    use std::sync::Arc;
 
     #[test]
     fn plans_come_back_to_be_freed() {
         let p = Project::default();
-        let (mut eng, mut h) = engine(Arc::new(RenderPlan::compile(&p, 48_000)), 256);
-        let next = Arc::new(RenderPlan::compile(&p, 48_000));
-        assert!(h.send(Command::Plan(next.clone())));
+        let (mut eng, mut h) = engine(PlanUpdate::fresh(RenderPlan::compile(&p, 48_000)));
+        let next = PlanUpdate::fresh(RenderPlan::compile(&p, 48_000));
+        let plan = next.plan.clone();
+        assert!(h.send(Command::Plan(next)));
         assert!(h.send(Command::Play(Ticks::ZERO)));
         let mut buf = vec![0.0f32; 512];
         eng.process(&mut buf, 2);
-        // The engine holds `next`; the old plan is in the return queue.
-        assert_eq!(Arc::strong_count(&next), 2);
+        // The engine holds `plan`; the old plan is in the return queue.
+        assert_eq!(Arc::strong_count(&plan), 2);
         h.collect();
         let st = h.status();
         assert!(st.playing);

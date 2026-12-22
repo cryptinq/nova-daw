@@ -6,9 +6,13 @@ use std::sync::Arc;
 
 use nova_core::time::Ticks;
 
-use crate::plan::RenderPlan;
+use crate::graph::{CHUNK, GraphState, Segment};
+use crate::plan::{PlanUpdate, RenderPlan};
+use crate::pool::Pool;
 
 const MAX_VOICES: usize = 8;
+/// Moves of the position handled in one chunk; more of them make shorter chunks.
+pub const MAX_SEGMENTS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
 struct Voice {
@@ -22,6 +26,7 @@ pub struct Status {
     pub playing: bool,
     /// Song timeline position, samples from tick 0.
     pub song_sample: i64,
+    /// What is heard now: behind the transport by the latency of the graph.
     pub position: Ticks,
     /// Peak of the main output since the previous status, per channel (left, right).
     pub peak: [f32; 2],
@@ -34,13 +39,14 @@ pub struct Renderer {
     playing: bool,
     song_sample: i64,
     voices: [Option<Voice>; MAX_VOICES],
-    /// Click, added to both channels.
+    /// Click, added to both main outputs.
     mix: Vec<f64>,
-    /// Clips, left and right.
-    left: Vec<f64>,
-    right: Vec<f64>,
+    state: Arc<GraphState>,
+    pool: Pool,
+    /// Samples played since the position last moved, and where it was before.
+    since_move: i64,
+    before_move: i64,
     peak: [f32; 2],
-    sinc: nova_dsp::sinc::Sinc,
     /// Quantized jump: when the position reaches the first sample, it moves to the second.
     jump: Option<(i64, i64)>,
     /// Range repeated while the scrub area is held.
@@ -48,30 +54,46 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// `max_frames`: the largest block `process` will be given.
-    pub fn new(plan: Arc<RenderPlan>, max_frames: usize) -> Renderer {
+    /// Allocates; the renderer does not afterwards.
+    pub fn new(first: PlanUpdate) -> Renderer {
+        crate::plan::warm_up();
+        let state = first.state.unwrap_or_else(|| Arc::new(GraphState::new(&first.plan.graph)));
         Renderer {
-            plan,
             playing: false,
             song_sample: 0,
             voices: [None; MAX_VOICES],
-            mix: vec![0.0; max_frames],
-            left: vec![0.0; max_frames],
-            right: vec![0.0; max_frames],
+            mix: vec![0.0; CHUNK],
+            plan: first.plan,
+            state,
+            pool: Pool::default(),
+            since_move: 0,
+            before_move: 0,
             peak: [0.0; 2],
-            sinc: nova_dsp::sinc::Sinc::new(),
             jump: None,
             slice: None,
         }
     }
 
-    pub fn max_frames(&self) -> usize {
-        self.mix.len()
+    /// Shares the work with helper threads.
+    pub fn set_pool(&mut self, pool: Pool) {
+        self.pool = pool;
     }
 
-    /// Swaps the plan and returns the previous one, to be freed off the audio thread.
-    pub fn set_plan(&mut self, plan: Arc<RenderPlan>) -> Arc<RenderPlan> {
-        std::mem::replace(&mut self.plan, plan)
+    /// Swaps the plan, and the graph state when the update has one. Returns what is no longer
+    /// used, to be freed off the audio thread.
+    pub fn set_plan(&mut self, mut next: PlanUpdate) -> PlanUpdate {
+        let Some(state) = next.state.as_mut() else {
+            if !next.plan.graph.same_layout(&self.plan.graph) {
+                debug_assert!(false, "a plan with a new layout must come with its state");
+                return next;
+            }
+            std::mem::swap(&mut self.plan, &mut next.plan);
+            return next;
+        };
+        state.take_over(&next.plan.graph, &self.state, &self.plan.graph);
+        std::mem::swap(&mut self.state, state);
+        std::mem::swap(&mut self.plan, &mut next.plan);
+        next
     }
 
     pub fn plan(&self) -> &RenderPlan {
@@ -80,6 +102,7 @@ impl Renderer {
 
     pub fn play(&mut self, from: Ticks) {
         self.song_sample = self.plan.tempo.sample_at(from, self.plan.rate);
+        (self.since_move, self.before_move) = (0, self.song_sample);
         self.voices = [None; MAX_VOICES];
         self.jump = None;
         self.playing = true;
@@ -98,8 +121,13 @@ impl Renderer {
     }
 
     pub fn locate(&mut self, to: Ticks) {
-        self.song_sample = self.plan.tempo.sample_at(to, self.plan.rate);
+        self.move_to(self.plan.tempo.sample_at(to, self.plan.rate));
         self.voices = [None; MAX_VOICES];
+    }
+
+    fn move_to(&mut self, sample: i64) {
+        (self.since_move, self.before_move) = (0, self.song_sample);
+        self.song_sample = sample;
     }
 
     /// Jumps to `to` when playback reaches `at`; at once if that is already past.
@@ -115,8 +143,13 @@ impl Renderer {
         self.slice = range.map(|(a, b)| (s(a), s(b)));
     }
 
+    /// Position heard now.
     pub fn position(&self) -> Ticks {
-        self.plan.tempo.ticks_at_seconds(self.song_sample as f64 / self.plan.rate as f64)
+        let late = if self.playing { self.plan.graph.latency as i64 } else { 0 };
+        // Just after a jump, what comes out was before it.
+        let s =
+            if self.since_move >= late { self.song_sample - late } else { self.before_move - (late - self.since_move) };
+        self.plan.tempo.ticks_at_seconds(s.max(0) as f64 / self.plan.rate as f64)
     }
 
     /// Status for the interface; resets the peak hold.
@@ -132,25 +165,24 @@ impl Renderer {
         s
     }
 
-    /// Renders `out.len() / channels` frames of interleaved audio. Frames beyond
-    /// `max_frames` are rendered in several passes.
+    /// Renders `out.len() / channels` frames of interleaved audio. Large
+    /// blocks are rendered in several passes.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let total = out.len() / channels;
         let mut done = 0;
         while done < total {
-            let n = (total - done).min(self.mix.len());
-            self.process_chunk(&mut out[done * channels..(done + n) * channels], channels, n);
-            done += n;
+            done += self.process_chunk(&mut out[done * channels..], channels, (total - done).min(CHUNK));
         }
     }
 
-    fn process_chunk(&mut self, out: &mut [f32], channels: usize, frames: usize) {
+    /// Renders up to `frames` frames at the start of `out`; returns how many.
+    fn process_chunk(&mut self, out: &mut [f32], channels: usize, frames: usize) -> usize {
         self.mix[..frames].fill(0.0);
-        self.left[..frames].fill(0.0);
-        self.right[..frames].fill(0.0);
+        let mut segments = [Segment::default(); MAX_SEGMENTS];
+        let mut count = 0;
         let mut done = 0;
-        while done < frames && self.playing {
+        while done < frames && self.playing && count < MAX_SEGMENTS {
             let pos = self.song_sample;
             // Up to the next point where the position moves: a pending jump first, then the
             // scrub slice, which replaces the loop while it lasts.
@@ -159,7 +191,7 @@ impl Renderer {
             if let Some((at, to)) = jump
                 && at == pos
             {
-                self.song_sample = to;
+                self.move_to(to);
                 self.jump = None;
                 continue;
             }
@@ -173,80 +205,38 @@ impl Renderer {
             let n = n as usize;
             self.continue_voices(done, done + n);
             self.start_clicks(done, n);
-            self.render_clips(done, n);
+            segments[count] = Segment { offset: done, n, song: pos };
+            count += 1;
             self.song_sample += n as i64;
+            self.since_move += n as i64;
             if let Some((ls, le)) = wrap
                 && self.song_sample == le
                 && jump.is_none_or(|(at, _)| at != le)
             {
-                self.song_sample = ls;
+                self.move_to(ls);
             }
             done += n;
         }
-        for (f, frame) in out.chunks_exact_mut(channels).enumerate() {
-            let l = (self.mix[f] + self.left[f]) as f32;
-            let r = (self.mix[f] + self.right[f]) as f32;
-            if channels == 1 {
-                frame[0] = 0.5 * (l + r);
-            } else {
-                for (c, s) in frame.iter_mut().enumerate() {
-                    *s = match c {
-                        0 => l,
-                        1 => r,
-                        _ => 0.0,
-                    };
+        // Stopped: the graph still runs, for the delays and the devices to empty.
+        let frames = if self.playing { done } else { frames };
+        let graph = &self.plan.graph;
+        self.pool.run(&self.plan, &self.state, &segments[..count], frames);
+        let out = &mut out[..frames * channels];
+        out.fill(0.0);
+        self.state.write_outputs(graph, &self.mix[..frames], out, channels);
+        for frame in out.chunks_exact_mut(channels) {
+            for (c, s) in frame.iter_mut().enumerate() {
+                if c < 2 {
+                    self.peak[c] = self.peak[c].max(s.abs());
                 }
-            }
-            self.peak[0] = self.peak[0].max(l.abs());
-            self.peak[1] = self.peak[1].max(r.abs());
-        }
-    }
-
-    /// Mixes the clips playing in the song range `[song_sample, song_sample + n)` into
-    /// `left`/`right` at offsets `[offset, offset + n)`.
-    fn render_clips(&mut self, offset: usize, n: usize) {
-        let (s0, s1) = (self.song_sample, self.song_sample + n as i64);
-        for tr in &self.plan.tracks {
-            // Events are sorted and disjoint: skip those that end before the block.
-            let first = tr.events.partition_point(|e| e.end <= s0);
-            for ev in &tr.events[first..] {
-                if ev.start >= s1 {
-                    break;
-                }
-                let a = ev.start.max(s0);
-                let b = ev.end.min(s1);
-                let frames = ev.data.frames as i64;
-                let (cl, cr) = (ev.data.channel(0), ev.data.channel(1));
-                if let Some(path) = &ev.path {
-                    let mut seg = path.partition_point(|p| p.0 <= a - ev.start).clamp(1, path.len() - 1);
-                    for s in a..b {
-                        let i = s - ev.start;
-                        while seg + 1 < path.len() && path[seg].0 <= i {
-                            seg += 1;
-                        }
-                        let ((i0, f0), (i1, f1)) = (path[seg - 1], path[seg]);
-                        let speed = (f1 - f0) / (i1 - i0) as f64;
-                        let pos = f0 + (i - i0) as f64 * speed;
-                        let g = (ev.gain * ev.envelope(i)) as f64;
-                        let o = offset + (s - s0) as usize;
-                        self.left[o] += self.sinc.read(cl, pos, speed) * g;
-                        self.right[o] += self.sinc.read(cr, pos, speed) * g;
-                    }
-                    continue;
-                }
-                for s in a..b {
-                    let i = s - ev.start;
-                    let src = ev.src_start + i;
-                    if src < 0 || src >= frames {
-                        continue;
-                    }
-                    let g = (ev.gain * ev.envelope(i)) as f64;
-                    let o = offset + (s - s0) as usize;
-                    self.left[o] += cl[src as usize] as f64 * g;
-                    self.right[o] += cr[src as usize] as f64 * g;
-                }
+                // The outputs of the device are the first place that clips.
+                *s = s.clamp(-1.0, 1.0);
             }
         }
+        if channels == 1 {
+            self.peak[1] = self.peak[0];
+        }
+        frames
     }
 
     /// Starts the clicks whose onset lies in the song range `[song_sample, song_sample + n)`,

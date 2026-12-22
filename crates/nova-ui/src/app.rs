@@ -3,13 +3,11 @@
 //! The view edits the document through the history; each new revision is compiled into a
 //! render plan and handed to the engine. Transport commands go straight to the engine queue.
 
-use std::sync::Arc;
-
 use egui::{Align, Layout, Ui};
 use nova_core::history::History;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
-use nova_engine::plan::RenderPlan;
+use nova_engine::plan::{Compiler, PlanUpdate, RenderOptions, RenderPlan};
 use nova_engine::realtime::Command;
 use nova_engine::render::Status;
 
@@ -33,7 +31,7 @@ pub trait AudioPort {
     fn caps(&self, choice: &AudioChoice) -> Result<DeviceCaps, String>;
     /// Reopens the device. `plan` builds the render plan for the new rate. On failure the
     /// previous device is restored when possible.
-    fn apply(&mut self, choice: AudioChoice, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String>;
+    fn apply(&mut self, choice: AudioChoice, plan: &dyn Fn(u32) -> PlanUpdate) -> Result<(), String>;
     fn choice(&self) -> AudioChoice;
 }
 
@@ -84,6 +82,10 @@ pub struct ViewState {
     pub file: Option<std::path::PathBuf>,
     /// "Create Fades on Clip Edges" (a setting, not part of the document).
     pub edge_fades: bool,
+    /// "Solo in Place" (a setting).
+    pub solo_in_place: bool,
+    /// Delay compensation (a setting).
+    pub compensation: bool,
     /// Area that receives the keyboard: the last one clicked.
     pub focus: crate::keymap::Context,
 }
@@ -98,6 +100,8 @@ impl Default for ViewState {
             message: String::new(),
             file: None,
             edge_fades: true,
+            solo_in_place: false,
+            compensation: true,
             focus: crate::keymap::Context::Arrangement,
         }
     }
@@ -112,6 +116,8 @@ pub struct Nova {
     pub media: crate::media::Media,
     pub audio: Box<dyn AudioPort>,
     pub status: Status,
+    pub compiler: Compiler,
+    sent_options: RenderOptions,
     sent_revision: Option<u64>,
     sent_rate: u32,
     sent_media: u64,
@@ -137,6 +143,8 @@ impl Nova {
             media: crate::media::Media::default(),
             audio,
             status: Status::default(),
+            compiler: Compiler::default(),
+            sent_options: RenderOptions::default(),
             sent_revision: None,
             sent_rate: 0,
             sent_media: 0,
@@ -159,27 +167,47 @@ impl Nova {
         self.audio.device().map_or(48_000, |d| d.rate)
     }
 
-    pub fn plan_for(project: &Project) -> impl Fn(u32) -> Arc<RenderPlan> + '_ {
-        move |rate| Arc::new(RenderPlan::compile(project, rate))
+    pub fn plan_for(project: &Project) -> impl Fn(u32) -> PlanUpdate + '_ {
+        move |rate| PlanUpdate::fresh(RenderPlan::compile(project, rate))
     }
 
-    /// Sends a new plan when the document or the device rate changed.
+    pub fn render_options(&self) -> RenderOptions {
+        RenderOptions {
+            edge_fades: self.view.edge_fades,
+            solo_in_place: self.view.solo_in_place,
+            compensation: self.view.compensation,
+        }
+    }
+
+    /// The device was reopened with a new engine, which knows nothing of the last plans.
+    pub fn engine_replaced(&mut self) {
+        self.compiler.engine_replaced();
+        self.sent_revision = None;
+    }
+
+    /// Sends a new plan when the document, the settings or the device rate changed.
     fn sync_plan(&mut self) {
         let rate = self.rate();
         self.media.sync(self.history.project(), rate);
         self.media.poll();
+        let opts = self.render_options();
         if self.sent_revision == Some(self.history.revision())
             && self.sent_rate == rate
             && self.sent_media == self.media.version()
+            && self.sent_options == opts
         {
             return;
         }
-        let opts = nova_engine::plan::RenderOptions { edge_fades: self.view.edge_fades };
-        let plan = Arc::new(RenderPlan::compile_with(self.project(), rate, self.media.library(), opts));
-        if self.audio.send(Command::Plan(plan)) || self.audio.device().is_none() {
+        if self.sent_media != self.media.version() {
+            self.compiler.library_changed();
+        }
+        let update = self.compiler.compile(self.history.project(), rate, self.media.library(), opts);
+        if self.audio.send(Command::Plan(update.clone())) || self.audio.device().is_none() {
+            self.compiler.sent(&update);
             self.sent_revision = Some(self.history.revision());
             self.sent_rate = rate;
             self.sent_media = self.media.version();
+            self.sent_options = opts;
         }
     }
 

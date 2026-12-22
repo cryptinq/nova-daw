@@ -3,7 +3,6 @@
 //! `Context::run` through GPU submission. Run with `cargo run --release -p nova-ui --example
 //! zoom_bench [-- --cpu]`.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Rect, pos2, vec2};
@@ -13,7 +12,7 @@ use nova_core::edit;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
 use nova_engine::audio_data::AudioData;
-use nova_engine::plan::RenderPlan;
+use nova_engine::plan::PlanUpdate;
 use nova_engine::realtime::Command;
 use nova_engine::render::Status;
 use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus, Nova};
@@ -47,7 +46,7 @@ impl AudioPort for NoAudio {
     fn caps(&self, _c: &AudioChoice) -> Result<DeviceCaps, String> {
         Err(String::new())
     }
-    fn apply(&mut self, _c: AudioChoice, _plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String> {
+    fn apply(&mut self, _c: AudioChoice, _plan: &dyn Fn(u32) -> PlanUpdate) -> Result<(), String> {
         Ok(())
     }
     fn choice(&self) -> AudioChoice {

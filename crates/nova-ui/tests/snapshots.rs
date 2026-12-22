@@ -2,14 +2,12 @@
 //! rasterizer that `egui_kittest` prefers (`docs/design-ui.md`, « Contrôle visuel »).
 #![cfg(target_os = "linux")]
 
-use std::sync::Arc;
-
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use nova_core::project::Project;
 use nova_core::time::Ticks;
-use nova_engine::plan::RenderPlan;
+use nova_engine::plan::{PlanUpdate, RenderPlan};
 use nova_engine::realtime::Command;
 use nova_engine::render::{Renderer, Status};
 use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus, Nova};
@@ -22,8 +20,8 @@ struct StepPort {
 
 impl StepPort {
     fn new() -> StepPort {
-        let plan = Arc::new(RenderPlan::compile(&Project::default(), 48_000));
-        StepPort { renderer: Renderer::new(plan, 1024), sent: Vec::new() }
+        let plan = PlanUpdate::fresh(RenderPlan::compile(&Project::default(), 48_000));
+        StepPort { renderer: Renderer::new(plan), sent: Vec::new() }
     }
 }
 
@@ -72,7 +70,7 @@ impl AudioPort for StepPort {
     fn caps(&self, _c: &AudioChoice) -> Result<DeviceCaps, String> {
         Ok(DeviceCaps { rates: vec![44_100, 48_000], buffer: None })
     }
-    fn apply(&mut self, _c: AudioChoice, _plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String> {
+    fn apply(&mut self, _c: AudioChoice, _plan: &dyn Fn(u32) -> PlanUpdate) -> Result<(), String> {
         Ok(())
     }
     fn choice(&self) -> AudioChoice {

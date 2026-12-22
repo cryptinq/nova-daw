@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::arrangement::{Asset, AssetId, Track, TrackId};
+use crate::arrangement::{Asset, AssetId, Track, TrackId, TrackKind};
 use crate::time::{Meter, TempoMap, Ticks};
 
 /// A half-open musical range `[start, start + len)`.
@@ -129,6 +129,13 @@ pub struct Locator {
     pub note: String,
 }
 
+/// The Main track; ids given out by [`Project::alloc_id`] start at 1.
+pub const MAIN: TrackId = TrackId(0);
+
+fn default_main() -> Arc<Track> {
+    Arc::new(Track::new(MAIN, TrackKind::Main, "Main".into(), 0))
+}
+
 fn default_quantization() -> Quantization {
     Quantization::Bars(1)
 }
@@ -145,6 +152,11 @@ pub struct Project {
     /// Tracks in display order.
     #[serde(default)]
     pub tracks: Vec<Arc<Track>>,
+    /// Twelve at most.
+    #[serde(default)]
+    pub returns: Vec<Arc<Track>>,
+    #[serde(default = "default_main")]
+    pub main: Arc<Track>,
     #[serde(default)]
     pub assets: BTreeMap<AssetId, Asset>,
     /// Sorted by position.
@@ -167,7 +179,38 @@ impl Project {
     }
 
     pub fn track(&self, id: TrackId) -> Option<&Arc<Track>> {
-        self.tracks.iter().find(|t| t.id == id)
+        self.all_tracks().find(|t| t.id == id)
+    }
+
+    /// Tracks, then returns, then Main.
+    pub fn all_tracks(&self) -> impl Iterator<Item = &Arc<Track>> {
+        self.tracks.iter().chain(&self.returns).chain([&self.main])
+    }
+
+    pub fn all_tracks_mut(&mut self) -> impl Iterator<Item = &mut Arc<Track>> {
+        self.tracks.iter_mut().chain(&mut self.returns).chain([&mut self.main])
+    }
+
+    /// Index just past the last track inside the group at `i` (`i + 1` for other tracks).
+    pub fn subtree_end(&self, i: usize) -> usize {
+        let mut inside = vec![self.tracks[i].id];
+        let mut end = i + 1;
+        while let Some(t) = self.tracks.get(end).filter(|t| t.parent.is_some_and(|p| inside.contains(&p))) {
+            inside.push(t.id);
+            end += 1;
+        }
+        end
+    }
+
+    /// Number of groups a track is in.
+    pub fn depth(&self, id: TrackId) -> usize {
+        let mut n = 0;
+        let mut t = self.track(id);
+        while let Some(parent) = t.and_then(|t| t.parent) {
+            n += 1;
+            t = self.track(parent);
+        }
+        n
     }
 
     pub fn track_index(&self, id: TrackId) -> Option<usize> {
@@ -191,6 +234,8 @@ impl Default for Project {
             punch_out: false,
             metronome: Metronome::default(),
             tracks: Vec::new(),
+            returns: Vec::new(),
+            main: default_main(),
             assets: BTreeMap::new(),
             locators: Vec::new(),
             song_start: Ticks::ZERO,

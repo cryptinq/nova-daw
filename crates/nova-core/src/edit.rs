@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use crate::arrangement::{
-    Asset, AssetId, COLORS, Clip, ClipContent, Fades, Placement, PlacementId, Track, TrackId, TrackKind,
+    Asset, AssetId, COLORS, Clip, ClipContent, DeviceId, Fades, Placement, PlacementId, Track, TrackId, TrackKind,
 };
+use crate::mixer::{Input, MAX_RETURNS, Output, clean_references, try_edit};
 use crate::project::{Locator, Project, TickRange};
 use crate::time::{Meter, Signature, SignatureChange, Ticks};
 use crate::warp::{Warp, WarpMap, WarpMode};
@@ -77,8 +78,8 @@ pub fn trim_end(pl: &Placement, t: Ticks) -> Placement {
     out
 }
 
-fn track_mut(p: &mut Project, id: TrackId) -> Option<&mut Track> {
-    p.tracks.iter_mut().find(|t| t.id == id).map(Arc::make_mut)
+pub fn track_mut(p: &mut Project, id: TrackId) -> Option<&mut Track> {
+    p.all_tracks_mut().find(|t| t.id == id).map(Arc::make_mut)
 }
 
 /// Removes everything in `range` from a lane, cutting the clips at its edges.
@@ -113,9 +114,10 @@ pub fn clear(p: &mut Project, track: TrackId, range: TickRange) {
     }
 }
 
-/// Puts a clip on a lane, replacing what it covers. Returns its id.
+/// Puts a clip on a lane, replacing what it covers. Returns its id. Only audio tracks hold
+/// clips.
 pub fn place(p: &mut Project, track: TrackId, mut pl: Placement) -> PlacementId {
-    if pl.len <= Ticks::ZERO {
+    if pl.len <= Ticks::ZERO || !p.track(track).is_some_and(|t| t.kind == TrackKind::Audio) {
         return pl.id;
     }
     clear(p, track, TickRange { start: pl.start, len: pl.len });
@@ -146,27 +148,184 @@ pub fn add_track(p: &mut Project, kind: TrackKind, index: Option<usize>) -> Trac
     let n = p.tracks.len();
     let color = ((n as u64 * 7) % COLORS as u64) as u8;
     let name = format!("{} Audio", n + 1);
-    let t = Track { id, kind, name, name_is_auto: true, color, active: true, clips: Vec::new() };
     let at = index.unwrap_or(n).min(n);
+    let mut t = Track::new(id, kind, name, color);
+    // Between two tracks of a group, the new one joins it.
+    t.parent = p.tracks.get(at).and_then(|t| t.parent);
     p.tracks.insert(at, Arc::new(t));
     id
 }
 
-/// Copies a track (with new ids) right below it. Returns the copy's id.
+/// Adds a return track, sends to it silent. `None` when there are twelve already.
+pub fn add_return(p: &mut Project) -> Option<TrackId> {
+    let n = p.returns.len();
+    if n >= MAX_RETURNS {
+        return None;
+    }
+    let id = TrackId(p.alloc_id());
+    let color = (12 + n as u64 * 5) % COLORS as u64;
+    let t = Track::new(id, TrackKind::Return, "Return".into(), color as u8);
+    p.returns.push(Arc::new(t));
+    Some(id)
+}
+
+/// Copies a track (with new ids) right below it, a group with all it contains. Returns the
+/// copy's id.
 pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
     let i = p.track_index(id)?;
-    let mut t = (*p.tracks[i]).clone();
-    t.id = TrackId(p.alloc_id());
-    for c in &mut t.clips {
-        c.id = PlacementId(p.alloc_id());
+    let end = p.subtree_end(i);
+    let mut copies: Vec<Track> = p.tracks[i..end].iter().map(|t| (**t).clone()).collect();
+    let ids: Vec<(TrackId, TrackId)> = copies.iter().map(|t| (t.id, TrackId(p.alloc_id()))).collect();
+    let renamed = |id: TrackId| ids.iter().find(|(old, _)| *old == id).map_or(id, |(_, new)| *new);
+    for t in &mut copies {
+        t.id = renamed(t.id);
+        t.parent = t.parent.map(renamed);
+        t.mixer.solo = false;
+        t.mixer.arm = false;
+        for c in &mut t.clips {
+            c.id = PlacementId(p.alloc_id());
+        }
+        // Routes between copied tracks stay between the copies.
+        if let Input::Track { track, .. } = &mut t.routing.input {
+            *track = renamed(*track);
+        }
+        if let Output::Track(o) = &mut t.routing.output {
+            *o = renamed(*o);
+        }
+        for d in &mut t.chain {
+            let d = Arc::make_mut(d);
+            d.id = DeviceId(p.alloc_id());
+            if let Some((s, _)) = &mut d.sidechain {
+                *s = renamed(*s);
+            }
+        }
     }
-    let new = t.id;
-    p.tracks.insert(i + 1, Arc::new(t));
+    let new = copies[0].id;
+    p.tracks.splice(end..end, copies.into_iter().map(Arc::new));
     Some(new)
 }
 
+/// Deletes tracks and returns, groups with all they contain. Main stays.
 pub fn delete_tracks(p: &mut Project, ids: &[TrackId]) {
-    p.tracks.retain(|t| !ids.contains(&t.id));
+    let mut dead = ids.to_vec();
+    for t in &p.tracks {
+        // Parents come first in the list.
+        if t.parent.is_some_and(|g| dead.contains(&g)) {
+            dead.push(t.id);
+        }
+    }
+    p.tracks.retain(|t| !dead.contains(&t.id));
+    p.returns.retain(|t| !dead.contains(&t.id));
+    clean_references(p);
+}
+
+/// The given tracks without those already inside another one of them, in project order.
+fn outermost(p: &Project, ids: &[TrackId]) -> Vec<TrackId> {
+    let inside = |mut t: Option<TrackId>| {
+        while let Some(id) = t {
+            if ids.contains(&id) {
+                return true;
+            }
+            t = p.track(id).and_then(|t| t.parent);
+        }
+        false
+    };
+    p.tracks.iter().filter(|t| ids.contains(&t.id) && !inside(t.parent)).map(|t| t.id).collect()
+}
+
+/// Takes tracks out with their content and puts them in front of the track `before` (at the
+/// end when `None`), inside the group `parent`. Refused when that would put a group in
+/// itself or split another group, or close a routing loop.
+pub fn move_tracks(p: &mut Project, ids: &[TrackId], before: Option<TrackId>, parent: Option<TrackId>) -> bool {
+    let ids = outermost(p, ids);
+    if ids.is_empty() {
+        return false;
+    }
+    try_edit_valid(p, |p| {
+        let mut taken = Vec::new();
+        for &id in &ids {
+            let Some(i) = p.track_index(id) else { continue };
+            let end = p.subtree_end(i);
+            let mut part: Vec<Arc<Track>> = p.tracks.drain(i..end).collect();
+            if part[0].parent != parent {
+                Arc::make_mut(&mut part[0]).parent = parent;
+            }
+            taken.extend(part);
+        }
+        let at = before.map_or(Some(p.tracks.len()), |b| p.track_index(b));
+        // `before` was among the moved tracks: put an invalid tree, which is refused.
+        let Some(at) = at else {
+            p.tracks.clear();
+            return;
+        };
+        p.tracks.splice(at..at, taken);
+    })
+}
+
+/// [`try_edit`], also refused if the groups or the number of tracks no longer hold.
+fn try_edit_valid(p: &mut Project, f: impl FnOnce(&mut Project)) -> bool {
+    let mut q = p.clone();
+    let ok = try_edit(&mut q, f) && tree_is_valid(&q) && q.tracks.len() == p.tracks.len();
+    if ok {
+        *p = q;
+    }
+    ok
+}
+
+/// Puts tracks in a new group, where the first one was. Returns the group.
+pub fn group_tracks(p: &mut Project, ids: &[TrackId]) -> Option<TrackId> {
+    let ids = outermost(p, ids);
+    let first = p.track(*ids.first()?)?;
+    let (parent, color) = (first.parent, first.color);
+    let backup = p.clone();
+    let at = p.track_index(ids[0])?;
+    let gid = TrackId(p.alloc_id());
+    let mut g = Track::new(gid, TrackKind::Group, "Group".into(), color);
+    g.parent = parent;
+    p.tracks.insert(at, Arc::new(g));
+    // Behind the group, in front of the first track that stays.
+    let stays = p.tracks[at + 1..].iter().find(|t| {
+        let i = ids.iter().filter_map(|id| p.track_index(*id));
+        let k = p.track_index(t.id).unwrap_or(0);
+        !i.into_iter().any(|i| (i..p.subtree_end(i)).contains(&k))
+    });
+    let before = stays.map(|t| t.id);
+    if move_tracks(p, &ids, before, Some(gid)) {
+        Some(gid)
+    } else {
+        *p = backup;
+        None
+    }
+}
+
+/// Dissolves a group: its tracks go where it was.
+pub fn ungroup(p: &mut Project, id: TrackId) {
+    let Some(g) = p.track(id).filter(|t| t.kind == TrackKind::Group) else { return };
+    let parent = g.parent;
+    for t in p.tracks.iter_mut().filter(|t| t.parent == Some(id)) {
+        Arc::make_mut(t).parent = parent;
+    }
+    p.tracks.retain(|t| t.id != id);
+    clean_references(p);
+}
+
+/// Every track directly follows its group or another track of it.
+pub fn tree_is_valid(p: &Project) -> bool {
+    // Groups open at this point of the list, innermost last.
+    let mut open: Vec<TrackId> = Vec::new();
+    p.tracks.iter().all(|t| {
+        match t.parent {
+            None => open.clear(),
+            Some(g) => match open.iter().position(|o| *o == g) {
+                Some(k) => open.truncate(k + 1),
+                None => return false,
+            },
+        }
+        if t.kind == TrackKind::Group {
+            open.push(t.id);
+        }
+        true
+    })
 }
 
 /// A new audio clip covering the whole file from `start`.
@@ -331,6 +490,9 @@ pub fn move_clips(p: &mut Project, ids: &[PlacementId], dt: Ticks, dtrack: isize
     let (lo, hi) = moving.iter().fold((usize::MAX, 0), |(lo, hi), (i, _)| (lo.min(*i), hi.max(*i)));
     let n = p.tracks.len() as isize;
     let dtrack = dtrack.clamp(-(lo as isize), n - 1 - hi as isize);
+    // Groups hold no clips: a clip aimed at one stays on its track.
+    let on_audio = |i: usize| p.tracks.get((i as isize + dtrack) as usize).is_some_and(|t| t.kind == TrackKind::Audio);
+    let dtrack = if moving.iter().all(|(i, _)| on_audio(*i)) { dtrack } else { 0 };
     if !copy {
         for (idx, c) in &moving {
             let tid = p.tracks[*idx].id;
@@ -870,6 +1032,29 @@ mod tests {
         assert_eq!((e.start, e.end(), source_region(&p, &e)), (d.start, c.end() + q(4), region));
     }
 
+    #[test]
+    fn grouping_moves_tracks_together() {
+        let mut p = Project::default();
+        let t: Vec<TrackId> = (0..4).map(|_| add_track(&mut p, TrackKind::Audio, None)).collect();
+        let order = |p: &Project| p.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
+        let g = group_tracks(&mut p, &[t[1], t[3]]).unwrap();
+        assert_eq!(order(&p), [t[0], g, t[1], t[3], t[2]]);
+        assert_eq!(p.track(t[3]).unwrap().parent, Some(g));
+        // A group inside it.
+        let h = group_tracks(&mut p, &[t[3]]).unwrap();
+        assert_eq!(order(&p), [t[0], g, t[1], h, t[3], t[2]]);
+        assert_eq!(p.depth(t[3]), 2);
+        // Not inside itself.
+        assert!(!move_tracks(&mut p, &[g], Some(t[3]), Some(h)));
+        assert!(move_tracks(&mut p, &[g], Some(t[0]), None));
+        assert_eq!(order(&p), [g, t[1], h, t[3], t[0], t[2]]);
+        ungroup(&mut p, g);
+        assert_eq!(order(&p), [t[1], h, t[3], t[0], t[2]]);
+        assert_eq!(p.track(h).unwrap().parent, None);
+        delete_tracks(&mut p, &[h]);
+        assert_eq!(order(&p), [t[1], t[0], t[2]]);
+    }
+
     fn sig(n: u8, d: u8) -> Signature {
         Signature::new(n, d).unwrap()
     }
@@ -930,6 +1115,10 @@ mod tests {
         DeleteTime(i64, i64),
         Fade(usize, bool, i64),
         AddTrack,
+        Group(usize, usize),
+        Ungroup(usize),
+        MoveTrack(usize, usize),
+        DuplicateTrack(usize),
         Warp(usize, bool),
         Bpm(usize, i64),
         Slide(usize, i64),
@@ -949,6 +1138,10 @@ mod tests {
             (q.clone(), 1i64..8).prop_map(|(a, l)| Op::DeleteTime(a, l)),
             (0usize..8, any::<bool>(), 0i64..8).prop_map(|(c, i, l)| Op::Fade(c, i, l)),
             Just(Op::AddTrack),
+            (0usize..6, 0usize..6).prop_map(|(a, b)| Op::Group(a, b)),
+            (0usize..6).prop_map(Op::Ungroup),
+            (0usize..6, 0usize..7).prop_map(|(a, b)| Op::MoveTrack(a, b)),
+            (0usize..6).prop_map(Op::DuplicateTrack),
             (0usize..8, any::<bool>()).prop_map(|(c, on)| Op::Warp(c, on)),
             (0usize..8, 40i64..240).prop_map(|(c, b)| Op::Bpm(c, b)),
             (0usize..8, -100_000i64..100_000).prop_map(|(c, f)| Op::Slide(c, f)),
@@ -1024,6 +1217,29 @@ mod tests {
                     slide_content(p, id, f);
                 }
             }
+            Op::Group(a, b) => {
+                let ids: Vec<TrackId> = [a, b].iter().filter_map(|i| p.tracks.get(*i)).map(|t| t.id).collect();
+                group_tracks(p, &ids);
+            }
+            Op::Ungroup(i) => {
+                if let Some(id) = p.tracks.get(i).map(|t| t.id) {
+                    ungroup(p, id);
+                }
+            }
+            Op::MoveTrack(a, b) => {
+                if let Some(id) = p.tracks.get(a).map(|t| t.id) {
+                    let before = p.tracks.get(b).map(|t| t.id);
+                    let parent = p.tracks.get(b).and_then(|t| t.parent);
+                    move_tracks(p, &[id], before, parent);
+                }
+            }
+            Op::DuplicateTrack(i) => {
+                if p.tracks.len() < 12
+                    && let Some(id) = p.tracks.get(i).map(|t| t.id)
+                {
+                    duplicate_track(p, id);
+                }
+            }
             Op::AddTrack => {
                 add_track(p, TrackKind::Audio, None);
             }
@@ -1048,6 +1264,7 @@ mod tests {
                 let before = h.revision();
                 h.edit("op", |p| apply(p, op));
                 prop_assert!(lanes_are_valid(h.project()), "after {op:?}");
+                prop_assert!(tree_is_valid(h.project()), "groups after {op:?}");
                 prop_assert!(fades_are_valid(h.project()), "fades after {op:?}");
                 prop_assert!(regions_are_in_files(h.project()), "region after {op:?}");
                 if h.revision() != before {

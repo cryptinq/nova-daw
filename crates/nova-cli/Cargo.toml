@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
+nova-dsp = { path = "../nova-dsp" }
 nova-project = { path = "../nova-project" }
 nova-io = { path = "../nova-io" }
 hound = "3.5"

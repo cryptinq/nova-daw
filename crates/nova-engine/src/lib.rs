@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 pub mod audio_data;
+pub mod graph;
 pub mod offline;
 pub mod plan;
+pub mod pool;
 pub mod realtime;
 pub mod render;

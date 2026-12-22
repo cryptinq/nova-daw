@@ -8,7 +8,6 @@ use nova_core::edit;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::Ticks;
 use nova_engine::audio_data::AudioData;
-use nova_engine::plan::{Library, RenderOptions};
 
 use crate::app::Nova;
 use crate::arrange::{FOLDED_HEIGHT, MAX_TRACK_HEIGHT, MIN_UNFOLDED_HEIGHT, Selection};
@@ -504,28 +503,12 @@ fn consolidate(nova: &mut Nova) -> Result<(), String> {
         let Some(track) = p0.track(tid) else { continue };
         let Some(first) = track.clips.iter().find(|c| c.end() > range.start && c.start < range.end()) else { continue };
         let name = first.clip.name.clone();
-        // A project holding only this track, active, without click or loop.
-        let mut solo = p0.clone();
-        solo.metronome.on = false;
-        solo.loop_on = false;
-        solo.tracks.retain(|t| t.id == tid);
-        if let Some(t) = solo.tracks.first_mut() {
-            Arc::make_mut(t).active = true;
-        }
         let a = p0.tempo.sample_at(range.start, rate);
         let b = p0.tempo.sample_at(range.end(), rate);
         let frames = (b - a).max(0) as usize;
-        let lib = Library { rate, files: nova.media.library().files.clone() };
-        let opts = RenderOptions { edge_fades: nova.view.edge_fades };
-        let inter = nova_engine::offline::render_with(&solo, &lib, opts, 1024, range.start, frames);
-        let data = AudioData {
-            rate,
-            frames,
-            channels: vec![
-                inter.iter().step_by(2).copied().collect(),
-                inter.iter().skip(1).step_by(2).copied().collect(),
-            ],
-        };
+        let opts = nova.render_options();
+        let sides = nova_engine::offline::render_clips(&p0, tid, nova.media.library(), opts, range.start, frames);
+        let data = AudioData { rate, frames, channels: sides.into() };
         let path = unique_path(&dir, &name);
         nova_io::decode::write_wav(&path, &data)?;
         let aid = edit::add_asset(&mut p, asset_for(&path, &data));

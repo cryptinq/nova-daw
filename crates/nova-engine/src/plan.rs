@@ -2,12 +2,13 @@
 //! document on the interface thread.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use nova_core::arrangement::{AssetId, ClipContent, EDGE_FADE_SECONDS, Placement};
+use nova_core::arrangement::{AssetId, ClipContent, EDGE_FADE_SECONDS, Placement, Track, TrackId};
 use nova_core::project::{ClickDivision, Project};
 
 use crate::audio_data::AudioData;
+use crate::graph::{GraphPlan, GraphState, Segment};
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
 
 /// Click length: 40 ms.
@@ -29,7 +30,7 @@ pub struct RenderPlan {
     /// Loop range on the song timeline, in samples from tick 0, when the loop is on.
     pub loop_samples: Option<(i64, i64)>,
     pub click: Option<ClickPlan>,
-    pub tracks: Vec<TrackPlan>,
+    pub graph: GraphPlan,
 }
 
 /// One clip on the song timeline, in samples at the plan's rate.
@@ -118,10 +119,64 @@ pub fn fade_shape(x: f32, curve: f32) -> f32 {
     x.clamp(0.0, 1.0).powf(4f32.powf(curve))
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct TrackPlan {
-    /// Sorted by start, not overlapping.
-    pub events: Vec<ClipEvent>,
+/// Reader of warped clips, built once: call [`warm_up`] before the audio starts.
+static SINC: LazyLock<nova_dsp::sinc::Sinc> = LazyLock::new(nova_dsp::sinc::Sinc::new);
+
+/// Builds the tables the audio threads read.
+pub fn warm_up() {
+    LazyLock::force(&SINC);
+}
+
+/// Adds the clips (sorted, not overlapping) heard during `segments`; `busy` tells where one
+/// plays.
+pub fn render_events(
+    events: &[ClipEvent],
+    segments: &[Segment],
+    left: &mut [f32],
+    right: &mut [f32],
+    busy: &mut [bool],
+) {
+    let sinc = &*SINC;
+    for seg in segments {
+        let (s0, s1) = (seg.song, seg.song + seg.n as i64);
+        let first = events.partition_point(|e| e.end <= s0);
+        for ev in &events[first..] {
+            if ev.start >= s1 {
+                break;
+            }
+            let (a, b) = (ev.start.max(s0), ev.end.min(s1));
+            let at = |s: i64| seg.offset + (s - s0) as usize;
+            busy[at(a)..at(b)].fill(true);
+            let (cl, cr) = (ev.data.channel(0), ev.data.channel(1));
+            if let Some(path) = &ev.path {
+                let mut k = path.partition_point(|p| p.0 <= a - ev.start).clamp(1, path.len() - 1);
+                for s in a..b {
+                    let i = s - ev.start;
+                    while k + 1 < path.len() && path[k].0 <= i {
+                        k += 1;
+                    }
+                    let ((i0, f0), (i1, f1)) = (path[k - 1], path[k]);
+                    let speed = (f1 - f0) / (i1 - i0) as f64;
+                    let pos = f0 + (i - i0) as f64 * speed;
+                    let g = ev.gain * ev.envelope(i);
+                    let (l, r) = sinc.read_stereo(cl, cr, pos, speed);
+                    left[at(s)] += l * g;
+                    right[at(s)] += r * g;
+                }
+                continue;
+            }
+            for s in a..b {
+                let i = s - ev.start;
+                let src = ev.src_start + i;
+                if src < 0 || src >= ev.data.frames as i64 {
+                    continue;
+                }
+                let g = ev.gain * ev.envelope(i);
+                left[at(s)] += cl[src as usize] * g;
+                right[at(s)] += cr[src as usize] * g;
+            }
+        }
+    }
 }
 
 /// Decoded files, already converted to one rate.
@@ -136,11 +191,15 @@ pub struct Library {
 pub struct RenderOptions {
     /// "Create Fades on Clip Edges": 4 ms at least on every clip edge.
     pub edge_fades: bool,
+    /// "Solo in Place": the returns of a soloed track stay audible.
+    pub solo_in_place: bool,
+    /// Delay compensation. Track delays need it.
+    pub compensation: bool,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        RenderOptions { edge_fades: true }
+        RenderOptions { edge_fades: true, solo_in_place: false, compensation: true }
     }
 }
 
@@ -197,6 +256,101 @@ fn clip_event(
     })
 }
 
+/// Clip events of the last compilation: moving a fader must not follow every warp path again.
+#[derive(Debug, Default)]
+struct Cache {
+    /// What all events depend on.
+    tempo: TempoMap,
+    rate: u32,
+    edge_fades: bool,
+    tracks: HashMap<TrackId, (Vec<Placement>, Arc<[ClipEvent]>)>,
+}
+
+impl Cache {
+    fn events(
+        &mut self,
+        project: &Project,
+        t: &Track,
+        tempo: &TempoMap,
+        rate: u32,
+        library: &Library,
+        opts: RenderOptions,
+    ) -> Arc<[ClipEvent]> {
+        if library.rate != rate {
+            return Arc::from([]);
+        }
+        if (self.rate, self.edge_fades) != (rate, opts.edge_fades) || self.tempo != *tempo {
+            self.tracks.clear();
+            (self.tempo, self.rate, self.edge_fades) = (tempo.clone(), rate, opts.edge_fades);
+        }
+        let same = |a: &Placement, b: &Placement| (a.start, a.len) == (b.start, b.len) && Arc::ptr_eq(&a.clip, &b.clip);
+        if let Some((clips, events)) = self.tracks.get(&t.id)
+            && clips.len() == t.clips.len()
+            && clips.iter().zip(&t.clips).all(|(a, b)| same(a, b))
+        {
+            return events.clone();
+        }
+        let edge = if opts.edge_fades { (EDGE_FADE_SECONDS * rate as f64).round() as i64 } else { 0 };
+        let events: Arc<[ClipEvent]> =
+            t.clips.iter().filter_map(|pl| clip_event(project, tempo, rate, library, pl, edge)).collect();
+        self.tracks.insert(t.id, (t.clips.clone(), events.clone()));
+        events
+    }
+}
+
+/// A plan for the engine, with a new graph state when the running one does not fit it.
+#[derive(Debug, Clone)]
+pub struct PlanUpdate {
+    pub plan: Arc<RenderPlan>,
+    pub state: Option<Arc<GraphState>>,
+}
+
+impl PlanUpdate {
+    /// A plan that needs nothing from a running engine.
+    pub fn fresh(plan: RenderPlan) -> PlanUpdate {
+        let state = Some(Arc::new(GraphState::new(&plan.graph)));
+        PlanUpdate { plan: Arc::new(plan), state }
+    }
+}
+
+/// Compiles successive versions of a project for one engine.
+#[derive(Debug, Default)]
+pub struct Compiler {
+    cache: Cache,
+    /// What the engine runs once its queue is empty.
+    current: Option<(Arc<RenderPlan>, Arc<GraphState>)>,
+}
+
+impl Compiler {
+    pub fn compile(&mut self, project: &Project, rate: u32, library: &Library, opts: RenderOptions) -> PlanUpdate {
+        let plan = Arc::new(RenderPlan::compile_cached(project, rate, library, opts, &mut self.cache));
+        let fits = self.current.as_ref().is_some_and(|(p, _)| p.graph.same_layout(&plan.graph));
+        let state = (!fits).then(|| Arc::new(GraphState::new(&plan.graph)));
+        PlanUpdate { plan, state }
+    }
+
+    /// To call when the engine accepted `update`.
+    pub fn sent(&mut self, update: &PlanUpdate) {
+        let state = update.state.clone().or_else(|| self.current.take().map(|(_, s)| s));
+        self.current = state.map(|s| (update.plan.clone(), s));
+    }
+
+    /// The engine was replaced: the next plan carries its state.
+    pub fn engine_replaced(&mut self) {
+        self.current = None;
+    }
+
+    /// The decoded files changed.
+    pub fn library_changed(&mut self) {
+        self.cache.tracks.clear();
+    }
+
+    /// State of the running graph, for its meters.
+    pub fn state(&self) -> Option<&Arc<GraphState>> {
+        self.current.as_ref().map(|(_, s)| s)
+    }
+}
+
 impl RenderPlan {
     /// Compiles `project` for a device running at `rate` Hz.
     pub fn compile(project: &Project, rate: u32) -> RenderPlan {
@@ -206,6 +360,16 @@ impl RenderPlan {
     /// Compiles with the decoded files of `library`. Clips whose file is not decoded yet, or
     /// decoded at another rate, are left out.
     pub fn compile_with(project: &Project, rate: u32, library: &Library, opts: RenderOptions) -> RenderPlan {
+        Self::compile_cached(project, rate, library, opts, &mut Cache::default())
+    }
+
+    fn compile_cached(
+        project: &Project,
+        rate: u32,
+        library: &Library,
+        opts: RenderOptions,
+        cache: &mut Cache,
+    ) -> RenderPlan {
         let tempo = project.tempo.clone();
         let loop_samples = project.loop_on.then(|| {
             (tempo.sample_at(project.loop_brace.start, rate), tempo.sample_at(project.loop_brace.end(), rate))
@@ -216,20 +380,8 @@ impl RenderPlan {
             normal: click_wave(rate, 1_320.0, 0.35),
             division: m.division,
         });
-        let edge = if opts.edge_fades { (EDGE_FADE_SECONDS * rate as f64).round() as i64 } else { 0 };
-        let tracks = project
-            .tracks
-            .iter()
-            .map(|t| {
-                let events = if !t.active || library.rate != rate {
-                    Vec::new()
-                } else {
-                    t.clips.iter().filter_map(|pl| clip_event(project, &tempo, rate, library, pl, edge)).collect()
-                };
-                TrackPlan { events }
-            })
-            .collect();
-        RenderPlan { rate, tempo, meter: project.meter.clone(), loop_samples, click, tracks }
+        let graph = GraphPlan::compile(project, rate, opts, |t| cache.events(project, t, &tempo, rate, library, opts));
+        RenderPlan { rate, tempo, meter: project.meter.clone(), loop_samples, click, graph }
     }
 
     /// Length of one click step under `signature`.

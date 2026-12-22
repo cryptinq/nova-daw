@@ -12,6 +12,7 @@ nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
 nova-dsp = { path = "../nova-dsp" }
 assert_no_alloc = "1.1"
+audio_thread_priority = "0.38"
 symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "alac", "aiff"] }
 rubato = "5"
 directories = "6"

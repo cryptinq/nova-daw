@@ -149,6 +149,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
     if let Some(c) = apply {
         let project = nova.project().clone();
         let result = nova.audio.apply(c, &Nova::plan_for(&project));
+        nova.engine_replaced();
         nova.view.settings = load(nova);
         if let Err(e) = result {
             nova.view.settings.error = Some(e);

@@ -1,9 +1,8 @@
 //! The interface's view of the audio device, backed by `nova-io`.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use nova_engine::plan::RenderPlan;
+use nova_engine::plan::PlanUpdate;
 use nova_engine::realtime::{Command, EngineHandle, engine};
 use nova_engine::render::Status;
 use nova_io::audio::{self, AudioOutput, AudioSettings};
@@ -24,7 +23,7 @@ fn settings(c: &AudioChoice) -> AudioSettings {
 
 impl LiveAudio {
     /// Opens the device for `choice`; on failure audio stays off and the error is kept.
-    pub fn open(choice: AudioChoice, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> LiveAudio {
+    pub fn open(choice: AudioChoice, plan: &dyn Fn(u32) -> PlanUpdate) -> LiveAudio {
         let mut a = LiveAudio { choice, ..Default::default() };
         if let Err(e) = a.start(&Status::default(), plan) {
             a.error = Some(e);
@@ -32,10 +31,10 @@ impl LiveAudio {
         a
     }
 
-    fn start(&mut self, resume: &Status, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String> {
+    fn start(&mut self, resume: &Status, plan: &dyn Fn(u32) -> PlanUpdate) -> Result<(), String> {
         let mut handle = None;
         let out = audio::open(&settings(&self.choice), |rate| {
-            let (mut eng, h) = engine(plan(rate), audio::MAX_FRAMES);
+            let (mut eng, h) = engine(plan(rate));
             eng.restore(resume);
             handle = Some(h);
             eng
@@ -110,7 +109,7 @@ impl AudioPort for LiveAudio {
         Ok(DeviceCaps { rates: c.rates, buffer: c.buffer })
     }
 
-    fn apply(&mut self, choice: AudioChoice, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String> {
+    fn apply(&mut self, choice: AudioChoice, plan: &dyn Fn(u32) -> PlanUpdate) -> Result<(), String> {
         let resume = self.stop();
         let previous = std::mem::replace(&mut self.choice, choice);
         match self.start(&resume, plan) {

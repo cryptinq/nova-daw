@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::mixer::{Mixer, Routing, Tap};
 use crate::time::Ticks;
 use crate::warp::Warp;
 
@@ -20,6 +21,7 @@ macro_rules! id_type {
 id_type!(TrackId);
 id_type!(PlacementId);
 id_type!(AssetId);
+id_type!(DeviceId);
 
 /// An audio file the project refers to. The file itself is never modified.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,37 @@ pub struct Asset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackKind {
     Audio,
+    /// Sums the tracks whose `parent` it is.
+    Group,
+    Return,
+    Main,
+}
+
+/// A device in a track's chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: DeviceId,
+    pub on: bool,
+    pub kind: DeviceKind,
+    /// Second input of the device: a track, and where it is taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain: Option<(TrackId, Tap)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DeviceKind {
+    /// For the tests of the engine; never offered in the interface.
+    Probe(Probe),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Probe {
+    /// Delays by this many samples and declares it as latency.
+    Delay(u32),
+    /// Inverts the polarity.
+    Invert,
+    /// Its input minus its side-chain.
+    Subtract,
 }
 
 /// Number of track colours (`docs/design-ui.md`: 24 OKLCH hues).
@@ -49,7 +82,39 @@ pub struct Track {
     /// Track activator: an inactive track is silent.
     pub active: bool,
     /// The main lane: placements sorted by start, never overlapping.
+    #[serde(default)]
     pub clips: Vec<Placement>,
+    /// Group the track is in. A group's tracks follow it in the project's list.
+    #[serde(default)]
+    pub parent: Option<TrackId>,
+    #[serde(default)]
+    pub mixer: Mixer,
+    #[serde(default)]
+    pub routing: Routing,
+    #[serde(default)]
+    pub chain: Vec<Arc<Device>>,
+    /// Return tracks: sends to it are taken before the mixer of the sending track.
+    #[serde(default)]
+    pub pre_send: bool,
+}
+
+impl Track {
+    pub fn new(id: TrackId, kind: TrackKind, name: String, color: u8) -> Track {
+        Track {
+            id,
+            kind,
+            name,
+            name_is_auto: true,
+            color,
+            active: true,
+            clips: Vec::new(),
+            parent: None,
+            mixer: Mixer::default(),
+            routing: Routing::default(),
+            chain: Vec::new(),
+            pre_send: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

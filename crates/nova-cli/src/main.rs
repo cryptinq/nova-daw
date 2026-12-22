@@ -4,6 +4,7 @@
 //! nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N]
 //! nova-cli audio-stress [--cycles N]   reopen the output with other drivers, rates and buffer
 //!                                      sizes while the transport runs (silent)
+//! nova-cli engine-bench [--tracks N]   time per block, alone and with helper threads
 #![forbid(unsafe_code)]
 
 use std::path::Path;
@@ -17,7 +18,8 @@ usage:
   nova-cli new PROJECT [--bpm N] [--metronome]
   nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N] [--no-edge-fades]
   nova-cli import PROJECT AUDIO_FILE [--bar N]
-  nova-cli audio-stress [--cycles N]";
+  nova-cli audio-stress [--cycles N]
+  nova-cli engine-bench [--tracks N] [--block FRAMES]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,6 +28,7 @@ fn main() -> ExitCode {
         Some("render") if args.len() >= 3 => render(&args[1], &args[2], &args[3..]),
         Some("import") if args.len() >= 3 => import(&args[1], &args[2], &args[3..]),
         Some("audio-stress") => audio_stress(&args[1..]),
+        Some("engine-bench") => engine_bench(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -91,7 +94,10 @@ fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
     for (id, e) in errors {
         eprintln!("file {id:?} left out: {e}");
     }
-    let opts = nova_engine::plan::RenderOptions { edge_fades: !args.iter().any(|a| a == "--no-edge-fades") };
+    let opts = nova_engine::plan::RenderOptions {
+        edge_fades: !args.iter().any(|a| a == "--no-edge-fades"),
+        ..Default::default()
+    };
     let samples = nova_engine::offline::render_with(&p, &library, opts, block, Ticks::ZERO, frames);
     let spec = hound::WavSpec {
         channels: 2,
@@ -109,10 +115,9 @@ fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn audio_stress(args: &[String]) -> Result<(), String> {
-    use nova_engine::plan::RenderPlan;
+    use nova_engine::plan::{PlanUpdate, RenderPlan};
     use nova_engine::realtime::{Command, engine};
     use nova_io::audio::{self, AudioSettings};
-    use std::sync::Arc;
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::Duration;
 
@@ -144,7 +149,7 @@ fn audio_stress(args: &[String]) -> Result<(), String> {
         drop(held.take());
         let mut handle_slot = None;
         let out = audio::open(s, |rate| {
-            let (mut eng, mut h) = engine(Arc::new(RenderPlan::compile(&project, rate)), audio::MAX_FRAMES);
+            let (mut eng, mut h) = engine(PlanUpdate::fresh(RenderPlan::compile(&project, rate)));
             eng.restore(&nova_engine::render::Status { playing: true, position, ..Default::default() });
             h.collect();
             handle_slot = Some(h);
@@ -175,5 +180,88 @@ fn audio_stress(args: &[String]) -> Result<(), String> {
         held = Some((out, h));
     }
     println!("{cycles} reopenings without a crash, transport kept its position");
+    Ok(())
+}
+
+/// Time per block of a project where every track plays a warped clip, in one thread and with
+/// the helpers, at the pace of a real device.
+fn engine_bench(args: &[String]) -> Result<(), String> {
+    use nova_core::arrangement::{Asset, TrackKind};
+    use nova_core::edit;
+    use nova_engine::audio_data::AudioData;
+    use nova_engine::plan::{Library, PlanUpdate, RenderOptions, RenderPlan};
+    use nova_engine::pool::{HelperSetup, Pool};
+    use nova_engine::render::Renderer;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tracks = opt::<usize>(args, "--tracks")?.unwrap_or(64);
+    let block = opt::<usize>(args, "--block")?.unwrap_or(128).max(1);
+    let rate = 48_000u32;
+    let frames = rate as usize * 20;
+    let mut p = Project::default();
+    let mut lib = Library { rate, ..Default::default() };
+    let tone: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.03).sin() * 0.01).collect();
+    let data = Arc::new(AudioData { rate, frames, channels: vec![tone] });
+    for _ in 0..tracks {
+        let t = edit::add_track(&mut p, TrackKind::Audio, None);
+        let asset = Asset { path: "bench".into(), rate, channels: 1, frames: frames as i64 };
+        if let Some(id) = edit::import_audio(&mut p, t, asset, Ticks::ZERO, "bench") {
+            edit::set_warp(&mut p, id, true);
+        }
+    }
+    p.tempo.bpm = 97.0;
+    lib.files.extend(p.assets.keys().map(|id| (*id, data.clone())));
+    let setup = Arc::new(nova_io::audio::RealTime { rate });
+    println!("{tracks} tracks, blocks of {block}");
+    let period = Duration::from_secs_f64(block as f64 / rate as f64);
+    for helped in [false, true] {
+        let mut r =
+            Renderer::new(PlanUpdate::fresh(RenderPlan::compile_with(&p, rate, &lib, RenderOptions::default())));
+        if helped {
+            r.set_pool(Pool::new(setup.clone()));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        r.play(Ticks::ZERO);
+        let mut buf = vec![0.0f32; block * 2];
+        let blocks = rate as usize * 5 / block;
+        let mut times = Vec::with_capacity(blocks);
+        // Only the callback's work is real-time, as in the application.
+        let setup = setup.clone();
+        let work = move || {
+            if !setup.start() {
+                println!("no real-time priority");
+            }
+            let mut overload = nova_io::audio::Overload::default();
+            for _ in 0..blocks {
+                if !overload.render() {
+                    overload.record(0, period.as_micros() as i64);
+                    std::thread::sleep(period);
+                    continue;
+                }
+                let start = Instant::now();
+                nova_dsp::denormals::flush_to_zero(|| r.process(&mut buf, 2));
+                let t = start.elapsed();
+                overload.record(t.as_micros() as i64, period.as_micros() as i64);
+                times.push(t);
+                std::thread::sleep(period.saturating_sub(t));
+            }
+            times
+        };
+        let mut times = std::thread::spawn(work).join().map_err(|_| "the audio thread stopped")?;
+        let skipped = blocks - times.len();
+        times.sort_unstable();
+        let share = |q: f64| {
+            let t = times[((times.len() - 1) as f64 * q) as usize];
+            100.0 * t.as_secs_f64() / period.as_secs_f64()
+        };
+        let name = if helped { "helpers" } else { "alone  " };
+        println!(
+            "{name}: p50 {:.1} %, p99 {:.1} %, max {:.1} % of the period, {skipped} silent blocks",
+            share(0.5),
+            share(0.99),
+            share(1.0)
+        );
+    }
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use nova_engine::pool::{HelperSetup, Pool};
 use nova_engine::realtime::AudioEngine;
 
 /// Largest callback the engine is prepared for; bigger callbacks are rendered in passes.
@@ -119,6 +120,51 @@ pub fn device_caps(settings: &AudioSettings) -> Result<DeviceCaps, String> {
     Ok(DeviceCaps { rates, buffer, default_rate })
 }
 
+/// Keeps an overloaded project from getting Nova killed: the system ends a process whose
+/// real-time thread runs 200 ms without sleeping. After 100 ms without a pause, blocks are
+/// silent until the lateness is made up.
+#[derive(Debug, Default)]
+pub struct Overload {
+    late_us: i64,
+    /// Time worked since the thread last had time to sleep.
+    awake_us: i64,
+    recovering: bool,
+}
+
+const MAX_AWAKE_US: i64 = 100_000;
+
+impl Overload {
+    /// Whether to render the coming block.
+    pub fn render(&mut self) -> bool {
+        self.recovering = if self.recovering { self.late_us > 0 } else { self.awake_us > MAX_AWAKE_US };
+        !self.recovering
+    }
+
+    /// Records the time a block took, and the time it had.
+    pub fn record(&mut self, took_us: i64, period_us: i64) {
+        self.late_us = (self.late_us + took_us - period_us).max(0);
+        self.awake_us = if self.late_us == 0 { 0 } else { self.awake_us + took_us };
+    }
+}
+
+/// Helper threads run like the callback: real-time priority, no denormals, no allocation.
+#[derive(Debug)]
+pub struct RealTime {
+    pub rate: u32,
+}
+
+impl HelperSetup for RealTime {
+    fn start(&self) -> bool {
+        // The "buffer" sets how long a thread of Nova may run without sleeping: 200 ms, the
+        // most the system grants. The default is 50 ms.
+        audio_thread_priority::promote_current_thread_to_real_time(self.rate / 5, self.rate).is_ok()
+    }
+
+    fn block(&self, work: &mut dyn FnMut()) {
+        assert_no_alloc::assert_no_alloc(|| nova_dsp::denormals::flush_to_zero(work));
+    }
+}
+
 /// A running output stream. Dropping it stops the audio.
 pub struct AudioOutput {
     _stream: cpal::Stream,
@@ -162,25 +208,32 @@ pub fn open(settings: &AudioSettings, make_engine: impl FnOnce(u32) -> AudioEngi
         buffer_size: buffer.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed),
     };
     let mut engine = make_engine(rate);
+    engine.set_pool(Pool::new(Arc::new(RealTime { rate })));
     let (frames, latency, load) =
         (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
     let (failed, xruns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
     let (f2, l2, ld2) = (frames.clone(), latency.clone(), load.clone());
     let (fa2, x2) = (failed.clone(), xruns.clone());
     let ch = channels as usize;
+    let mut overload = Overload::default();
     let stream = d
         .build_output_stream::<f32, _, _>(
             config,
             move |out, info| {
                 let start = Instant::now();
                 assert_no_alloc::assert_no_alloc(|| {
-                    nova_dsp::denormals::flush_to_zero(|| engine.process(out, ch));
+                    if overload.render() {
+                        nova_dsp::denormals::flush_to_zero(|| engine.process(out, ch));
+                    } else {
+                        out.fill(0.0);
+                    }
                 });
                 let n = (out.len() / ch) as u32;
                 f2.store(n, Relaxed);
                 let ts = info.timestamp();
                 l2.store(ts.playback.saturating_duration_since(ts.callback).as_micros() as u32, Relaxed);
                 let period_us = n as u64 * 1_000_000 / rate as u64;
+                overload.record(start.elapsed().as_micros() as i64, period_us as i64);
                 if let Some(load) = (start.elapsed().as_micros() as u64 * 1000).checked_div(period_us) {
                     ld2.store(load as u32, Relaxed);
                 }
@@ -209,4 +262,31 @@ pub fn open(settings: &AudioSettings, make_engine: impl FnOnce(u32) -> AudioEngi
         failed,
         xruns,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overload_goes_silent_until_it_caught_up() {
+        let mut o = Overload::default();
+        // Twice too slow: 1 000 us late per block.
+        let rendered = (0..101).take_while(|_| o.render().then(|| o.record(2_000, 1_000)).is_some()).count();
+        assert_eq!(rendered, 51);
+        let mut silent = 0;
+        while !o.render() {
+            o.record(0, 1_000);
+            silent += 1;
+        }
+        assert_eq!(silent, 51);
+        // A single late block is nothing, nor is a load just under the limit.
+        o.record(50_000, 1_000);
+        assert!(o.render());
+        let mut o = Overload::default();
+        assert!((0..10_000).all(|_| o.render() && {
+            o.record(990, 1_000);
+            true
+        }));
+    }
 }

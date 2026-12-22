@@ -1,11 +1,11 @@
 //! Offline rendering: the same renderer, driven by a loop instead of a device.
 
-use std::sync::Arc;
-
+use nova_core::arrangement::TrackId;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
 
-use crate::plan::{Library, RenderOptions, RenderPlan};
+use crate::graph::Segment;
+use crate::plan::{Library, PlanUpdate, RenderOptions, RenderPlan, render_events};
 use crate::render::Renderer;
 
 /// Renders `frames` stereo frames of `project` from `from`, in blocks of `block` frames.
@@ -23,13 +23,34 @@ pub fn render_with(
     from: Ticks,
     frames: usize,
 ) -> Vec<f32> {
-    let rate = library.rate;
-    let plan = Arc::new(RenderPlan::compile_with(project, rate, library, opts));
-    let mut r = Renderer::new(plan, block.max(1));
+    let plan = RenderPlan::compile_with(project, library.rate, library, opts);
+    let late = plan.graph.latency;
+    let mut r = Renderer::new(PlanUpdate::fresh(plan));
     r.play(from);
-    let mut out = vec![0.0f32; frames * 2];
+    // The first samples only fill the delays.
+    let mut out = vec![0.0f32; (late + frames) * 2];
     for chunk in out.chunks_mut(block.max(1) * 2) {
         r.process(chunk, 2);
+    }
+    out.drain(..late * 2);
+    out
+}
+
+/// Renders the clips of one track alone, before its devices and mixer: left and right.
+pub fn render_clips(
+    project: &Project,
+    track: TrackId,
+    library: &Library,
+    opts: RenderOptions,
+    from: Ticks,
+    frames: usize,
+) -> [Vec<f32>; 2] {
+    let plan = RenderPlan::compile_with(project, library.rate, library, opts);
+    let mut out = [vec![0.0f32; frames], vec![0.0f32; frames]];
+    if let Some(i) = plan.graph.node(track) {
+        let all = Segment { offset: 0, n: frames, song: project.tempo.sample_at(from, library.rate) };
+        let [l, r] = &mut out;
+        render_events(&plan.graph.nodes[i].events, &[all], l, r, &mut vec![false; frames]);
     }
     out
 }
@@ -39,6 +60,7 @@ mod tests {
     use super::*;
     use nova_core::project::TickRange;
     use nova_core::time::{TempoMap, TempoPoint};
+    use std::sync::Arc;
 
     fn click_project() -> Project {
         let mut p = Project::default();
@@ -146,7 +168,7 @@ mod tests {
         (p, lib, t)
     }
 
-    const NO_FADES: RenderOptions = RenderOptions { edge_fades: false };
+    const NO_FADES: RenderOptions = RenderOptions { edge_fades: false, solo_in_place: false, compensation: true };
 
     /// A two-bar click loop at 120 BPM (one-sample pulses on each beat) and a tone file.
     fn warped(frames: Vec<f32>, bpm: f64) -> (Project, Library) {
@@ -249,7 +271,7 @@ mod tests {
         let frames = 96_000;
         let (p, lib, _) = clip_project(frames);
         let src = noise(frames);
-        let plan = Arc::new(RenderPlan::compile_with(&p, 48_000, &lib, NO_FADES));
+        let plan = PlanUpdate::fresh(RenderPlan::compile_with(&p, 48_000, &lib, NO_FADES));
         let run = |r: &mut Renderer, frames: usize| {
             let mut out = vec![0.0f32; frames * 2];
             // An odd block size: boundaries fall inside blocks.
@@ -259,7 +281,7 @@ mod tests {
             out.iter().step_by(2).copied().collect::<Vec<f32>>()
         };
         // The clip starts at beat 2 (sample 24 000). From beat 2, jump at beat 3 to beat 4.
-        let mut r = Renderer::new(plan.clone(), 512);
+        let mut r = Renderer::new(PlanUpdate { state: None, ..plan.clone() });
         r.play(Ticks::quarters(1));
         r.jump(Ticks::quarters(2), Ticks::quarters(3));
         let out = run(&mut r, 48_000);
@@ -269,7 +291,7 @@ mod tests {
         r.jump(Ticks::quarters(1), Ticks::quarters(1));
         assert_eq!(run(&mut r, 100), src.channels[0][..100]);
         // The slice repeats, then playback goes on when it is released.
-        let mut r = Renderer::new(plan, 512);
+        let mut r = Renderer::new(plan);
         r.play(Ticks::quarters(1));
         r.set_slice(Some((Ticks::quarters(1), Ticks::quarters(2))));
         let out = run(&mut r, 36_000);
@@ -334,5 +356,292 @@ mod tests {
     fn metronome_off_is_silent() {
         let out = render(&Project::default(), 48_000, 512, Ticks::ZERO, 50_000);
         assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    // Mixer, routing and latency compensation.
+
+    use nova_core::arrangement::{Device, DeviceId, DeviceKind, Probe, TrackKind};
+    use nova_core::edit::{add_return, add_track, group_tracks, track_mut};
+    use nova_core::mixer::{Input, MIN_DB, Monitor, Output, Pan, Tap, TrackDelay};
+
+    /// `n` tracks that play the same noise.
+    fn twins(n: usize) -> (Project, Library, Vec<TrackId>) {
+        let (mut p, lib, t) = clip_project(48_000);
+        // The clip starts on the second beat: bring it to the start.
+        nova_core::edit::delete_time(&mut p, TickRange { start: Ticks::ZERO, len: Ticks::quarters(1) });
+        assert!(db(&out(&p, &lib, 4_800)) > -6.0);
+        let mut ids = vec![t];
+        while ids.len() < n {
+            ids.push(nova_core::edit::duplicate_track(&mut p, t).unwrap());
+        }
+        (p, lib, ids)
+    }
+
+    fn insert(p: &mut Project, t: TrackId, kind: Probe, sidechain: Option<(TrackId, Tap)>) {
+        let id = DeviceId(p.alloc_id());
+        let d = Device { id, on: true, kind: DeviceKind::Probe(kind), sidechain };
+        track_mut(p, t).unwrap().chain.push(Arc::new(d));
+    }
+
+    fn out(p: &Project, lib: &Library, frames: usize) -> Vec<f32> {
+        render_with(p, lib, NO_FADES, 512, Ticks::ZERO, frames)
+    }
+
+    fn db(x: &[f32]) -> f32 {
+        20.0 * x.iter().fold(0.0f32, |a, v| a.max(v.abs())).max(1e-12).log10()
+    }
+
+    #[test]
+    fn a_late_track_cancels_its_inverted_twin() {
+        let (mut p, lib, t) = twins(2);
+        assert!(db(&out(&p, &lib, 48_000)) > -6.0);
+        insert(&mut p, t[1], Probe::Invert, None);
+        insert(&mut p, t[1], Probe::Delay(480), None);
+        assert!(db(&out(&p, &lib, 48_000)) < -120.0);
+        // Through a group, then through a return as well, with a delay in the group.
+        let g = group_tracks(&mut p, &[t[1]]).unwrap();
+        insert(&mut p, g, Probe::Delay(131), None);
+        assert!(db(&out(&p, &lib, 48_000)) < -120.0);
+        let r = add_return(&mut p).unwrap();
+        track_mut(&mut p, t[0]).unwrap().mixer.sends.insert(r, 0.0);
+        track_mut(&mut p, t[0]).unwrap().routing.output = Output::SendsOnly;
+        assert!(db(&out(&p, &lib, 48_000)) < -120.0);
+        // Without compensation they no longer meet.
+        let off = RenderOptions { compensation: false, ..NO_FADES };
+        assert!(db(&render_with(&p, &lib, off, 512, Ticks::ZERO, 48_000)) > -20.0);
+    }
+
+    #[test]
+    fn a_side_chain_arrives_aligned() {
+        // The key is late, then the listening track is: both ways the difference is silence.
+        for late in [0, 1] {
+            let (mut p, lib, t) = twins(2);
+            track_mut(&mut p, t[1]).unwrap().routing.output = Output::SendsOnly;
+            insert(&mut p, t[late], Probe::Delay(480), None);
+            insert(&mut p, t[0], Probe::Subtract, Some((t[1], Tap::PostFx)));
+            assert!(db(&out(&p, &lib, 48_000)) < -120.0, "late: {late}");
+        }
+    }
+
+    #[test]
+    fn latency_does_not_move_the_clicks_nor_the_loop() {
+        let mut p = click_project();
+        p.loop_on = true;
+        p.loop_brace = TickRange { start: Ticks::quarters(4), len: Ticks::quarters(4) };
+        let dry = render(&p, 48_000, 300, Ticks::quarters(4), 240_000);
+        let t = add_track(&mut p, TrackKind::Audio, None);
+        insert(&mut p, t, Probe::Delay(777), None);
+        assert_eq!(render(&p, 48_000, 300, Ticks::quarters(4), 240_000), dry);
+    }
+
+    #[test]
+    fn position_shown_is_what_is_heard() {
+        let mut p = Project::default();
+        let t = add_track(&mut p, TrackKind::Audio, None);
+        insert(&mut p, t, Probe::Delay(4_800), None);
+        p.loop_on = true;
+        p.loop_brace = TickRange { start: Ticks::ZERO, len: Ticks::quarters(1) };
+        let mut r = Renderer::new(PlanUpdate::fresh(RenderPlan::compile(&p, 48_000)));
+        r.play(Ticks::ZERO);
+        let mut buf = vec![0.0f32; 2 * 12_000];
+        r.process(&mut buf, 2);
+        assert_eq!(p.tempo.sample_at(r.position(), 48_000), 7_200);
+        // Sample 26 400 is 2 400 into the second pass: what is heard is the end of the first.
+        r.process(&mut buf, 2);
+        r.process(&mut buf[..2 * 2_400], 2);
+        assert_eq!(p.tempo.sample_at(r.position(), 48_000), 21_600);
+    }
+
+    #[test]
+    fn clips_alone_ignore_the_mixer_and_do_not_clip() {
+        let (mut p, lib, t) = twins(1);
+        let dry = left(&out(&p, &lib, 20_000));
+        let track = track_mut(&mut p, t[0]).unwrap();
+        track.mixer.volume_db = -20.0;
+        track.active = false;
+        Arc::make_mut(&mut track.clips[0].clip).gain_db = 12.0;
+        let alone = render_clips(&p, t[0], &lib, NO_FADES, Ticks::ZERO, 20_000);
+        assert!(alone[0].iter().zip(&dry).all(|(a, b)| (a - b * 3.981_072).abs() < 1e-5));
+        assert!(db(&alone[0]) > 6.0);
+    }
+
+    #[test]
+    fn faders_sends_and_activator() {
+        let (mut p, lib, t) = twins(1);
+        let dry = out(&p, &lib, 20_000);
+        let gain = |x: &[f32]| x[10_000] / dry[10_000];
+        let r = add_return(&mut p).unwrap();
+        let mixer = |p: &mut Project, f: &dyn Fn(&mut nova_core::arrangement::Track)| f(track_mut(p, t[0]).unwrap());
+        mixer(&mut p, &|t| t.mixer.volume_db = -6.0);
+        assert!((gain(&out(&p, &lib, 20_000)) - 0.501_187).abs() < 1e-5);
+        // A send taken after the mixer follows the fader and the activator.
+        mixer(&mut p, &|t| {
+            t.mixer.sends.insert(r, 0.0);
+            t.routing.output = Output::SendsOnly;
+        });
+        assert!((gain(&out(&p, &lib, 20_000)) - 0.501_187).abs() < 1e-5);
+        mixer(&mut p, &|t| t.active = false);
+        assert_eq!(gain(&out(&p, &lib, 20_000)), 0.0);
+        // Taken before, it depends on neither.
+        track_mut(&mut p, r).unwrap().pre_send = true;
+        assert_eq!(gain(&out(&p, &lib, 20_000)), 1.0);
+        mixer(&mut p, &|t| {
+            t.mixer.sends.insert(r, MIN_DB);
+        });
+        assert_eq!(gain(&out(&p, &lib, 20_000)), 0.0);
+    }
+
+    #[test]
+    fn solo_silences_the_other_tracks() {
+        let (mut p, lib, t) = twins(3);
+        let one = {
+            let (p, lib, _) = twins(1);
+            out(&p, &lib, 20_000)
+        };
+        let g = group_tracks(&mut p, &[t[1]]).unwrap();
+        for id in [t[0], t[1], g] {
+            track_mut(&mut p, id).unwrap().mixer.solo = true;
+            assert_eq!(out(&p, &lib, 20_000), one);
+            track_mut(&mut p, id).unwrap().mixer.solo = false;
+        }
+        // Solo in Place keeps the return of the soloed track, not what the others send.
+        let r = add_return(&mut p).unwrap();
+        for id in [t[0], t[2]] {
+            track_mut(&mut p, id).unwrap().mixer.sends.insert(r, 0.0);
+        }
+        track_mut(&mut p, t[0]).unwrap().mixer.solo = true;
+        assert_eq!(out(&p, &lib, 20_000), one);
+        let in_place = RenderOptions { solo_in_place: true, ..NO_FADES };
+        let both = render_with(&p, &lib, in_place, 512, Ticks::ZERO, 20_000);
+        // Twice the signal, clipped by the output.
+        assert!(both.iter().zip(&one).all(|(a, b)| (a - (2.0 * b).clamp(-1.0, 1.0)).abs() < 1e-6));
+    }
+
+    #[test]
+    fn mono_output_sums_6_db_down() {
+        let (mut p, lib, t) = twins(1);
+        let dry = out(&p, &lib, 4_800);
+        track_mut(&mut p, t[0]).unwrap().routing.output = Output::External { first: 3, stereo: false };
+        let mut r = Renderer::new(PlanUpdate::fresh(RenderPlan::compile_with(&p, 48_000, &lib, NO_FADES)));
+        r.play(Ticks::ZERO);
+        let mut buf = vec![0.0f32; 4_800 * 4];
+        r.process(&mut buf, 4);
+        for (a, b) in buf.chunks(4).zip(dry.chunks(2)) {
+            assert_eq!([a[0], a[1], a[2]], [0.0; 3]);
+            assert!((a[3] - 0.5 * (b[0] + b[1])).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn monitoring_another_track() {
+        // An empty track listens to a playing one, whose own output goes nowhere.
+        let (mut p, lib, t) = twins(1);
+        let dry = out(&p, &lib, 20_000);
+        let l = add_track(&mut p, TrackKind::Audio, None);
+        let a = track_mut(&mut p, t[0]).unwrap();
+        a.routing.output = Output::SendsOnly;
+        a.mixer.volume_db = -12.0;
+        track_mut(&mut p, l).unwrap().routing.input = Input::Track { track: t[0], tap: Tap::PreFx };
+        assert_eq!(db(&out(&p, &lib, 20_000)), -240.0);
+        track_mut(&mut p, l).unwrap().routing.monitor = Monitor::In;
+        assert_eq!(out(&p, &lib, 20_000), dry);
+        track_mut(&mut p, l).unwrap().routing.monitor = Monitor::Auto;
+        assert_eq!(db(&out(&p, &lib, 20_000)), -240.0);
+        track_mut(&mut p, l).unwrap().mixer.arm = true;
+        assert_eq!(out(&p, &lib, 20_000), dry);
+    }
+
+    #[test]
+    fn track_delays_move_a_track_both_ways() {
+        let (p, lib, t) = twins(2);
+        let first = |ms: f32| {
+            let mut p = p.clone();
+            // The other track is the reference: left only, this one right only.
+            track_mut(&mut p, t[0]).unwrap().mixer.pan = Pan::Stereo(-1.0);
+            let b = track_mut(&mut p, t[1]).unwrap();
+            b.mixer.pan = Pan::Stereo(1.0);
+            b.mixer.delay = TrackDelay::Ms(ms);
+            // From the second beat, to hear what comes early.
+            nova_core::edit::insert_time(&mut p, Ticks::ZERO, Ticks::quarters(1));
+            let o = out(&p, &lib, 40_000);
+            let at = |c: usize| o.chunks(2).position(|f| f[c] != 0.0).unwrap() as i64;
+            (at(0), at(1))
+        };
+        assert_eq!(first(0.0), (24_000, 24_000));
+        assert_eq!(first(10.0), (24_000, 24_480));
+        assert_eq!(first(-10.0), (24_000, 23_520));
+    }
+
+    #[test]
+    fn changing_the_plan_while_playing_makes_no_click() {
+        // A steady tone; the fader, then a new device elsewhere.
+        let n = 96_000;
+        let tone: Vec<f32> = (0..n).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        let (mut p, lib) = warped(tone, 120.0);
+        let id = p.tracks[0].id;
+        let mut c = crate::plan::Compiler::default();
+        let mut send = |r: Option<&mut Renderer>, p: &Project| {
+            let u = c.compile(p, 48_000, &lib, NO_FADES);
+            c.sent(&u);
+            match r {
+                Some(r) => {
+                    let layout = u.state.is_some();
+                    r.set_plan(u);
+                    (None, layout)
+                }
+                None => (Some(Renderer::new(u)), true),
+            }
+        };
+        let mut r = send(None, &p).0.unwrap();
+        r.play(Ticks::ZERO);
+        let mut all = Vec::new();
+        for step in 0..60 {
+            if step == 20 {
+                track_mut(&mut p, id).unwrap().mixer.volume_db = -20.0;
+                assert!(!send(Some(&mut r), &p).1, "a fader needs no new state");
+            }
+            if step == 40 {
+                add_track(&mut p, TrackKind::Audio, None);
+                assert!(send(Some(&mut r), &p).1);
+            }
+            let mut buf = vec![0.0f32; 2 * 480];
+            r.process(&mut buf, 2);
+            all.extend(left(&buf));
+        }
+        let jump = all.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        // The tone moves by 0.005 a sample at most, the 5 ms ramp by 0.002.
+        assert!(jump < 0.008, "{jump}");
+        assert!(db(&all[20_000..]) < -20.0);
+    }
+
+    #[test]
+    fn helper_threads_change_nothing() {
+        // Forty tracks in groups and sends, with delays everywhere.
+        let (mut p, lib, t) = twins(40);
+        let r = add_return(&mut p).unwrap();
+        for (i, id) in t.iter().enumerate() {
+            insert(&mut p, *id, Probe::Delay(i as u32 * 7), None);
+            let m = &mut track_mut(&mut p, *id).unwrap().mixer;
+            m.volume_db = -20.0 - i as f32;
+            m.pan = Pan::Stereo(i as f32 / 20.0 - 1.0);
+            m.sends.insert(r, -12.0);
+        }
+        let g = group_tracks(&mut p, &t[3..20]).unwrap();
+        group_tracks(&mut p, &[g, t[1]]).unwrap();
+        let run = |pool: Option<crate::pool::Pool>| {
+            let mut r = Renderer::new(PlanUpdate::fresh(RenderPlan::compile_with(&p, 48_000, &lib, NO_FADES)));
+            if let Some(pool) = pool {
+                r.set_pool(pool);
+            }
+            r.play(Ticks::ZERO);
+            let mut buf = vec![0.0f32; 2 * 48_000];
+            buf.chunks_mut(2 * 128).for_each(|c| r.process(c, 2));
+            buf
+        };
+        let alone = run(None);
+        for n in [1, 3, 7] {
+            let helped = run(Some(crate::pool::eager(n)));
+            assert!(alone.iter().zip(&helped).all(|(a, b)| a.to_bits() == b.to_bits()), "{n} helpers");
+        }
     }
 }

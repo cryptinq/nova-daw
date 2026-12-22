@@ -1,0 +1,701 @@
+//! The audio graph: one node per track, one delay per connection.
+//!
+//! [`GraphPlan`] is immutable and compiled on the interface thread. [`GraphState`] holds what
+//! lasts between blocks (delay lines, smoothed gains, devices); when the layout of the graph
+//! changes, a new state is built off the audio thread and takes over the content of the old one.
+//!
+//! Every signal carries a latency. A node aligns its inputs on the latest one, so that what
+//! was at the same place in the song meets at the same sample, whatever the path.
+
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
+
+use nova_core::arrangement::{DeviceId, DeviceKind, Probe, TrackId, TrackKind};
+use nova_core::mixer::{self, EdgeKind, Monitor, Output, Tap, db_gain};
+use nova_core::project::Project;
+
+use crate::plan::{ClipEvent, RenderOptions, render_events};
+
+/// Largest number of frames the graph processes at once.
+pub const CHUNK: usize = 512;
+/// Gain changes are spread over 5 ms.
+const RAMP_SECONDS: f64 = 0.005;
+/// Time constant of the RMS meters.
+const RMS_SECONDS: f64 = 0.3;
+
+pub type Stereo<T> = [Vec<T>; 2];
+
+fn stereo<T: Clone + Default>() -> Stereo<T> {
+    [vec![T::default(); CHUNK], vec![T::default(); CHUNK]]
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgePlan {
+    pub src: usize,
+    pub src_id: TrackId,
+    pub tap: Tap,
+    pub kind: EdgeKind,
+    pub delay: usize,
+    pub gain: f32,
+}
+
+impl EdgePlan {
+    fn same_layout(&self, o: &EdgePlan) -> bool {
+        (self.src, self.tap, self.kind, self.delay) == (o.src, o.tap, o.kind, o.delay) && self.src_id == o.src_id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DevicePlan {
+    pub id: DeviceId,
+    pub kind: DeviceKind,
+    /// Wait for a side-chain that comes later than the track's own signal.
+    pub delay: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodePlan {
+    pub id: TrackId,
+    pub edges: Vec<EdgePlan>,
+    pub devices: Vec<DevicePlan>,
+    /// Latency of the node's inputs, applied to its own clips.
+    pub clip_delay: usize,
+    pub events: Arc<[ClipEvent]>,
+    /// Clips heard: not silenced by a solo elsewhere or by monitoring the input.
+    pub clips_on: bool,
+    pub monitor: Monitor,
+    pub arm: bool,
+    /// Volume, pan and activator.
+    pub matrix: [f32; 4],
+}
+
+/// A track that leaves through the device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutPlan {
+    pub src: usize,
+    pub first: u16,
+    pub stereo: bool,
+    pub delay: usize,
+    pub gain: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GraphPlan {
+    pub nodes: Vec<NodePlan>,
+    /// Nodes in the order they can be processed; those of one level do not depend on each other.
+    pub order: Vec<usize>,
+    /// End of each level in `order`.
+    pub levels: Vec<usize>,
+    pub outs: Vec<OutPlan>,
+    /// Latency of the device outputs.
+    pub latency: usize,
+    /// Smoothing length of the gains, in samples.
+    pub ramp: u32,
+    /// RMS smoothing per sample.
+    pub rms: f32,
+    /// Node of a track, sorted by track.
+    pub index: Vec<(TrackId, usize)>,
+}
+
+fn device_latency(k: &DeviceKind) -> usize {
+    match k {
+        DeviceKind::Probe(Probe::Delay(n)) => *n as usize,
+        DeviceKind::Probe(_) => 0,
+    }
+}
+
+/// Order of the nodes by level. A loop cannot come from the interface; in a damaged file, the
+/// connections that close it are dropped.
+fn levels(n: usize, edges: &mut Vec<(usize, usize, mixer::Edge)>) -> Vec<usize> {
+    let mut level = vec![None; n];
+    let mut placed = 0;
+    for depth in 0.. {
+        if placed == n {
+            break;
+        }
+        let ready: Vec<usize> = (0..n)
+            .filter(|&v| level[v].is_none())
+            .filter(|&v| edges.iter().all(|(a, b, _)| *b != v || level[*a].is_some()))
+            .collect();
+        if ready.is_empty() {
+            let Some(v) = (0..n).find(|&v| level[v].is_none()) else { break };
+            edges.retain(|(a, b, _)| *b != v || level[*a].is_some());
+            continue;
+        }
+        placed += ready.len();
+        for v in ready {
+            level[v] = Some(depth);
+        }
+    }
+    level.into_iter().map(|l| l.unwrap_or(0)).collect()
+}
+
+impl GraphPlan {
+    pub fn node(&self, id: TrackId) -> Option<usize> {
+        self.index.binary_search_by_key(&id, |(t, _)| *t).ok().map(|i| self.index[i].1)
+    }
+
+    /// `events`: the clips of each audio track.
+    pub fn compile(
+        p: &Project,
+        rate: u32,
+        opts: RenderOptions,
+        mut events: impl FnMut(&nova_core::arrangement::Track) -> Arc<[ClipEvent]>,
+    ) -> GraphPlan {
+        let tracks: Vec<_> = p.all_tracks().collect();
+        let mut index: Vec<(TrackId, usize)> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        index.sort_unstable();
+        let node = |id: TrackId| index.binary_search_by_key(&id, |(t, _)| *t).ok().map(|i| index[i].1);
+
+        let doc_edges = mixer::edges(p);
+        let solo = mixer::solo(p, &doc_edges, opts.solo_in_place);
+        let mut edges: Vec<(usize, usize, mixer::Edge)> = Vec::with_capacity(doc_edges.len());
+        for (i, e) in doc_edges.iter().enumerate() {
+            let (Some(a), Some(b)) = (node(e.from), node(e.to)) else { continue };
+            let mut e = *e;
+            if solo.as_ref().is_some_and(|s| !s.edges[i]) {
+                e.db = mixer::MIN_DB;
+            }
+            edges.push((a, b, e));
+        }
+        let level = levels(tracks.len(), &mut edges);
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        order.sort_by_key(|&i| level[i]);
+        let ends: Vec<usize> =
+            (1..=order.len()).filter(|&i| i == order.len() || level[order[i]] != level[order[i - 1]]).collect();
+
+        // Latency of each node before and after its devices.
+        let on = opts.compensation;
+        let mut before = vec![0i64; tracks.len()];
+        let mut after = vec![0i64; tracks.len()];
+        let mut nodes: Vec<Option<NodePlan>> = tracks.iter().map(|_| None).collect();
+        // Negative track delays play earlier: the others wait.
+        let shift = |i: usize, tap: Tap, kind: EdgeKind| -> i64 {
+            let moved = tap == Tap::PostMixer || kind == EdgeKind::Send;
+            if on && moved { tracks[i].mixer.delay.samples(rate) } else { 0 }
+        };
+        for &v in &order {
+            let t = tracks[v];
+            let incoming: Vec<_> = edges.iter().filter(|(_, b, _)| *b == v).map(|(a, _, e)| (*a, e)).collect();
+            let arrives = |a: usize, e: &mixer::Edge, after: &[i64]| -> i64 {
+                let l = if e.tap == Tap::PreFx { before[a] } else { after[a] };
+                l - shift(a, e.tap, e.kind)
+            };
+            let is_side = |e: &mixer::Edge| matches!(e.kind, EdgeKind::SideChain(_));
+            let start =
+                incoming.iter().filter(|(_, e)| !is_side(e)).map(|(a, e)| arrives(*a, e, &after)).fold(0, i64::max);
+            let mut at = start;
+            let mut device_at = Vec::new();
+            let mut devices = Vec::new();
+            for (i, d) in t.chain.iter().enumerate() {
+                let side = incoming.iter().filter(|(_, e)| e.kind == EdgeKind::SideChain(i) && d.on);
+                let ready = side.map(|(a, e)| arrives(*a, e, &after)).fold(at, i64::max);
+                device_at.push((d.on).then_some((ready, devices.len())));
+                if d.on {
+                    devices.push(DevicePlan { id: d.id, kind: d.kind.clone(), delay: (ready - at) as usize });
+                    at = ready + if on { device_latency(&d.kind) as i64 } else { 0 };
+                }
+            }
+            let plans = incoming.iter().filter_map(|(a, e)| {
+                let (target, kind) = match e.kind {
+                    EdgeKind::SideChain(i) => device_at[i].map(|(at, k)| (at, EdgeKind::SideChain(k)))?,
+                    k => (start, k),
+                };
+                Some(EdgePlan {
+                    src: *a,
+                    src_id: e.from,
+                    tap: e.tap,
+                    kind,
+                    delay: (target - arrives(*a, e, &after)).max(0) as usize,
+                    gain: db_gain(e.db),
+                })
+            });
+            let edges = plans.collect();
+            let volume = if t.active { db_gain(t.mixer.volume_db) } else { 0.0 };
+            let heard = solo.as_ref().is_none_or(|s| s.sources.contains(&t.id));
+            nodes[v] = Some(NodePlan {
+                id: t.id,
+                edges,
+                devices,
+                clip_delay: start as usize,
+                events: if t.kind == TrackKind::Audio { events(t) } else { Arc::from([]) },
+                clips_on: heard && t.routing.monitor != Monitor::In,
+                monitor: t.routing.monitor,
+                arm: t.mixer.arm,
+                matrix: t.mixer.pan.matrix().map(|g| g * volume),
+            });
+            before[v] = start;
+            after[v] = at;
+        }
+
+        let mut outs: Vec<(OutPlan, i64)> = Vec::new();
+        for (i, t) in tracks.iter().enumerate() {
+            let (first, stereo) = match (t.kind, t.routing.output) {
+                (_, Output::External { first, stereo }) => (first, stereo),
+                (TrackKind::Main, _) => (0, true),
+                _ => continue,
+            };
+            let heard = t.kind == TrackKind::Main || solo.as_ref().is_none_or(|s| s.outputs.contains(&t.id));
+            let gain = if heard { 1.0 } else { 0.0 };
+            let at = after[i] - shift(i, Tap::PostMixer, EdgeKind::Output);
+            outs.push((OutPlan { src: i, first, stereo, delay: 0, gain }, at));
+        }
+        let latency = outs.iter().map(|(_, at)| *at).fold(0, i64::max);
+        GraphPlan {
+            nodes: nodes.into_iter().flatten().collect(),
+            order,
+            levels: ends,
+            outs: outs.into_iter().map(|(o, at)| OutPlan { delay: (latency - at) as usize, ..o }).collect(),
+            latency: latency as usize,
+            ramp: (RAMP_SECONDS * rate as f64) as u32,
+            rms: 1.0 - (-1.0 / (RMS_SECONDS * rate as f64)).exp() as f32,
+            index,
+        }
+    }
+
+    /// Whether a state built for `o` fits this plan: same nodes, connections, delays, devices.
+    pub fn same_layout(&self, o: &GraphPlan) -> bool {
+        let node = |(a, b): (&NodePlan, &NodePlan)| {
+            a.id == b.id
+                && a.clip_delay == b.clip_delay
+                && a.devices == b.devices
+                && a.edges.len() == b.edges.len()
+                && a.edges.iter().zip(&b.edges).all(|(x, y)| x.same_layout(y))
+        };
+        self.nodes.len() == o.nodes.len()
+            && self.latency == o.latency
+            && self.outs.len() == o.outs.len()
+            && self.outs.iter().zip(&o.outs).all(|(a, b)| (a.src, a.delay) == (b.src, b.delay))
+            && self.nodes.iter().zip(&o.nodes).all(node)
+    }
+}
+
+/// A gain that reaches its target in a straight line.
+#[derive(Debug, Clone, Copy)]
+struct Ramp {
+    now: f32,
+    target: f32,
+    step: f32,
+    left: u32,
+}
+
+impl Ramp {
+    fn new(v: f32) -> Ramp {
+        Ramp { now: v, target: v, step: 0.0, left: 0 }
+    }
+
+    fn aim(&mut self, v: f32, len: u32) {
+        if v != self.target {
+            self.target = v;
+            self.left = len.max(1);
+            self.step = (v - self.now) / self.left as f32;
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> f32 {
+        if self.left > 0 {
+            self.left -= 1;
+            self.now = if self.left == 0 { self.target } else { self.now + self.step };
+        }
+        self.now
+    }
+
+    /// Settled on zero: nothing to add.
+    fn silent(&self) -> bool {
+        self.left == 0 && self.now == 0.0
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DelayLine {
+    buf: [Vec<f32>; 2],
+    pos: usize,
+}
+
+impl DelayLine {
+    pub fn new(len: usize) -> DelayLine {
+        DelayLine { buf: [vec![0.0; len], vec![0.0; len]], pos: 0 }
+    }
+
+    #[inline]
+    pub fn next(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let n = self.buf[0].len();
+        if n == 0 {
+            return (l, r);
+        }
+        let out = (self.buf[0][self.pos], self.buf[1][self.pos]);
+        self.buf[0][self.pos] = l;
+        self.buf[1][self.pos] = r;
+        self.pos = if self.pos + 1 == n { 0 } else { self.pos + 1 };
+        out
+    }
+
+    /// Takes the content of `old` when it has the same length.
+    fn take_over(&mut self, old: &mut DelayLine) {
+        if self.buf[0].len() == old.buf[0].len() {
+            std::mem::swap(self, old);
+        }
+    }
+}
+
+/// A device at work. `process` runs on an audio thread: no allocation, no lock.
+pub trait Processor: Send + Sync + std::fmt::Debug {
+    /// Processes in place. `side` is the side-chain, silent when there is none.
+    fn process(&mut self, io: [&mut [f32]; 2], side: [&[f32]; 2]);
+}
+
+#[derive(Debug)]
+enum ProbeState {
+    Delay(DelayLine),
+    Invert,
+    Subtract,
+}
+
+impl Processor for ProbeState {
+    fn process(&mut self, [l, r]: [&mut [f32]; 2], side: [&[f32]; 2]) {
+        for i in 0..l.len() {
+            (l[i], r[i]) = match self {
+                ProbeState::Delay(d) => d.next(l[i], r[i]),
+                ProbeState::Invert => (-l[i], -r[i]),
+                ProbeState::Subtract => (l[i] - side[0][i], r[i] - side[1][i]),
+            };
+        }
+    }
+}
+
+fn build(kind: &DeviceKind) -> Box<dyn Processor> {
+    Box::new(match kind {
+        DeviceKind::Probe(Probe::Delay(n)) => ProbeState::Delay(DelayLine::new(*n as usize)),
+        DeviceKind::Probe(Probe::Invert) => ProbeState::Invert,
+        DeviceKind::Probe(Probe::Subtract) => ProbeState::Subtract,
+    })
+}
+
+#[derive(Debug)]
+struct EdgeState {
+    delay: DelayLine,
+    gain: Ramp,
+}
+
+#[derive(Debug)]
+struct DeviceState {
+    delay: DelayLine,
+    processor: Box<dyn Processor>,
+}
+
+#[derive(Debug)]
+struct NodeState {
+    /// Taps, read by the nodes that follow.
+    pre: Stereo<f32>,
+    fx: Stereo<f32>,
+    post: Stereo<f32>,
+    sum: Stereo<f64>,
+    input: Stereo<f64>,
+    side: Stereo<f32>,
+    /// Samples where one of the track's clips plays.
+    busy: Vec<bool>,
+    edges: Vec<EdgeState>,
+    devices: Vec<DeviceState>,
+    clip_delay: DelayLine,
+    clip_gain: Ramp,
+    input_gain: Ramp,
+    matrix: [Ramp; 4],
+    mean_square: [f32; 2],
+}
+
+/// Levels of one track, written by the audio threads and read by the interface.
+#[derive(Debug, Default)]
+pub struct NodeMeter {
+    peak: [AtomicU32; 2],
+    rms: [AtomicU32; 2],
+    /// Processing time over the duration of the block, in thousandths.
+    load: AtomicU32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Levels {
+    pub peak: [f32; 2],
+    pub rms: [f32; 2],
+    pub load: f32,
+}
+
+impl NodeMeter {
+    /// Levels since the last call; the peaks start again from zero.
+    pub fn take(&self) -> Levels {
+        Levels {
+            peak: [0, 1].map(|c| f32::from_bits(self.peak[c].swap(0, Relaxed))),
+            rms: [0, 1].map(|c| f32::from_bits(self.rms[c].load(Relaxed))),
+            load: self.load.load(Relaxed) as f32 / 1_000.0,
+        }
+    }
+
+    fn raise(&self, c: usize, v: f32) {
+        // Positive floats compare like their bits.
+        self.peak[c].fetch_max(v.to_bits(), Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct OutState {
+    edges: Vec<EdgeState>,
+    /// The metronome waits for the tracks.
+    click: DelayLine,
+}
+
+#[derive(Debug)]
+pub struct GraphState {
+    nodes: Vec<RwLock<NodeState>>,
+    outs: RwLock<OutState>,
+    meters: Vec<(TrackId, NodeMeter)>,
+}
+
+/// Part of a chunk that plays in one piece: `n` samples at `offset`, from `song` in the song.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Segment {
+    pub offset: usize,
+    pub n: usize,
+    pub song: i64,
+}
+
+impl GraphState {
+    /// Allocates: not for the audio thread.
+    pub fn new(plan: &GraphPlan) -> GraphState {
+        let edge = |delay: usize, gain: f32| EdgeState { delay: DelayLine::new(delay), gain: Ramp::new(gain) };
+        let node = |n: &NodePlan| {
+            let device = |d: &DevicePlan| DeviceState { delay: DelayLine::new(d.delay), processor: build(&d.kind) };
+            RwLock::new(NodeState {
+                pre: stereo(),
+                fx: stereo(),
+                post: stereo(),
+                sum: stereo(),
+                input: stereo(),
+                side: stereo(),
+                busy: vec![false; CHUNK],
+                edges: n.edges.iter().map(|e| edge(e.delay, e.gain)).collect(),
+                devices: n.devices.iter().map(device).collect(),
+                clip_delay: DelayLine::new(n.clip_delay),
+                clip_gain: Ramp::new(if n.clips_on { 1.0 } else { 0.0 }),
+                input_gain: Ramp::new(if n.monitor == Monitor::In || n.arm { 1.0 } else { 0.0 }),
+                matrix: n.matrix.map(Ramp::new),
+                mean_square: [0.0; 2],
+            })
+        };
+        GraphState {
+            nodes: plan.nodes.iter().map(node).collect(),
+            outs: RwLock::new(OutState {
+                edges: plan.outs.iter().map(|o| edge(o.delay, o.gain)).collect(),
+                click: DelayLine::new(plan.latency),
+            }),
+            // Until it is measured, a node is taken to be heavy enough to share.
+            meters: plan
+                .nodes
+                .iter()
+                .map(|n| (n.id, NodeMeter { load: AtomicU32::new(50), ..Default::default() }))
+                .collect(),
+        }
+    }
+
+    pub fn meters(&self) -> &[(TrackId, NodeMeter)] {
+        &self.meters
+    }
+
+    /// Takes the running content of `old`, by track, connection and device. Runs on the audio
+    /// thread between two blocks: only swaps.
+    pub fn take_over(&self, plan: &GraphPlan, old: &GraphState, old_plan: &GraphPlan) {
+        for (n, state) in plan.nodes.iter().zip(&self.nodes) {
+            let Some(k) = old_plan.node(n.id) else { continue };
+            let (Ok(mut s), Ok(mut o)) = (state.try_write(), old.nodes[k].try_write()) else { continue };
+            let (s, o) = (&mut *s, &mut *o);
+            let on = &old_plan.nodes[k];
+            for (e, es) in n.edges.iter().zip(&mut s.edges) {
+                let same = |x: &EdgePlan| x.src_id == e.src_id && x.tap == e.tap && x.kind == e.kind;
+                if let Some(j) = on.edges.iter().position(same) {
+                    es.gain = o.edges[j].gain;
+                    es.delay.take_over(&mut o.edges[j].delay);
+                }
+            }
+            for (d, ds) in n.devices.iter().zip(&mut s.devices) {
+                if let Some(j) = on.devices.iter().position(|x| x.id == d.id && x.kind == d.kind) {
+                    std::mem::swap(&mut ds.processor, &mut o.devices[j].processor);
+                    ds.delay.take_over(&mut o.devices[j].delay);
+                }
+            }
+            s.clip_delay.take_over(&mut o.clip_delay);
+            (s.clip_gain, s.input_gain, s.matrix) = (o.clip_gain, o.input_gain, o.matrix);
+            s.mean_square = o.mean_square;
+        }
+        if let (Ok(mut s), Ok(mut o)) = (self.outs.try_write(), old.outs.try_write()) {
+            s.click.take_over(&mut o.click);
+            for (p, es) in plan.outs.iter().zip(s.edges.iter_mut()) {
+                let id = plan.nodes[p.src].id;
+                if let Some(j) = old_plan.outs.iter().position(|x| old_plan.nodes[x.src].id == id) {
+                    es.gain = o.edges[j].gain;
+                    es.delay.take_over(&mut o.edges[j].delay);
+                }
+            }
+        }
+    }
+
+    /// Processes one node; those it listens to must be done.
+    ///
+    /// The locks are never contended: the order of the levels keeps a node's writer and its
+    /// readers apart. `try_*` makes that explicit, and an audio thread never waits.
+    pub fn process_node(&self, plan: &GraphPlan, i: usize, segments: &[Segment], n: usize) {
+        let np = &plan.nodes[i];
+        let Ok(mut guard) = self.nodes[i].try_write() else {
+            debug_assert!(false, "node {i} processed twice at once");
+            return;
+        };
+        let s = &mut *guard;
+        for b in s.sum.iter_mut().chain(&mut s.input) {
+            b[..n].fill(0.0);
+        }
+        // Everything that comes in, except side-chains.
+        let mut monitored = false;
+        for (e, es) in np.edges.iter().zip(&mut s.edges) {
+            if matches!(e.kind, EdgeKind::SideChain(_)) {
+                continue;
+            }
+            let into = if e.kind == EdgeKind::Input {
+                monitored = true;
+                &mut s.input
+            } else {
+                &mut s.sum
+            };
+            self.read(plan, e, es, n, |f, l, r| {
+                into[0][f] += l as f64;
+                into[1][f] += r as f64;
+            });
+        }
+        // The track's own clips, late by as much as its inputs.
+        s.busy[..n].fill(false);
+        s.clip_gain.aim(if np.clips_on { 1.0 } else { 0.0 }, plan.ramp);
+        let has_clips = !np.events.is_empty() || np.clip_delay > 0;
+        if has_clips {
+            let [l, r] = &mut s.fx;
+            l[..n].fill(0.0);
+            r[..n].fill(0.0);
+            render_events(&np.events, segments, l, r, &mut s.busy);
+            for f in 0..n {
+                let (l, r) = s.clip_delay.next(l[f], r[f]);
+                let g = s.clip_gain.next();
+                s.sum[0][f] += (l * g) as f64;
+                s.sum[1][f] += (r * g) as f64;
+            }
+        }
+        if monitored {
+            for f in 0..n {
+                let on = match np.monitor {
+                    Monitor::In => true,
+                    Monitor::Auto => np.arm && !s.busy[f],
+                    Monitor::Off => false,
+                };
+                s.input_gain.aim(if on { 1.0 } else { 0.0 }, plan.ramp);
+                let g = s.input_gain.next() as f64;
+                s.sum[0][f] += s.input[0][f] * g;
+                s.sum[1][f] += s.input[1][f] * g;
+            }
+        }
+        for c in 0..2 {
+            for f in 0..n {
+                s.pre[c][f] = s.sum[c][f] as f32;
+            }
+            s.fx[c][..n].copy_from_slice(&s.pre[c][..n]);
+        }
+        for (k, d) in s.devices.iter_mut().enumerate() {
+            for b in &mut s.side {
+                b[..n].fill(0.0);
+            }
+            let [l, r] = &mut s.fx;
+            for f in 0..n {
+                (l[f], r[f]) = d.delay.next(l[f], r[f]);
+            }
+            for (e, es) in np.edges.iter().zip(&mut s.edges).filter(|(e, _)| e.kind == EdgeKind::SideChain(k)) {
+                let side = &mut s.side;
+                self.read(plan, e, es, n, |f, l, r| {
+                    side[0][f] += l;
+                    side[1][f] += r;
+                });
+            }
+            d.processor.process([&mut l[..n], &mut r[..n]], [&s.side[0][..n], &s.side[1][..n]]);
+        }
+        for (g, t) in s.matrix.iter_mut().zip(np.matrix) {
+            g.aim(t, plan.ramp);
+        }
+        let meter = &self.meters[i].1;
+        let mut peak = [0.0f32; 2];
+        for f in 0..n {
+            let (l, r) = (s.fx[0][f], s.fx[1][f]);
+            let [ll, rl, lr, rr] = [0, 1, 2, 3].map(|k: usize| s.matrix[k].next());
+            let (l, r) = (l * ll + r * rl, l * lr + r * rr);
+            (s.post[0][f], s.post[1][f]) = (l, r);
+            for (c, x) in [l, r].into_iter().enumerate() {
+                peak[c] = peak[c].max(x.abs());
+                s.mean_square[c] += (x * x - s.mean_square[c]) * plan.rms;
+            }
+        }
+        for (c, p) in peak.into_iter().enumerate() {
+            meter.raise(c, p);
+            meter.rms[c].store(s.mean_square[c].max(0.0).sqrt().to_bits(), Relaxed);
+        }
+    }
+
+    /// Records the time a node took, over the time the block lasts.
+    pub fn set_load(&self, i: usize, ratio: f32) {
+        self.meters[i].1.load.store((ratio * 1_000.0) as u32, Relaxed);
+    }
+
+    /// Time all nodes took in their last block, over its length.
+    pub fn total_load(&self) -> f32 {
+        self.meters.iter().map(|(_, m)| m.load.load(Relaxed) as f32 / 1_000.0).sum()
+    }
+
+    /// Reads a connection: tap, delay, gain.
+    fn read(&self, plan: &GraphPlan, e: &EdgePlan, es: &mut EdgeState, n: usize, mut to: impl FnMut(usize, f32, f32)) {
+        es.gain.aim(e.gain, plan.ramp);
+        if es.gain.silent() && e.delay == 0 {
+            return;
+        }
+        let Ok(src) = self.nodes[e.src].try_read() else {
+            debug_assert!(false, "node {} read before it is done", e.src);
+            return;
+        };
+        let buf = match e.tap {
+            Tap::PreFx => &src.pre,
+            Tap::PostFx => &src.fx,
+            Tap::PostMixer => &src.post,
+        };
+        for f in 0..n {
+            let (l, r) = es.delay.next(buf[0][f], buf[1][f]);
+            let g = es.gain.next();
+            to(f, l * g, r * g);
+        }
+    }
+
+    /// Adds the tracks that leave through the device to `out` (interleaved), and the metronome
+    /// to its first two channels.
+    pub fn write_outputs(&self, plan: &GraphPlan, click: &[f64], out: &mut [f32], channels: usize) {
+        let Ok(mut outs) = self.outs.try_write() else { return };
+        for (frame, c) in out.chunks_exact_mut(channels).zip(click) {
+            let (c, _) = outs.click.next(*c as f32, 0.0);
+            frame.iter_mut().take(2).for_each(|s| *s += c);
+        }
+        for (o, es) in plan.outs.iter().zip(outs.edges.iter_mut()) {
+            es.gain.aim(o.gain, plan.ramp);
+            let Ok(src) = self.nodes[o.src].try_read() else { continue };
+            let first = o.first as usize;
+            for (f, frame) in out.chunks_exact_mut(channels).enumerate() {
+                let (l, r) = es.delay.next(src.post[0][f], src.post[1][f]);
+                let g = es.gain.next();
+                if o.stereo && first + 1 < channels {
+                    frame[first] += l * g;
+                    frame[first + 1] += r * g;
+                } else if first < channels {
+                    // Mono: both channels, 6 dB down.
+                    frame[first] += 0.5 * (l + r) * g;
+                }
+            }
+        }
+    }
+}
