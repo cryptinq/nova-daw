@@ -12,6 +12,7 @@ use nova_core::plugin::Plugin;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
 use nova_engine::audio_data::AudioData;
+use nova_engine::automation::ParamPoint;
 use nova_engine::graph::{Block, CHUNK, Processor, Transport};
 use nova_engine::live::MidiEvent;
 use nova_engine::plan::{Library, RenderOptions};
@@ -66,6 +67,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let entry: Entry = serde_json::from_str(entry).map_err(|e| e.to_string())?;
         let answer = match mode.as_str() {
             "smoke" => smoke(&entry),
+            "offsets" => offsets(&entry),
             _ => editors(&entry, opt::<usize>(args, "--cycles")?.unwrap_or(10)),
         };
         println!("\n{ANSWER}{}", serde_json::to_string(&answer).map_err(|e| e.to_string())?);
@@ -86,10 +88,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if has("--editors") {
         each(&entries, "editors", args)?;
     }
+    if has("--offsets") {
+        entries.retain(|e| !e.instrument);
+        each(&entries, "offsets", args)?;
+    }
     if has("--reload") {
         reload(&all)?;
     }
-    if !has("--smoke") && !has("--reload") && !has("--editors") {
+    if !["--smoke", "--reload", "--editors", "--offsets"].iter().any(|m| has(m)) {
         for e in &entries {
             let kind = if e.instrument { "instrument" } else { "effect" };
             println!("{} {kind:<10} {} ({}) {}", e.id.format.name(), e.id.name, e.id.vendor, e.version);
@@ -183,13 +189,15 @@ struct Feed {
     block: usize,
     instrument: bool,
     seed: u32,
+    /// Automation of the next block.
+    params: Vec<ParamPoint>,
 }
 
 impl Feed {
     fn new(i: &dyn Instance, instrument: bool) -> Feed {
         let hosted = i.hosted();
         let aux = (0..hosted.extra_outputs()).map(|_| [vec![0.0; CHUNK], vec![0.0; CHUNK]]).collect();
-        Feed { processor: hosted.processor(), aux, block: 0, instrument, seed: 1 }
+        Feed { processor: hosted.processor(), aux, block: 0, instrument, seed: 1, params: Vec::new() }
     }
 
     fn noise(&mut self) -> f32 {
@@ -232,7 +240,9 @@ impl Feed {
                 bpm: 120.0,
                 signature: (4, 4),
             };
-            let block = Block { side: None, transport, events: &notes, fresh: false, aux: &mut self.aux };
+            let params = std::mem::take(&mut self.params);
+            let aux = &mut self.aux;
+            let block = Block { side: None, transport, events: &notes, params: &params, fresh: false, aux };
             nova_dsp::denormals::flush_to_zero(|| self.processor.process([&mut l, &mut r], block));
             out[0].extend(l);
             out[1].extend(r);
@@ -308,6 +318,51 @@ fn smoke(e: &Entry) -> Result<String, String> {
         db(peak(&first)),
         if a.side_input() { ", side-chain" } else { "" }
     ))
+}
+
+/// Moves a parameter in the middle of a block, and looks for where the sound changes. What the
+/// plug-in does with the place it is given is its own affair: only a change without any value
+/// is a failure.
+fn offsets(e: &Entry) -> Result<String, String> {
+    const AT: usize = 300;
+    let (a, b) = (nova_plugins::load(e, RATE)?, nova_plugins::load(e, RATE)?);
+    let mut twins = [Feed::new(&*a, false), Feed::new(&*b, false)];
+    let differ =
+        |[x, y]: &[[Vec<f32>; 2]; 2]| (0..x[0].len()).find(|&i| (0..2).any(|c| (x[c][i] - y[c][i]).abs() > 1e-4));
+    let mut run = |n: usize, points: [&[ParamPoint]; 2]| {
+        twins.iter_mut().zip(points).for_each(|(t, p)| t.params = p.to_vec());
+        [twins[0].run(n), twins[1].run(n)]
+    };
+    if differ(&run(40, [&[], &[]])).is_some() {
+        return Ok("never sounds the same twice".into());
+    }
+    let late = a.hosted().latency();
+    let mut found = Vec::new();
+    let mut waits = None;
+    for p in a.params().iter().filter(|p| !p.read_only && p.automatable && !p.program).take(24) {
+        let now = a.value(p.id);
+        let point = |offset| ParamPoint { offset, id: p.id, value: if now > 0.5 { 0.1 } else { 0.9 } };
+        let heard = differ(&run(1, [&[], &[point(AT)]]));
+        // The other one gets there too, and both settle. At its start, the change may be heard
+        // where the first was not: the place was then read, and put off to the next block.
+        let then = differ(&run(1, [&[], &[]]));
+        run(1, [&[point(0)], &[]]);
+        waits = waits.or(then.filter(|_| heard.is_none()).map(|i| (p.name.clone(), i)));
+        found.extend(heard.map(|i| (p.name.clone(), i)));
+        if differ(&run(200, [&[], &[]])).is_some_and(|_| differ(&run(1, [&[], &[]])).is_some()) {
+            break;
+        }
+    }
+    let exact = found.iter().find(|(_, i)| *i == AT + late);
+    Ok(match (exact, found.first()) {
+        (Some((name, i)), _) => format!("on its sample: {name}, at {i}"),
+        (None, Some((name, i))) if *i >= AT => format!("after its sample: {name}, at {i} (latency {late})"),
+        (None, Some((name, i))) => format!("for the whole block: {name}, at {i}"),
+        _ => match waits {
+            Some((name, i)) => format!("in the next block: {name}, at {i}"),
+            None => "nothing heard".into(),
+        },
+    })
 }
 
 /// Opens and closes the editor while another thread processes at the pace of a device. A

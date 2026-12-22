@@ -8,6 +8,7 @@ use crate::arrangement::{
     Asset, AssetId, COLORS, Clip, ClipContent, Device, DeviceId, DeviceKind, Fades, Placement, PlacementId, SideChain,
     Track, TrackId, TrackKind,
 };
+use crate::automation::{self, ParamId};
 use crate::mixer::{Input, MAX_RETURNS, MidiSource, MidiTarget, Output, Tap, clean_references, try_edit};
 use crate::notes::{Midi, Window};
 use crate::project::{Locator, Project, TickRange};
@@ -226,6 +227,13 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
             MidiTarget::Device { device, .. } => Some(device),
             _ => None,
         };
+        let rename = |id: ParamId| match id {
+            ParamId::Device(d, k) => ParamId::Device(new_device(&devices, d), k),
+            ParamId::DeviceOn(d) => ParamId::DeviceOn(new_device(&devices, d)),
+            id => id,
+        };
+        t.automation = std::mem::take(&mut t.automation).into_iter().map(|(k, e)| (rename(k), e)).collect();
+        t.suspended = std::mem::take(&mut t.suspended).into_iter().map(rename).collect();
         for d in sides.chain(aux).chain(fed) {
             if let Some((_, new)) = devices.iter().find(|(old, _)| old == d) {
                 *d = *new;
@@ -235,6 +243,10 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
     let new = copies[0].id;
     p.tracks.splice(end..end, copies.into_iter().map(Arc::new));
     Some(new)
+}
+
+fn new_device(renamed: &[(DeviceId, DeviceId)], d: DeviceId) -> DeviceId {
+    renamed.iter().find(|(old, _)| *old == d).map_or(d, |(_, new)| *new)
 }
 
 /// Track and place of a device.
@@ -354,6 +366,7 @@ pub fn delete_devices(p: &mut Project, ids: &[DeviceId]) {
 /// Points the connections taken at a device to the track it is on now, and drops those whose
 /// device is gone.
 fn follow_devices(p: &mut Project) {
+    automation::follow(p);
     let at: Vec<(DeviceId, TrackId)> = p.all_tracks().flat_map(|t| t.chain.iter().map(|d| (d.id, t.id))).collect();
     let home = |tap: &Tap, track: TrackId| match tap {
         Tap::Aux { device, .. } => at.iter().find(|(d, _)| d == device).map(|(_, t)| *t),
@@ -591,6 +604,8 @@ pub struct Clipboard {
     pub lanes: Vec<Vec<Placement>>,
     /// Signature changes in a copied range of time, from its start.
     pub signatures: Vec<(Ticks, Signature)>,
+    /// Automation of each lane.
+    pub automation: Vec<automation::Lanes>,
 }
 
 pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
@@ -613,7 +628,9 @@ pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
         }
         lanes.push(lane);
     }
-    Clipboard { len: range.len, lanes, signatures: Vec::new() }
+    let follows = |id: &TrackId| p.track(*id).filter(|_| !p.lock_envelopes).map(|t| automation::copy(t, range));
+    let automation = tracks.iter().map(|id| follows(id).unwrap_or_default()).collect();
+    Clipboard { len: range.len, lanes, signatures: Vec::new(), automation }
 }
 
 /// Pastes at `at`, the first lane on `first_track` and the next ones below it. Returns the
@@ -634,6 +651,11 @@ pub fn paste(p: &mut Project, clip: &Clipboard, first_track: TrackId, at: Ticks)
             pl.start = pl.start + at;
             place(p, tid, pl);
         }
+        if let Some(lanes) = clip.automation.get(i).filter(|l| !l.is_empty())
+            && let Some(t) = track_mut(p, tid)
+        {
+            automation::paste(t, TickRange { start: at, len: clip.len }, lanes);
+        }
         written.push(tid);
     }
     written
@@ -643,15 +665,21 @@ pub fn paste(p: &mut Project, clip: &Clipboard, first_track: TrackId, at: Ticks)
 pub fn duplicate(p: &mut Project, tracks: &[TrackId], range: TickRange) -> TickRange {
     let c = copy(p, tracks, range);
     for (i, &tid) in tracks.iter().enumerate() {
-        let lane = Clipboard { len: c.len, lanes: vec![c.lanes[i].clone()], signatures: Vec::new() };
+        let automation = vec![c.automation[i].clone()];
+        let lane = Clipboard { len: c.len, lanes: vec![c.lanes[i].clone()], signatures: Vec::new(), automation };
         paste(p, &lane, tid, range.end());
     }
     TickRange { start: range.end(), len: range.len }
 }
 
+/// Empties a range: clips, and automation unless it is locked.
 pub fn delete(p: &mut Project, tracks: &[TrackId], range: TickRange) {
+    let free = !p.lock_envelopes;
     for &t in tracks {
         clear(p, t, range);
+        if let Some(t) = track_mut(p, t).filter(|t| free && !t.automation.is_empty()) {
+            automation::clear(t, range);
+        }
     }
 }
 
@@ -703,6 +731,22 @@ pub fn move_clips(p: &mut Project, ids: &[PlacementId], dt: Ticks, dtrack: isize
     let fits =
         |i: usize, c: &Placement| p.tracks.get((i as isize + dtrack) as usize).is_some_and(|t| t.kind.holds(&c.clip));
     let dtrack = if moving.iter().all(|(i, c)| fits(*i, c)) { dtrack } else { 0 };
+    // Automation goes with the clips: all is taken before anything is written.
+    let under = |c: &Placement| TickRange { start: c.start, len: c.len };
+    let follows = !p.lock_envelopes && (dt != Ticks::ZERO || dtrack != 0);
+    let carried: Vec<automation::Lanes> = moving
+        .iter()
+        .map(|(i, c)| if follows { automation::copy(&p.tracks[*i], under(c)) } else { Vec::new() })
+        .collect();
+    if !copy {
+        for ((i, c), _) in moving.iter().zip(&carried).filter(|(_, l)| !l.is_empty()) {
+            automation::clear(Arc::make_mut(&mut p.tracks[*i]), under(c));
+        }
+    }
+    for ((i, c), lanes) in moving.iter().zip(&carried).filter(|(_, l)| !l.is_empty()) {
+        let to = TickRange { start: c.start + dt, len: c.len };
+        automation::paste(Arc::make_mut(&mut p.tracks[(*i as isize + dtrack) as usize]), to, lanes);
+    }
     if !copy {
         for (idx, c) in &moving {
             let tid = p.tracks[*idx].id;
@@ -979,6 +1023,7 @@ pub fn insert_time(p: &mut Project, at: Ticks, len: Ticks) {
     }
     let ids: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
     split(p, &ids, at);
+    automation::for_all(p, |e| e.insert_time(at, len));
     for t in p.tracks.iter_mut() {
         if t.clips.iter().any(|c| c.start >= at) {
             for c in Arc::make_mut(t).clips.iter_mut().filter(|c| c.start >= at) {
@@ -1001,6 +1046,7 @@ pub fn delete_time(p: &mut Project, range: TickRange) {
     }
     let ids: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
     delete(p, &ids, range);
+    automation::for_all(p, |e| e.delete_time(range));
     for t in p.tracks.iter_mut() {
         if t.clips.iter().any(|c| c.start >= range.end()) {
             for c in Arc::make_mut(t).clips.iter_mut().filter(|c| c.start >= range.end()) {

@@ -3,10 +3,12 @@
 //! A [`Clip`] does not know where it sits: the [`Placement`] does. A future Session View can
 //! put the same clip type in slots.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{Envelope, ParamId};
 use crate::mixer::{MidiRouting, Mixer, Monitor, Routing, Tap};
 use crate::notes::Midi;
 use crate::plugin::Plugin;
@@ -156,6 +158,11 @@ pub struct Track {
     /// Return tracks: sends to it are taken before the mixer of the sending track.
     #[serde(default)]
     pub pre_send: bool,
+    #[serde(default, with = "crate::automation::pairs", skip_serializing_if = "BTreeMap::is_empty")]
+    pub automation: BTreeMap<ParamId, Envelope>,
+    /// Parameters moved by hand since: their automation waits to be enabled again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suspended: BTreeSet<ParamId>,
 }
 
 impl Track {
@@ -182,6 +189,8 @@ impl Track {
             midi: MidiRouting::default(),
             chain: Vec::new(),
             pre_send: false,
+            automation: BTreeMap::new(),
+            suspended: BTreeSet::new(),
         }
     }
 }

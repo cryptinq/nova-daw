@@ -5,9 +5,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use nova_core::arrangement::{AssetId, EDGE_FADE_SECONDS, Placement, Track, TrackId};
+use nova_core::automation::{Envelope, ParamId};
 use nova_core::project::{ClickDivision, Project};
 
 use crate::audio_data::AudioData;
+use crate::automation::Curves;
 use crate::graph::{Chunk, GraphPlan, GraphState, HostedDevices, Segment, TrackEvents, Transport};
 use crate::notes::NotePlan;
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
@@ -284,9 +286,25 @@ struct Cache {
     rate: u32,
     edge_fades: bool,
     tracks: HashMap<TrackId, (Vec<Placement>, TrackEvents)>,
+    curves: HashMap<TrackId, (Vec<(ParamId, Envelope)>, Curves)>,
 }
 
 impl Cache {
+    fn curves(&mut self, t: &Track, tempo: &TempoMap, rate: u32) -> Curves {
+        let same = |(a, x): (ParamId, &Envelope), (b, y): &(ParamId, Envelope)| {
+            a == *b && x.stepped == y.stepped && Arc::ptr_eq(&x.points, &y.points)
+        };
+        if let Some((e, c)) = self.curves.get(&t.id)
+            && t.active_envelopes().count() == e.len()
+            && t.active_envelopes().zip(e).all(|(a, b)| same(a, b))
+        {
+            return c.clone();
+        }
+        let c = Curves::compile(t, tempo, rate);
+        self.curves.insert(t.id, (t.active_envelopes().map(|(id, e)| (id, e.clone())).collect(), c.clone()));
+        c
+    }
+
     fn events(
         &mut self,
         project: &Project,
@@ -299,20 +317,23 @@ impl Cache {
         let library = (library.rate == rate).then_some(library);
         if (self.rate, self.edge_fades) != (rate, opts.edge_fades) || self.tempo != *tempo {
             self.tracks.clear();
+            self.curves.clear();
             (self.tempo, self.rate, self.edge_fades) = (tempo.clone(), rate, opts.edge_fades);
         }
+        let curves = self.curves(t, tempo, rate);
         let same = |a: &Placement, b: &Placement| (a.start, a.len) == (b.start, b.len) && Arc::ptr_eq(&a.clip, &b.clip);
         if let Some((clips, events)) = self.tracks.get(&t.id)
             && clips.len() == t.clips.len()
             && clips.iter().zip(&t.clips).all(|(a, b)| same(a, b))
         {
-            return events.clone();
+            return TrackEvents { curves, ..events.clone() };
         }
         let edge = if opts.edge_fades { (EDGE_FADE_SECONDS * rate as f64).round() as i64 } else { 0 };
         let clip = |pl| clip_event(project, tempo, rate, library?, pl, edge);
         let events = TrackEvents {
             clips: t.clips.iter().filter_map(clip).collect(),
             notes: NotePlan::compile(&t.clips, tempo, rate),
+            curves,
         };
         if library.is_none() {
             return events;

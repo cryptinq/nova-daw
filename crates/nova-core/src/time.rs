@@ -190,11 +190,14 @@ pub struct TempoMap {
     pub bpm: f64,
     /// Sorted by `at`. Before the first point and after the last, the tempo is constant.
     pub points: Vec<TempoPoint>,
+    /// The tempo was changed by hand: `bpm` holds until the automation is enabled again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspended: bool,
 }
 
 impl Default for TempoMap {
     fn default() -> Self {
-        TempoMap { bpm: 120.0, points: Vec::new() }
+        TempoMap::constant(120.0)
     }
 }
 
@@ -219,12 +222,17 @@ fn ramp_quarters(b0: f64, b1: f64, span: f64, secs: f64) -> f64 {
 
 impl TempoMap {
     pub fn constant(bpm: f64) -> TempoMap {
-        TempoMap { bpm, points: Vec::new() }
+        TempoMap { bpm, points: Vec::new(), suspended: false }
+    }
+
+    /// The automation, when it drives the tempo.
+    pub fn active_points(&self) -> Option<&[TempoPoint]> {
+        (!self.points.is_empty() && !self.suspended).then_some(&self.points[..])
     }
 
     /// Tempo at `t`.
     pub fn bpm_at(&self, t: Ticks) -> f64 {
-        let p = &self.points;
+        let p = self.active_points().unwrap_or_default();
         match p.iter().position(|q| q.at > t) {
             None => p.last().map_or(self.bpm, |q| q.bpm),
             Some(0) => p[0].bpm,
@@ -238,7 +246,7 @@ impl TempoMap {
 
     /// Segments as (start, end or None, bpm at start, bpm at end).
     fn segments(&self) -> Vec<(Ticks, Option<Ticks>, f64, f64)> {
-        let p = &self.points;
+        let p = self.active_points().unwrap_or_default();
         if p.is_empty() {
             return vec![(Ticks(i64::MIN / 4), None, self.bpm, self.bpm)];
         }
@@ -342,6 +350,7 @@ mod tests {
         let end = meter.from_bar_beat(5, 1, 1);
         let map = TempoMap {
             bpm: 120.0,
+            suspended: false,
             points: vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: end, bpm: 60.0 }],
         };
         let secs = map.seconds_at(end);
@@ -355,6 +364,7 @@ mod tests {
     fn seconds_and_ticks_round_trip_on_a_ramp() {
         let map = TempoMap {
             bpm: 120.0,
+            suspended: false,
             points: vec![
                 TempoPoint { at: Ticks::quarters(4), bpm: 100.0 },
                 TempoPoint { at: Ticks::quarters(20), bpm: 170.0 },

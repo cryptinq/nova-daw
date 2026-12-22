@@ -101,6 +101,7 @@ mod tests {
         let mut p = click_project();
         p.tempo = TempoMap {
             bpm: 120.0,
+            suspended: false,
             points: vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: Ticks::quarters(16), bpm: 60.0 }],
         };
         let out = render(&p, 48_000, 256, Ticks::ZERO, 540_000);
@@ -621,10 +622,13 @@ mod tests {
     /// Stands for a plug-in: late by 300 samples, with one extra output that carries the same
     /// signal, and a note of the transport it was given.
     #[derive(Debug, Default)]
-    struct FakePlugin(Arc<std::sync::Mutex<Vec<crate::graph::Transport>>>);
+    struct FakePlugin(Arc<std::sync::Mutex<Vec<crate::graph::Transport>>>, Given);
+
+    /// Parameters given: position in the song, parameter, value.
+    type Given = Arc<std::sync::Mutex<Vec<(i64, u32, f64)>>>;
 
     #[derive(Debug)]
-    struct FakeProcessor(crate::graph::DelayLine, Arc<std::sync::Mutex<Vec<crate::graph::Transport>>>);
+    struct FakeProcessor(crate::graph::DelayLine, Arc<std::sync::Mutex<Vec<crate::graph::Transport>>>, Given);
 
     impl crate::graph::Hosted for FakePlugin {
         fn latency(&self) -> usize {
@@ -634,7 +638,7 @@ mod tests {
             1
         }
         fn processor(&self) -> Box<dyn crate::graph::Processor> {
-            Box::new(FakeProcessor(crate::graph::DelayLine::new(300), self.0.clone()))
+            Box::new(FakeProcessor(crate::graph::DelayLine::new(300), self.0.clone(), self.1.clone()))
         }
     }
 
@@ -645,6 +649,8 @@ mod tests {
                 (block.aux[0][0][i], block.aux[0][1][i]) = (l[i], r[i]);
             }
             self.1.lock().unwrap().push(block.transport);
+            let at = |p: &crate::automation::ParamPoint| (block.transport.sample + p.offset as i64, p.id, p.value);
+            self.2.lock().unwrap().extend(block.params.iter().map(at));
         }
     }
 
@@ -695,6 +701,112 @@ mod tests {
         assert!((first.position - 5.98).abs() < 1e-6, "{first:?}");
         assert_eq!((first.bar, first.cycle, first.bpm), (4.0, Some((4.0, 12.0)), 120.0));
         assert_eq!(first.signature, (4, 4));
+    }
+
+    use nova_core::automation::{Envelope, ParamId, Point, set_envelope};
+
+    /// A clip that is one everywhere, on a track of its own.
+    fn steady(quarters: i64) -> (Project, Library, TrackId) {
+        let (p, lib) = warped(vec![1.0; 24_000 * quarters as usize], 120.0);
+        let t = p.tracks[0].id;
+        (p, lib, t)
+    }
+
+    fn automate(p: &mut Project, t: TrackId, id: ParamId, points: &[(f64, f64, f64)]) {
+        let point = |&(q, value, curve): &(f64, f64, f64)| Point { at: Ticks::from_quarters(q), value, curve };
+        set_envelope(p, t, id, Envelope::new(points.iter().map(point).collect(), id.is_switch()));
+    }
+
+    #[test]
+    fn an_automated_volume_follows_its_ramp_within_a_hundredth_of_a_db() {
+        use nova_core::automation::bend;
+        use nova_core::mixer::{MAX_VOLUME_DB, level_at};
+        for (curve, bpm_end, late) in [(0.0, 120.0, 0), (4.0, 120.0, 0), (0.0, 60.0, 0), (0.0, 120.0, 777)] {
+            let (mut p, lib, t) = steady(8);
+            p.tempo.points =
+                vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: Ticks::quarters(8), bpm: bpm_end }];
+            automate(&mut p, t, ParamId::Volume, &[(1.0, 0.0, curve), (5.0, 1.0, 0.0)]);
+            if late > 0 {
+                insert(&mut p, t, Probe::Delay(late), None);
+            }
+            let end = p.tempo.sample_at(Ticks::quarters(6), 48_000) as usize;
+            // Below full scale: the output clips there.
+            p.tracks.iter_mut().for_each(|t| Arc::make_mut(&mut Arc::make_mut(t).clips[0].clip).gain_db = -12.0);
+            let x = left(&out(&p, &lib, end));
+            let mut worst = (0.0f64, 0);
+            for (i, x) in x.iter().enumerate().skip(1_000) {
+                let q = p.tempo.quarters_at_seconds(i as f64 / 48_000.0);
+                let want = level_at(bend(((q - 1.0) / 4.0).clamp(0.0, 1.0), curve), MAX_VOLUME_DB) as f64;
+                if want > -60.0 {
+                    let off = (20.0 * (*x as f64).log10() + 12.0 - want).abs();
+                    worst = if off > worst.0 { (off, i) } else { worst };
+                }
+            }
+            println!("curve {curve}, to {bpm_end} BPM, {late} late: {:.5} dB", worst.0);
+            assert!(worst.0 < 0.01, "{curve} {bpm_end} {late}: {worst:?}");
+        }
+    }
+
+    #[test]
+    fn parameters_reach_a_plugin_on_their_sample() {
+        let (mut p, mut lib, t) = steady(8);
+        insert(&mut p, t, Probe::Delay(480), None);
+        let (d, fake) = insert_fake(&mut p, &mut lib, t);
+        // A step on an odd place, a line, and a parameter that does not move.
+        automate(
+            &mut p,
+            t,
+            ParamId::Device(d, 7),
+            &[(1.003, 0.2, 0.0), (1.003, 0.9, 0.0), (2.0, 0.9, 0.0), (4.0, 0.1, 0.0)],
+        );
+        automate(&mut p, t, ParamId::Device(d, 9), &[(0.0, 0.4, 0.0)]);
+        for block in [512, 77] {
+            fake.1.lock().unwrap().clear();
+            render_with(&p, &lib, NO_FADES, block, Ticks::ZERO, 130_000);
+            let all = fake.1.lock().unwrap().clone();
+            let still: Vec<_> = all.iter().filter(|g| g.1 == 9).collect();
+            assert_eq!((still.len(), still[0].2), (1, 0.4));
+            let moving: Vec<_> = all.iter().filter(|g| g.1 == 7).collect();
+            let step = p.tempo.sample_at(Ticks::from_quarters(1.003), 48_000);
+            assert!(step % 32 != 0);
+            let k = moving.iter().position(|g| g.2 == 0.9).unwrap();
+            assert_eq!((moving[k].0, moving[k - 1].2), (step, 0.2));
+            // Straight lines between what was given are the envelope.
+            for w in moving[k..].windows(2) {
+                for s in w[0].0..w[1].0 {
+                    let line = w[0].2 + (w[1].2 - w[0].2) * (s - w[0].0) as f64 / (w[1].0 - w[0].0) as f64;
+                    let want = 0.9 - 0.8 * ((s as f64 / 24_000.0 - 2.0) / 2.0).clamp(0.0, 1.0);
+                    assert!((line - want).abs() < 1e-3, "{s}: {line} {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switches_and_sends_are_automated() {
+        // The track is silent from the third beat to the fourth.
+        let (mut p, lib, t) = steady(8);
+        automate(&mut p, t, ParamId::TrackOn, &[(0.0, 1.0, 0.0), (2.0, 0.0, 0.0), (3.0, 1.0, 0.0)]);
+        let x = left(&out(&p, &lib, 96_000));
+        assert_eq!((x[47_900], x[48_100], x[71_900], x[72_100]), (1.0, 0.0, 0.0, 1.0));
+        // A send closed by hand, opened by its envelope.
+        let (mut p, lib, t) = steady(8);
+        let r = add_return(&mut p).unwrap();
+        track_mut(&mut p, t).unwrap().routing.output = Output::SendsOnly;
+        assert_eq!(db(&out(&p, &lib, 96_000)), -240.0);
+        automate(&mut p, t, ParamId::Send(r), &[(2.0, 0.0, 0.0), (2.0, 1.0, 0.0)]);
+        let x = left(&out(&p, &lib, 96_000));
+        assert_eq!((x[47_900], x[48_100]), (0.0, 1.0));
+        // A device turned off lets its input through at the same time.
+        let (mut p, lib, t) = steady(8);
+        insert(&mut p, t, Probe::Invert, None);
+        let d = p.track(t).unwrap().chain[0].id;
+        automate(&mut p, t, ParamId::DeviceOn(d), &[(0.0, 1.0, 0.0), (2.0, 0.0, 0.0)]);
+        let x = left(&out(&p, &lib, 96_000));
+        assert_eq!((x[47_900], x[49_000]), (-1.0, 1.0));
+        // Suspended, the control decides.
+        track_mut(&mut p, t).unwrap().suspended.insert(ParamId::DeviceOn(d));
+        assert_eq!(left(&out(&p, &lib, 96_000))[90_000], -1.0);
     }
 
     #[test]

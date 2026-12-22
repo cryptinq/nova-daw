@@ -2879,6 +2879,22 @@ impl Default for ParameterChanges {
 }
 
 impl ParameterChanges {
+    /// A pool with `queues` queues of `points` points already allocated. It still grows past
+    /// them.
+    pub fn warm(queues: usize, points: usize) -> Self {
+        let pool = (0..queues).map(|_| {
+            let q = ParameterValueQueue::new(0);
+            if let Ok(mut p) = q.points.lock() {
+                p.reserve(points);
+            }
+            ComWrapper::new(q)
+        });
+        Self {
+            queues: Mutex::new(pool.collect()),
+            ..Default::default()
+        }
+    }
+
     /// Host-side: queue a parameter change point for the next process block. The processor
     /// reads these from `inputParameterChanges` during `process()`. Points for the same id
     /// share one queue and are kept ordered by sample offset. Reuses a pooled queue object

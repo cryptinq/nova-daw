@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::arrangement::{DeviceId, Track, TrackId, TrackKind};
+use crate::automation::ParamId;
 use crate::project::Project;
 
 pub const MAX_VOLUME_DB: f32 = 6.0;
@@ -18,6 +19,16 @@ pub const MIN_DB: f32 = -70.0;
 pub const MAX_RETURNS: usize = 12;
 pub const MAX_DELAY_MS: f32 = 1_000.0;
 pub const MAX_DELAY_SAMPLES: i32 = 48_000;
+
+/// Position of a level on a fader or send knob, from 0 to 1: finer near the top.
+pub fn level_pos(db: f32, max: f32) -> f64 {
+    ((db - MIN_DB) as f64 / (max - MIN_DB) as f64).clamp(0.0, 1.0).powi(2)
+}
+
+/// Level at a position.
+pub fn level_at(pos: f64, max: f32) -> f32 {
+    (MIN_DB as f64 + pos.clamp(0.0, 1.0).sqrt() * (max - MIN_DB) as f64) as f32
+}
 
 /// Linear gain of a level; the bottom of the range is silence.
 pub fn db_gain(db: f32) -> f32 {
@@ -257,7 +268,9 @@ pub fn edges(p: &Project) -> Vec<Edge> {
             out.push(Edge { from: t.id, to, tap: Tap::PostMixer, kind, db: 0.0 });
         }
         for r in &p.returns {
-            if let Some(&db) = t.mixer.sends.get(&r.id) {
+            // Automation can open a send that is closed by hand.
+            let automated = || t.active_envelope(ParamId::Send(r.id)).map(|_| MIN_DB);
+            if let Some(db) = t.mixer.sends.get(&r.id).copied().or_else(automated) {
                 let tap = if r.pre_send { Tap::PostFx } else { Tap::PostMixer };
                 out.push(Edge { from: t.id, to: r.id, tap, kind: EdgeKind::Send, db });
             }
@@ -351,6 +364,7 @@ pub fn allowed(p: &Project, f: impl FnOnce(&mut Project)) -> bool {
 
 /// Drops every reference to tracks that no longer exist.
 pub fn clean_references(p: &mut Project) {
+    crate::automation::clean(p);
     let ids: Vec<TrackId> = p.all_tracks().map(|t| t.id).collect();
     let returns: Vec<TrackId> = p.returns.iter().map(|t| t.id).collect();
     let devices: Vec<DeviceId> = p.all_tracks().flat_map(|t| &t.chain).map(|d| d.id).collect();

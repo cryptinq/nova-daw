@@ -2327,7 +2327,7 @@ impl PluginImpl {
                 process_context: std::mem::zeroed(),
                 process_context_requirements: self.process_context_requirements,
                 transport_tempo: self.tempo,
-                input_param_changes: ComWrapper::new(ParameterChanges::default()),
+                input_param_changes: ComWrapper::new(ParameterChanges::warm(256, 64)),
             });
 
             // Initialize process context

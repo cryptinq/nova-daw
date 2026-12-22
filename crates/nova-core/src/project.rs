@@ -153,6 +153,10 @@ fn default_main() -> Arc<Track> {
     Arc::new(Track::new(MAIN, TrackKind::Main, "Main".into(), 0))
 }
 
+fn default_tempo_range() -> (f64, f64) {
+    (60.0, 200.0)
+}
+
 fn default_quantization() -> Quantization {
     Quantization::Bars(1)
 }
@@ -193,6 +197,12 @@ pub struct Project {
     /// Applied to what was just recorded.
     #[serde(default)]
     pub record_quantization: RecordQuantization,
+    /// "Lock Envelopes": automation stays in place when clips move.
+    #[serde(default)]
+    pub lock_envelopes: bool,
+    /// Lowest and highest tempo shown in the lane of the tempo.
+    #[serde(default = "default_tempo_range")]
+    pub tempo_range: (f64, f64),
     /// Next free id for tracks, placements and assets.
     #[serde(default)]
     pub next_id: u64,
@@ -275,6 +285,8 @@ impl Default for Project {
             scale: Default::default(),
             overdub: false,
             record_quantization: RecordQuantization::None,
+            lock_envelopes: false,
+            tempo_range: default_tempo_range(),
             next_id: 0,
         }
     }

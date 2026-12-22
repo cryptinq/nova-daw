@@ -104,6 +104,9 @@ impl Processor for Handle {
         while let Some((id, v)) = link.sets.pop() {
             let _ = plugin.set_parameter_at(id, v, 0);
         }
+        for p in block.params {
+            let _ = plugin.set_parameter_at(p.id, p.value.clamp(0.0, 1.0), p.offset as i32);
+        }
         if block.fresh || link.missed.swap(false, AcqRel) {
             for (channel, note) in held.release() {
                 if let Some(channel) = MidiChannel::from_index(channel) {

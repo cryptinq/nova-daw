@@ -303,6 +303,7 @@ impl Renderer {
         let mut count = 0;
         let mut done = 0;
         let running = self.running();
+        let (since, before) = (self.since_move, self.before_move);
         let frames = match self.count_in {
             Some(c) => frames.min(c.left as usize),
             None => frames,
@@ -373,6 +374,8 @@ impl Renderer {
             frames,
             playing: running,
             song: start.unwrap_or(self.song_sample),
+            since,
+            before,
             recorded: self.recording.then_some(punch),
             replace: !self.plan.overdub,
         };

@@ -3,11 +3,12 @@
 //! The document rules: what the user changes goes there first, and [`Rack::sync`] passes it
 //! on. What a plug-in changes by itself comes back as [`Change`]s for the interface to write.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nova_core::arrangement::{Device, DeviceId};
+use nova_core::automation::ParamId;
 use nova_core::plugin::{Blob, PluginId, Settings};
 use nova_core::project::Project;
 use nova_engine::graph::HostedDevices;
@@ -34,6 +35,9 @@ struct Loaded {
     /// Values of the parameters right after the state was restored: those the document does not
     /// mention are back to them.
     base: BTreeMap<u32, f64>,
+    /// Parameters driven by automation, and those of them the user holds in the window.
+    automated: BTreeSet<u32>,
+    held: BTreeSet<u32>,
     /// Told when the device was on, to notice when it is turned on again.
     on: bool,
     /// Until then, what the plug-in reports is its answer to a restored state.
@@ -132,6 +136,12 @@ impl Rack {
     pub fn sync(&mut self, p: &Project, catalog: &Catalog, rate: u32) {
         let devices: HashMap<DeviceId, &Arc<Device>> =
             p.all_tracks().flat_map(|t| &t.chain).filter(|d| d.plugin().is_some()).map(|d| (d.id, d)).collect();
+        let mut automated: HashMap<DeviceId, BTreeSet<u32>> = HashMap::new();
+        for (id, _) in p.all_tracks().flat_map(|t| t.active_envelopes()) {
+            if let ParamId::Device(d, k) = id {
+                automated.entry(d).or_default().insert(k);
+            }
+        }
         let same = |id: &DeviceId, plugin: &PluginId| {
             devices.get(id).and_then(|d| d.plugin()).is_some_and(|p| p.id == *plugin)
         };
@@ -182,7 +192,16 @@ impl Rack {
                         self.version += 1;
                         let base = values(&*instance);
                         let quiet = Instant::now() + QUIET;
-                        let l = Loaded { id: plugin.id.clone(), instance, given, base, on: d.on, quiet };
+                        let l = Loaded {
+                            id: plugin.id.clone(),
+                            instance,
+                            given,
+                            base,
+                            automated: BTreeSet::new(),
+                            held: BTreeSet::new(),
+                            on: d.on,
+                            quiet,
+                        };
                         self.loaded.insert(id, l);
                     }
                     Err(t) => {
@@ -196,6 +215,14 @@ impl Rack {
                 l.instance.clear_fault();
             }
             l.on = d.on;
+            let driven = automated.remove(&id).unwrap_or_default();
+            // Automation left them anywhere: back to the document.
+            for k in l.automated.difference(&driven) {
+                if let Some(v) = plugin.now.values.get(k).or(l.base.get(k)) {
+                    l.instance.set(*k, *v);
+                }
+            }
+            l.automated = driven;
             if l.given == plugin.now {
                 continue;
             }
@@ -227,6 +254,13 @@ impl Rack {
         for (id, l) in &mut self.loaded {
             let news = l.instance.poll();
             for g in news.gestures {
+                match g {
+                    Gesture::Begin(k) => drop(l.held.insert(k)),
+                    Gesture::End(k) => drop(l.held.remove(&k)),
+                    // The answer to a value that automation gave.
+                    Gesture::Value(k, _) if l.automated.contains(&k) && !l.held.contains(&k) => continue,
+                    Gesture::Value(..) => {}
+                }
                 if let Gesture::Value(k, v) = g {
                     // Many plug-ins repeat what they were just given: that is no gesture.
                     let known = l.given.values.get(&k).or(l.base.get(&k));
@@ -247,7 +281,8 @@ impl Rack {
             // Some report changes all the time, for their meters.
             if news.values && Instant::now() >= l.quiet {
                 let known = |k: &u32| l.given.values.get(k).or(l.base.get(k)).copied();
-                let moved = |(k, v): (&u32, &f64)| known(k).is_none_or(|w| (w - v).abs() > 1e-4);
+                let moved =
+                    |(k, v): (&u32, &f64)| known(k).is_none_or(|w| (w - v).abs() > 1e-4) && !l.automated.contains(k);
                 if values(&*l.instance).iter().any(moved) {
                     out.push(Change::Values(*id));
                 }

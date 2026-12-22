@@ -132,6 +132,7 @@ impl Host for Callbacks {
 
 struct Audio {
     plugin: PluginInstance,
+    params: Arc<dyn PluginParameters>,
     inputs: Vec<Vec<f32>>,
     outputs: Vec<Vec<f32>>,
     pointers: HostBuffer<f32>,
@@ -203,6 +204,12 @@ impl Processor for Handle {
             ch.fill(0.0);
         }
         host.set_time(&block.transport);
+        // VST2 has no place for a time: each parameter goes where the block ends.
+        for (i, p) in block.params.iter().enumerate() {
+            if block.params.get(i + 1).is_none_or(|n| n.id != p.id) {
+                a.params.set_parameter(p.id as i32, p.value.clamp(0.0, 1.0) as f32);
+            }
+        }
         let again = block.fresh || host.link.missed.swap(false, AcqRel);
         if again || !block.events.is_empty() {
             let event = |message: Message, channel: u8, offset: usize| MidiEvent {
@@ -335,6 +342,7 @@ pub(crate) fn load(entry: &Entry, rate: u32) -> Result<Box<dyn Instance>, String
     host.link.latency.store(plugin.latency().max(0) as usize, Release);
     host.link.extra.store((outputs / 2).saturating_sub(1), Release);
     let audio = Audio {
+        params: values.clone(),
         plugin,
         inputs: vec![vec![0.0; CHUNK]; inputs],
         outputs: vec![vec![0.0; CHUNK]; outputs],
