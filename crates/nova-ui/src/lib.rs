@@ -14,6 +14,8 @@ pub mod media;
 pub mod midi_clip;
 pub mod mixer_view;
 pub mod nav;
+pub mod note_editor;
+pub mod note_tools;
 pub mod plugins;
 pub mod settings;
 pub mod strings;

@@ -217,6 +217,128 @@ pub const SHOW_LOAD: &str = "Show CPU load";
 pub const FOLD_GROUP: &str = "Show or hide the tracks of the group";
 pub const INSERT_AUDIO_TRACK: &str = "Insert Audio Track";
 pub const INSERT_MIDI_TRACK: &str = "Insert MIDI Track";
+pub const TAB_CLIP: &str = "Clip";
+pub const TAB_NOTES: &str = "Pitch & Time";
+pub const TAB_QUANTIZE: &str = "Quantize";
+pub const TAB_FIND: &str = "Find";
+pub const NOTE_EDITOR: &str = "Note Editor";
+pub const LANE_VELOCITY: &str = "Velocity";
+pub const LANE_CHANCE: &str = "Chance";
+pub const LANE_RELEASE: &str = "Release";
+pub const PITCH_LOCK: &str = "Draw Mode with Pitch Lock";
+pub const DRAW: &str = "Draw";
+pub const DRAW_TIP: &str = "Draw Mode: drag to add notes, click a note to delete it";
+pub const FOLD: &str = "Fold";
+pub const FOLD_TIP: &str = "Show only the keys in use";
+pub const FOLD_SCALE: &str = "Scale Keys";
+pub const FOLD_SCALE_TIP: &str = "Show only the keys of the scale";
+pub const HIGHLIGHT: &str = "Highlight";
+pub const HIGHLIGHT_TIP: &str = "Highlight the keys of the scale";
+pub const FOCUS: &str = "Focus";
+pub const FOCUS_TIP: &str = "Edit only the active clip";
+pub const SCALE: &str = "Scale";
+pub const SONG_SCALE: &str = "Song Scale";
+pub const CLIP_SCALE: &str = "Clip Scale";
+pub const SCALE_ROOT: &str = "Root";
+pub const SCALE_NAME: &str = "Name";
+pub const CURRENT_GRID: &str = "Current Grid";
+pub const TRANSPOSE: &str = "Transpose";
+pub const DEGREES: &str = "degrees";
+pub const SEMITONES: &str = "st";
+pub const FIT_SCALE: &str = "Fit to Scale";
+pub const INVERT: &str = "Invert";
+pub const LEGATO: &str = "Legato";
+pub const INTERVAL: &str = "Interval";
+pub const INTERVAL_SIZE: &str = "Interval Size";
+pub const ADD_INTERVAL: &str = "Add";
+pub const STRETCH: &str = "Stretch";
+pub const STRETCH_FACTOR: &str = "Stretch Factor";
+pub const APPLY: &str = "Apply";
+pub const NOTE_LENGTH: &str = "Length";
+pub const SET_LENGTH: &str = "Set Length";
+pub const HUMANIZE: &str = "Humanize";
+pub const HUMANIZE_AMOUNT: &str = "Humanize Amount";
+pub const RANDOMIZE: &str = "Randomize";
+pub const RANDOM_AMOUNT: &str = "Randomization Amount";
+pub const RAMP: &str = "Ramp";
+pub const RAMP_START: &str = "Ramp Start";
+pub const RAMP_END: &str = "Ramp End";
+pub const NOTE_GROUP: &str = "Group";
+pub const PLAY_ALL: &str = "Play All";
+pub const PLAY_ONE: &str = "Play One";
+pub const UNGROUP: &str = "Ungroup";
+pub const QUANTIZE: &str = "Quantize";
+pub const QUANTIZE_TO: &str = "Quantize To";
+pub const ADJUST: &str = "Adjust";
+pub const NOTE_START: &str = "Start";
+pub const NOTE_END: &str = "End";
+pub const AMOUNT: &str = "Amount";
+pub const QUANTIZE_AMOUNT: &str = "Quantize Amount";
+pub const FIND_PITCH: &str = "Pitch";
+pub const FIND_TIME: &str = "Time";
+pub const FIND_TIME_START: &str = "Start, in sixteenths";
+pub const FIND_TIME_LENGTH: &str = "Length, in sixteenths";
+pub const FIND_TIME_REPEAT: &str = "Repeat every, in sixteenths (0: once)";
+pub const FIND_CONDITION: &str = "Condition";
+pub const FIND_COUNT: &str = "Count";
+pub const FIND_EVERY: &str = "Every";
+pub const FIND_OFFSET: &str = "Offset";
+pub const FIND_DURATION: &str = "Duration";
+pub const NOTE_ACTIVE: &str = "Active";
+pub const DEVIATION: &str = "Velocity Deviation";
+pub const INVERT_FILTER: &str = "Invert filter";
+pub const MIN: &str = "Minimum";
+pub const MAX: &str = "Maximum";
+pub const SELECT: &str = "Select";
+pub const RESET_FILTERS: &str = "Reset";
+
+pub const UNDO_ADD_NOTE: &str = "Add Note";
+pub const UNDO_DRAW_NOTES: &str = "Draw Notes";
+pub const UNDO_DELETE_NOTES: &str = "Delete Notes";
+pub const UNDO_MOVE_NOTES: &str = "Move Notes";
+pub const UNDO_RESIZE_NOTES: &str = "Change Note Length";
+pub const UNDO_STRETCH_NOTES: &str = "Stretch Notes";
+pub const UNDO_SPLIT_NOTES: &str = "Split Notes";
+pub const UNDO_CHOP_NOTES: &str = "Chop Notes";
+pub const UNDO_JOIN_NOTES: &str = "Join Notes";
+pub const UNDO_FIT_NOTES: &str = "Fit Notes to Time Range";
+pub const UNDO_NOTE_ACTIVE: &str = "Activate/Deactivate Notes";
+pub const UNDO_GROUP_NOTES: &str = "Group Notes";
+pub const UNDO_VELOCITY: &str = "Change Velocity";
+pub const UNDO_CHANCE: &str = "Change Chance";
+pub const UNDO_RELEASE: &str = "Change Release Velocity";
+pub const UNDO_TRANSPOSE: &str = "Transpose Notes";
+pub const UNDO_INVERT: &str = "Invert Notes";
+pub const UNDO_LEGATO: &str = "Legato";
+pub const UNDO_INTERVAL: &str = "Add Interval";
+pub const UNDO_HUMANIZE: &str = "Humanize";
+pub const UNDO_QUANTIZE_NOTES: &str = "Quantize";
+pub const UNDO_DOUBLE_LOOP: &str = "Duplicate Loop";
+pub const UNDO_SCALE: &str = "Change Scale";
+
+const PITCHES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+pub fn pitch_class(k: u8) -> &'static str {
+    PITCHES[k as usize % 12]
+}
+
+/// 60 is C3.
+pub fn key_name(k: u8) -> String {
+    format!("{}{}", pitch_class(k), k as i32 / 12 - 2)
+}
+
+pub fn show_lane(name: &str) -> String {
+    format!("Show the {name} lane")
+}
+
+pub fn show_tab(name: &str) -> String {
+    format!("Show {name}")
+}
+
+pub fn filter_by(name: &str) -> String {
+    format!("Filter by {name}")
+}
+
 pub const INSERT_MIDI_CLIP: &str = "Insert Empty MIDI Clip(s)";
 pub const SELECT_MIDI_TRACK: &str = "Select a MIDI track to insert a MIDI clip";
 pub const CHASE_NOTES: &str = "Chase MIDI Notes";

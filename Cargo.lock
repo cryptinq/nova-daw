@@ -2248,6 +2248,7 @@ dependencies = [
  "nova-plugins",
  "nova-project",
  "rfd",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
 ]

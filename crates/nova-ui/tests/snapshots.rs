@@ -982,3 +982,162 @@ fn midi_tracks_and_clips_are_made_from_the_keyboard_and_the_mouse() {
     h.run_steps(2);
     assert_eq!(clips(&h), [(Ticks::ZERO, Ticks::quarters(10))]);
 }
+
+#[test]
+fn note_editor() {
+    use nova_ui::note_tools::Tab;
+    let mut results = egui_kittest::SnapshotResults::new();
+    for (tab, name) in [(Tab::Notes, "notes"), (Tab::Quantize, "quantize"), (Tab::Find, "find")] {
+        let mut h = midi_harness(1.0);
+        let c = h.state().project().tracks[1].clips[0].id;
+        h.state_mut().history.edit("setup", |p| {
+            nova_core::edit::edit_midi(p, c, |m| {
+                m.scale = nova_core::scale::Scale { on: true, root: 0, kind: 1 };
+                let ids = m.all();
+                m.update(&ids[1..3], |n| (n.probability, n.deviation) = (60, -20));
+            });
+        });
+        let n = h.state_mut();
+        n.clip_view.height = 420.0;
+        n.notes.tools.tab = tab;
+        n.notes.lanes[1].0 = true;
+        n.view.focus = nova_ui::keymap::Context::Clip;
+        h.run_steps(2);
+        h.key_press(egui::Key::X);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(2);
+        assert_named(&h);
+        h.snapshot(format!("note_editor_{name}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+type NoteShape = (u8, f64, f64);
+
+fn note_shapes(h: &Harness<'static, Nova>) -> Vec<NoteShape> {
+    let m = h.state().project().tracks[1].clips[0].clip.midi().unwrap().clone();
+    let s = Ticks::beat(16).as_quarters();
+    m.notes.iter().map(|n| (n.key, n.start.as_quarters() / s, n.len.as_quarters() / s)).collect()
+}
+
+/// Middle of a sixteenth on a key, in the note editor.
+fn note_pos(h: &Harness<'static, Nova>, key: u8, sixteenth: f64) -> egui::Pos2 {
+    let ed = &h.state().notes;
+    let row = ed.rows.iter().position(|k| *k == key).unwrap() as f32;
+    let y = ed.area.top() + (row + 0.5 - ed.top) * ed.key_height;
+    egui::pos2(ed.x_of(Ticks((Ticks::beat(16).0 as f64 * sixteenth) as i64)), y)
+}
+
+fn note_harness() -> Harness<'static, Nova> {
+    let mut h = midi_harness(1.0);
+    let n = h.state_mut();
+    n.clip_view.height = 420.0;
+    n.notes.grid = nova_ui::grid::Grid { adaptive: false, level: 7, ..Default::default() };
+    n.view.focus = nova_ui::keymap::Context::Clip;
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn notes_are_added_moved_resized_and_deleted_with_the_mouse() {
+    let mut h = note_harness();
+    let before = note_shapes(&h);
+    let at = note_pos(&h, 40, 1.5);
+    double_click(&mut h, at);
+    assert!(note_shapes(&h).contains(&(40, 1.0, 1.0)));
+    // From its middle, one step right and two keys up, in one undo step.
+    let (from, to) = (note_pos(&h, 40, 1.5), note_pos(&h, 42, 2.5));
+    drag(&mut h, from, to);
+    assert!(note_shapes(&h).contains(&(42, 2.0, 1.0)), "{:?}", note_shapes(&h));
+    // By its right edge.
+    let (from, to) = (note_pos(&h, 42, 2.97), note_pos(&h, 42, 4.02));
+    drag(&mut h, from, to);
+    assert!(note_shapes(&h).contains(&(42, 2.0, 2.0)), "{:?}", note_shapes(&h));
+    for _ in 0..2 {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(2);
+    }
+    assert!(note_shapes(&h).contains(&(40, 1.0, 1.0)));
+    let at = note_pos(&h, 40, 1.5);
+    double_click(&mut h, at);
+    assert_eq!(note_shapes(&h), before);
+}
+
+#[test]
+fn a_time_selection_takes_the_notes_inside_it() {
+    let mut h = note_harness();
+    // Over keys 36 to 44, from the start to the eighth sixteenth.
+    let (from, to) = (note_pos(&h, 45, 0.0), note_pos(&h, 35, 8.0));
+    drag(&mut h, from, to);
+    assert_eq!(h.state().notes.picks.len(), 3);
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+    h.run_steps(1);
+    let keys: Vec<_> = note_shapes(&h).iter().take(3).map(|n| (n.0, n.2)).collect();
+    assert_eq!(keys, [(37, 4.0), (37, 3.0), (44, 3.0)]);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!(note_shapes(&h).len(), 3);
+}
+
+#[test]
+fn draw_mode_adds_a_note_per_step_and_the_lane_sets_velocities() {
+    let mut h = note_harness();
+    h.key_press(egui::Key::B);
+    h.run_steps(1);
+    let (from, to) = (note_pos(&h, 41, 0.5), note_pos(&h, 41, 3.5));
+    drag(&mut h, from, to);
+    let drawn: Vec<_> = note_shapes(&h).into_iter().filter(|n| n.0 == 41).collect();
+    assert_eq!(drawn, [0.0, 1.0, 2.0, 3.0].map(|t| (41, t, 1.0)));
+    let lane = h.get_by_label("Velocity").rect();
+    let x = |h: &Harness<'static, Nova>, t: f64| note_pos(h, 41, t).x;
+    let (a, b) = (x(&h, -0.2), x(&h, 3.2));
+    drag(&mut h, egui::pos2(a, lane.bottom() - 2.0), egui::pos2(b, lane.top() + 2.0));
+    let m = h.state().project().tracks[1].clips[0].clip.midi().unwrap().clone();
+    let v: Vec<u8> = m.notes.iter().filter(|n| n.key == 41).map(|n| n.velocity).collect();
+    assert!(v.windows(2).all(|w| w[0] < w[1]) && v[0] < 30 && v[3] > 100, "{v:?}");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(1);
+    assert_eq!(note_shapes(&h).len(), 6);
+}
+
+#[test]
+fn stretch_handles_cross_and_quantize_repairs() {
+    let mut h = note_harness();
+    let before = note_shapes(&h);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(2);
+    let y = h.state().notes.area.top() - 5.0;
+    let x = |h: &Harness<'static, Nova>, t: f64| egui::pos2(note_pos(h, 40, t).x, y);
+    let (from, to) = (x(&h, 16.0), x(&h, 8.0));
+    drag(&mut h, from, to);
+    let half: Vec<NoteShape> = before.iter().map(|n| (n.0, n.1 / 2.0, n.2 / 2.0)).collect();
+    assert_eq!(note_shapes(&h), half);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::U);
+    h.run_steps(2);
+    assert!(note_shapes(&h).iter().all(|n| n.1.fract() == 0.0));
+}
+
+#[test]
+fn several_clips_are_edited_together_unless_focused() {
+    let mut h = note_harness();
+    let ids: Vec<_> = h.state().project().tracks[1].clips.iter().map(|c| c.id).collect();
+    h.state_mut().history.edit("setup", |p| {
+        nova_core::edit::edit_midi(p, ids[1], |m| {
+            m.put([nova_core::notes::Note::new(60, Ticks::ZERO, Ticks::beat(16), 100)])
+        });
+    });
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Clips(ids.clone());
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    assert_eq!(h.state().notes.picks.len(), 7);
+    h.key_press(egui::Key::N);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    assert!(h.state().notes.picks.iter().all(|p| p.0 == ids[0]) && h.state().notes.picks.len() == 6);
+    assert_named(&h);
+}

@@ -305,6 +305,10 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     if toggle(ui, p.punch_out, icon::ARROW_LINE_LEFT, s::PUNCH_OUT, th.rec, s::PUNCH_OUT).clicked() {
         nova.history.edit(s::UNDO_PUNCH, |p| p.punch_out = !p.punch_out);
     }
+    separator(ui);
+    if let Some(scale) = crate::note_tools::scale_fields(ui, p.scale, s::SONG_SCALE) {
+        nova.history.edit(s::UNDO_SCALE, |p| p.scale = scale);
+    }
 }
 
 fn right_side(nova: &mut Nova, ui: &mut Ui) {

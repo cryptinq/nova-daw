@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustc-hash = "2.1"
 nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
 nova-io = { path = "../nova-io" }

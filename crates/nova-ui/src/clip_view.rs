@@ -108,6 +108,9 @@ fn select_range(nova: &Nova) -> Option<TickRange> {
 /// Commands that mean something else when the Clip View has the keyboard. `false` when the
 /// command is not one of them.
 pub fn run(nova: &mut Nova, action: Action) -> bool {
+    if crate::note_tools::run(nova, action) {
+        return true;
+    }
     let p = nova.project().clone();
     let ids = commands::clips_in_selection(nova);
     let first = ids.first().and_then(|id| edit::find(&p, *id)).map(|(_, c)| c.clone());
@@ -186,6 +189,18 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(panel).layout(egui::Layout::top_down(egui::Align::Min)));
     child.set_clip_rect(panel.expand(1.0));
+    if midi {
+        let shown = crate::note_editor::clips(nova);
+        crate::note_tools::tabs(nova, &mut child);
+        if nova.notes.tools.tab == crate::note_tools::Tab::Clip {
+            properties(nova, &mut child, &p, &clips);
+            crate::note_tools::scale_row(nova, &mut child, &shown);
+        } else {
+            crate::note_tools::panel(nova, &mut child, &shown);
+        }
+        crate::note_editor::show(nova, ui, editor);
+        return;
+    }
     properties(nova, &mut child, &p, &clips);
 
     nova.clip_view.width = editor.width();
@@ -371,7 +386,7 @@ fn set_button(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge: Ed
 }
 
 /// Bars and beats of a clip: the signature at its place in the song, from its own zero.
-fn clip_meter(p: &Project, c: &Placement) -> Meter {
+pub(crate) fn clip_meter(p: &Project, c: &Placement) -> Meter {
     Meter { changes: vec![SignatureChange { at: Ticks::ZERO, signature: p.meter.signature_at(c.start) }] }
 }
 

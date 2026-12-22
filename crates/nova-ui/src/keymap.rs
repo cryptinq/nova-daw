@@ -77,6 +77,30 @@ pub enum Action {
     NextEdge,
     PrevEdge,
     ToggleClipView,
+    // Notes.
+    DrawMode,
+    FoldNotes,
+    FoldScale,
+    HighlightScale,
+    FocusMode,
+    Quantize,
+    QuantizeSettings,
+    /// Held: the mouse draws a line that cuts notes.
+    CutNotes,
+    FitNotes,
+    InvertSelection,
+    Deselect,
+    /// From the selected time to its notes and back.
+    SwapSelection,
+    /// Off the grid.
+    NudgeLeft,
+    NudgeRight,
+    LengthenFree,
+    ShortenFree,
+    NoteAbove,
+    NoteBelow,
+    OctaveUp,
+    OctaveDown,
     DoubleLength,
     HalveLength,
     ZoomIn,
@@ -136,6 +160,10 @@ const fn clip(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Clip, key, mods, by: Match::Logical }
 }
 
+const fn clip_digit(action: Action, mods: Modifiers, key: Key) -> Binding {
+    Binding { by: Match::Physical, ..clip(action, mods, key) }
+}
+
 const fn dev(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Device, key, mods, by: Match::Logical }
 }
@@ -145,12 +173,33 @@ const fn quantize(key: Key, q: Quantization) -> Binding {
 }
 
 const ALT: Modifiers = Modifiers::ALT;
+const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::ALT };
 const CMD_ALT: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
 
 const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
 const CMD: Modifiers = Modifiers::COMMAND;
 const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
+
+/// Goes to the next note.
+fn neighbours(t: &mut Vec<Binding>, mods: Modifiers) {
+    t.extend([
+        clip(Action::NextEdge, mods, Key::ArrowRight),
+        clip(Action::PrevEdge, mods, Key::ArrowLeft),
+        clip(Action::NoteAbove, mods, Key::ArrowUp),
+        clip(Action::NoteBelow, mods, Key::ArrowDown),
+    ]);
+}
+
+/// Moves notes and their ends without the grid.
+fn off_grid(t: &mut Vec<Binding>, mods: Modifiers, with_shift: Modifiers) {
+    t.extend([
+        clip(Action::NudgeRight, mods, Key::ArrowRight),
+        clip(Action::NudgeLeft, mods, Key::ArrowLeft),
+        clip(Action::LengthenFree, with_shift, Key::ArrowRight),
+        clip(Action::ShortenFree, with_shift, Key::ArrowLeft),
+    ]);
+}
 
 /// The default table for this platform.
 pub fn default_table() -> Vec<Binding> {
@@ -166,11 +215,15 @@ pub fn default_table() -> Vec<Binding> {
     if cfg!(target_os = "macos") {
         t.push(bind(Action::Redo, CMD_SHIFT, Key::Z));
         t.push(bind(Action::FullScreen, Modifiers { ctrl: true, ..CMD }, Key::F));
-        // Clip edges: Option+arrows on a Mac.
+        // Clip edges and neighbouring notes: Option+arrows on a Mac.
+        neighbours(&mut t, ALT);
+        off_grid(&mut t, CMD, CMD_SHIFT);
         t.push(arr(Action::NextEdge, ALT, Key::ArrowRight));
         t.push(arr(Action::PrevEdge, ALT, Key::ArrowLeft));
     } else {
         t.push(bind(Action::Redo, CMD, Key::Y));
+        neighbours(&mut t, CMD);
+        off_grid(&mut t, ALT, ALT_SHIFT);
         t.push(bind(Action::FullScreen, NONE, Key::F11));
         t.push(arr(Action::NextEdge, CMD, Key::ArrowRight));
         t.push(arr(Action::PrevEdge, CMD, Key::ArrowLeft));
@@ -207,6 +260,53 @@ pub fn default_table() -> Vec<Binding> {
         clip(Action::ZoomToSelection, NONE, Key::Z),
         clip(Action::ZoomBack, NONE, Key::X),
         Binding { by: Match::Physical, ..clip(Action::Deactivate, NONE, Key::Num0) },
+        clip(Action::DrawMode, NONE, Key::B),
+        clip(Action::FoldNotes, NONE, Key::F),
+        clip(Action::FoldScale, NONE, Key::G),
+        clip(Action::HighlightScale, NONE, Key::K),
+        clip(Action::FocusMode, NONE, Key::N),
+        clip(Action::Quantize, CMD, Key::U),
+        clip(Action::QuantizeSettings, CMD_SHIFT, Key::U),
+        clip(Action::CutNotes, NONE, Key::E),
+        clip(Action::Split, CMD, Key::E),
+        clip(Action::Consolidate, CMD, Key::J),
+        clip(Action::FitNotes, CMD_ALT, Key::J),
+        clip(Action::SelectAll, CMD, Key::A),
+        clip(Action::InvertSelection, CMD_SHIFT, Key::A),
+        clip(Action::Deselect, NONE, Key::Escape),
+        clip(Action::SwapSelection, NONE, Key::Enter),
+        clip(Action::GroupTracks, CMD, Key::G),
+        clip(Action::UngroupTracks, CMD_SHIFT, Key::G),
+        clip(Action::Copy, CMD, Key::C),
+        clip(Action::Cut, CMD, Key::X),
+        clip(Action::Paste, CMD, Key::V),
+        clip(Action::Duplicate, CMD, Key::D),
+        clip(Action::Delete, NONE, Key::Delete),
+        clip(Action::Delete, NONE, Key::Backspace),
+        clip(Action::CutTime, CMD_SHIFT, Key::X),
+        clip(Action::PasteTime, CMD_SHIFT, Key::V),
+        clip(Action::DuplicateTime, CMD_SHIFT, Key::D),
+        clip(Action::DeleteTime, CMD_SHIFT, Key::Delete),
+        clip(Action::InsertSilence, CMD, Key::I),
+        clip(Action::LoopSelection, CMD, Key::L),
+        clip(Action::ZoomIn, NONE, Key::Plus),
+        clip(Action::ZoomIn, NONE, Key::Equals),
+        clip(Action::ZoomOut, NONE, Key::Minus),
+        clip(Action::OctaveUp, NONE, Key::PageUp),
+        clip(Action::OctaveDown, NONE, Key::PageDown),
+        clip_digit(Action::GridNarrower, CMD, Key::Num1),
+        clip_digit(Action::GridWider, CMD, Key::Num2),
+        clip_digit(Action::GridTriplet, CMD, Key::Num3),
+        clip_digit(Action::GridSnap, CMD, Key::Num4),
+        clip_digit(Action::GridFixed, CMD, Key::Num5),
+        clip(Action::Left, NONE, Key::ArrowLeft),
+        clip(Action::Right, NONE, Key::ArrowRight),
+        clip(Action::ExtendLeft, SHIFT, Key::ArrowLeft),
+        clip(Action::ExtendRight, SHIFT, Key::ArrowRight),
+        clip(Action::Up, NONE, Key::ArrowUp),
+        clip(Action::Down, NONE, Key::ArrowDown),
+        clip(Action::ExtendUp, SHIFT, Key::ArrowUp),
+        clip(Action::ExtendDown, SHIFT, Key::ArrowDown),
         arr(Action::Split, CMD, Key::E),
         arr(Action::Consolidate, CMD, Key::J),
         arr(Action::Duplicate, CMD, Key::D),
@@ -308,7 +408,48 @@ impl Default for Keymap {
     }
 }
 
+impl Action {
+    /// Repeats while the key is held.
+    fn repeats(self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            Left | Right
+                | Up
+                | Down
+                | ExtendLeft
+                | ExtendRight
+                | ExtendUp
+                | ExtendDown
+                | NextEdge
+                | PrevEdge
+                | NudgeLeft
+                | NudgeRight
+                | LengthenFree
+                | ShortenFree
+                | NoteAbove
+                | NoteBelow
+                | OctaveUp
+                | OctaveDown
+                | ZoomIn
+                | ZoomOut
+                | TrackTaller
+                | TrackShorter
+                | Undo
+                | Redo
+        )
+    }
+}
+
 impl Keymap {
+    /// The key of an action that lasts as long as it is held.
+    pub fn is_down(&self, ctx: &egui::Context, action: Action) -> bool {
+        if ctx.text_edit_focused() {
+            return false;
+        }
+        ctx.input(|i| self.table.iter().any(|b| b.action == action && i.key_down(b.key)))
+    }
+
     pub fn shortcut(&self, action: Action) -> Option<String> {
         self.table.iter().find(|b| b.action == action).map(describe)
     }
@@ -327,7 +468,7 @@ impl Keymap {
             let mut out = Vec::new();
             let mut used = Vec::new();
             for (n, ev) in i.events.iter().enumerate() {
-                let egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } = ev else {
+                let egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } = ev else {
                     continue;
                 };
                 for b in &self.table {
@@ -340,7 +481,7 @@ impl Keymap {
                     };
                     if k == Some(b.key) && modifiers.matches_exact(b.mods) {
                         used.push(n);
-                        if !out.contains(&b.action) {
+                        if !out.contains(&b.action) && (!repeat || b.action.repeats()) {
                             out.push(b.action);
                         }
                     }
@@ -371,7 +512,7 @@ mod tests {
             Action::Undo,
             Action::Redo,
             Action::Settings,
-            Action::Split,
+            Action::Quantize,
         ] {
             assert_eq!(t.iter().filter(|b| b.action == a).count(), 1, "{a:?}");
         }

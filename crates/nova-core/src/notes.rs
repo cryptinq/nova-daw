@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::project::TickRange;
+use crate::scale::Scale;
 use crate::time::Ticks;
 
 /// Unique in its clip.
@@ -145,12 +146,14 @@ pub struct Midi {
     pub window: Window,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<(u32, GroupMode)>,
+    #[serde(default)]
+    pub scale: Scale,
 }
 
 impl Midi {
     /// An empty clip that loops over its whole length.
     pub fn new(len: Ticks) -> Midi {
-        Midi { notes: Arc::default(), window: Window::looping(len), groups: Vec::new() }
+        Midi { notes: Arc::default(), window: Window::looping(len), groups: Vec::new(), scale: Scale::default() }
     }
 
     /// Adds notes, new or moved, giving an id to those that have none. A note that covers the
@@ -227,7 +230,7 @@ impl Midi {
         let mut notes: Vec<Note> = notes.filter(|n| n.len > Ticks::ZERO).collect();
         notes.sort_by_key(|n| (n.start, n.key));
         let notes = Arc::new(notes);
-        Midi { notes, window: Window { start: f(w.start), brace, looped: w.looped }, groups: self.groups.clone() }
+        Midi { notes, window: Window { start: f(w.start), brace, looped: w.looped }, ..self.clone() }
     }
 
     /// Adds what a clip of this length plays, loops written out, `at` ticks from the start of

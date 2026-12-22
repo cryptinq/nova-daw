@@ -167,6 +167,9 @@ pub struct Project {
     pub song_start: Ticks,
     #[serde(default = "default_quantization")]
     pub quantization: Quantization,
+    /// Taken by new MIDI clips.
+    #[serde(default)]
+    pub scale: crate::scale::Scale,
     /// Next free id for tracks, placements and assets.
     #[serde(default)]
     pub next_id: u64,
@@ -240,6 +243,7 @@ impl Default for Project {
             locators: Vec::new(),
             song_start: Ticks::ZERO,
             quantization: default_quantization(),
+            scale: Default::default(),
             next_id: 0,
         }
     }

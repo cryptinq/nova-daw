@@ -1,7 +1,8 @@
 //! Frame budget of the Arrangement View during a continuous zoom (`docs/architecture.md`,
 //! « Budgets »): 50 tracks × 60 clips visible, 2560 × 1440, CPU time per frame from
 //! `Context::run` through GPU submission. Run with `cargo run --release -p nova-ui --example
-//! zoom_bench [-- --cpu]`.
+//! zoom_bench [-- --cpu]`. With `--notes`: a clip of 10,000 notes in the note editor, zoomed,
+//! scrolled, then moved with all its notes selected.
 
 use std::time::Instant;
 
@@ -9,13 +10,16 @@ use egui::{Rect, pos2, vec2};
 use egui_wgpu::wgpu;
 use nova_core::arrangement::{Asset, TrackKind};
 use nova_core::edit;
-use nova_core::project::Project;
+use nova_core::notes::Note;
+use nova_core::project::{Project, TickRange};
 use nova_core::time::Ticks;
 use nova_engine::audio_data::AudioData;
 use nova_engine::plan::PlanUpdate;
 use nova_engine::realtime::Command;
 use nova_engine::render::Status;
 use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus, Nova};
+use nova_ui::arrange::Selection;
+use nova_ui::keymap::{Action, Context};
 
 const W: u32 = 2560;
 const H: u32 = 1440;
@@ -90,6 +94,29 @@ fn main() {
     for (k, s) in sources.iter().enumerate() {
         nova.media.insert(ids[k], s);
     }
+    let notes = std::env::args().any(|a| a == "--notes");
+    let mut clip = None;
+    if notes {
+        nova.history.edit("bench", |p| {
+            let ids: Vec<_> = p.tracks.iter().map(|t| t.id).collect();
+            edit::delete_tracks(p, &ids[4..]);
+            let t = edit::add_track(p, TrackKind::Midi, Some(0));
+            let whole = TickRange { start: Ticks::ZERO, len: Ticks::quarters(240) };
+            clip = edit::add_midi_clip(p, t, whole);
+            if let Some(c) = clip {
+                edit::edit_midi(p, c, |m| {
+                    let step = whole.len.0 / 2_500;
+                    m.put((0..10_000i64).map(|i| {
+                        let key = 30 + (i % 4) as u8 * 15 + (i / 4 * 7 % 13) as u8;
+                        Note::new(key, Ticks(i / 4 * step), Ticks(step * 3 / 4), 40 + (i % 80) as u8)
+                    }))
+                });
+            }
+        });
+        nova.arrange.selection = Selection::Clips(clip.into_iter().collect());
+        nova.clip_view.open = true;
+        nova.clip_view.height = 560.0;
+    }
     let track_ids: Vec<_> = nova.project().tracks.iter().map(|t| t.id).collect();
     for t in track_ids {
         nova.arrange.heights.insert(t, 25.0);
@@ -134,6 +161,20 @@ fn main() {
         nova.arrange.zoom_at(rect, lanes_w / 2.0, z / nova.arrange.px_per_quarter);
 
         let t = Instant::now();
+        if notes {
+            let ed = &mut nova.notes;
+            let wave = 1.0 - (f as f32 * 0.05).cos();
+            ed.px_per_quarter = 9.0 * (1.0 + 0.5 * wave);
+            ed.top = 30.0 + 5.0 * wave;
+            if f == WARMUP + FRAMES / 2 {
+                nova.view.focus = Context::Clip;
+                nova.act(Action::SelectAll, 0.0);
+            }
+            if f > WARMUP + FRAMES / 2 {
+                nova.act(if f % 2 == 0 { Action::Up } else { Action::Down }, 0.0);
+            }
+        }
+
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(W as f32, H as f32))),
             time: Some(f as f64 / 60.0),

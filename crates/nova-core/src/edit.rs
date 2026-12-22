@@ -514,7 +514,7 @@ pub fn add_midi_clip(p: &mut Project, track: TrackId, range: TickRange) -> Optio
         active: true,
         gain_db: 0.0,
         fades: Fades::default(),
-        content: ClipContent::Midi(Midi::new(range.len)),
+        content: ClipContent::Midi(Midi { scale: p.scale, ..Midi::new(range.len) }),
         warp: None,
     };
     let pl = Placement { id: PlacementId(0), start: range.start, len: range.len, clip: Arc::new(clip) };

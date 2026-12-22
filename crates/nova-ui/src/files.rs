@@ -115,6 +115,9 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     nova.arrange = ArrangeState::default();
     nova.arrange.selection = Selection::None;
     nova.clip_view = Default::default();
+    let pitch_lock = nova.notes.pitch_lock;
+    nova.notes = Default::default();
+    nova.notes.pitch_lock = pitch_lock;
     nova.device_view = Default::default();
     nova.plugins.close_project();
     nova.view.insert = Ticks::ZERO;
