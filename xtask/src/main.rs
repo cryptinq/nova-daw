@@ -32,18 +32,7 @@ fn main() -> ExitCode {
 fn check() -> Result<(), String> {
     let steps: [(&str, &[&str]); 4] = [
         ("format", &["fmt", "--all", "--check"]),
-        (
-            "clippy",
-            &[
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--locked",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        ),
+        ("clippy", &["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]),
         ("tests", &["test", "--workspace", "--locked"]),
         ("licenses", &["deny", "--locked", "check"]),
     ];
@@ -62,11 +51,7 @@ fn cargo(args: &[&str]) -> Result<(), String> {
         .current_dir(workspace_root())
         .status()
         .map_err(|e| format!("cannot run cargo {}: {e}", args.join(" ")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("failed: cargo {}", args.join(" ")))
-    }
+    if status.success() { Ok(()) } else { Err(format!("failed: cargo {}", args.join(" "))) }
 }
 
 fn workspace_root() -> PathBuf {
