@@ -1,0 +1,251 @@
+//! The application view: control bar, body, status bar and the settings window.
+//!
+//! The view edits the document through the history; each new revision is compiled into a
+//! render plan and handed to the engine. Transport commands go straight to the engine queue.
+
+use std::sync::Arc;
+
+use egui::{Align, Layout, Ui};
+use nova_core::history::History;
+use nova_core::project::Project;
+use nova_core::time::Ticks;
+use nova_engine::plan::RenderPlan;
+use nova_engine::realtime::Command;
+use nova_engine::render::Status;
+
+use crate::keymap::{Action, Keymap};
+use crate::theme::{self, Theme};
+use crate::{control_bar, settings, strings};
+
+/// What the interface can see and ask of the audio device.
+pub trait AudioPort {
+    /// Queues a command for the engine. `false` if there is no device or the queue is full.
+    fn send(&mut self, cmd: Command) -> bool;
+    /// Latest engine status.
+    fn status(&mut self) -> Status;
+    /// Frees what the engine handed back. Called once per frame.
+    fn collect(&mut self);
+    /// The running device, or `None` when audio is off.
+    fn device(&self) -> Option<DeviceStatus>;
+    fn hosts(&self) -> Vec<String>;
+    /// Output devices of `host`, and the default one.
+    fn outputs(&self, host: &str) -> Result<(Vec<String>, Option<String>), String>;
+    fn caps(&self, choice: &AudioChoice) -> Result<DeviceCaps, String>;
+    /// Reopens the device. `plan` builds the render plan for the new rate. On failure the
+    /// previous device is restored when possible.
+    fn apply(&mut self, choice: AudioChoice, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String>;
+    fn choice(&self) -> AudioChoice;
+}
+
+/// The user's audio choices. `None` is the system default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioChoice {
+    pub host: Option<String>,
+    pub output: Option<String>,
+    pub rate: Option<u32>,
+    pub buffer: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceCaps {
+    pub rates: Vec<u32>,
+    pub buffer: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceStatus {
+    pub host: String,
+    pub device: String,
+    pub rate: u32,
+    pub channels: u16,
+    /// Requested buffer size, `None` when the server decides.
+    pub buffer: Option<u32>,
+    /// Frames in the last callback.
+    pub frames: u32,
+    pub output_latency_us: u32,
+    /// Callback time over period, 0..=1 (and above when late).
+    pub load: f32,
+    pub dropouts: u32,
+    pub error: Option<String>,
+}
+
+/// State of the view that is not part of the document.
+#[derive(Debug, Clone, Default)]
+pub struct ViewState {
+    /// Insert marker: where Space starts playback.
+    pub insert: Ticks,
+    pub settings_open: bool,
+    pub settings: settings::Cache,
+    /// Recent tap times, seconds.
+    pub taps: Vec<f64>,
+    /// Shown in the status bar.
+    pub message: String,
+}
+
+pub struct Nova {
+    pub history: History,
+    pub keymap: Keymap,
+    pub view: ViewState,
+    pub audio: Box<dyn AudioPort>,
+    pub status: Status,
+    sent_revision: Option<u64>,
+    sent_rate: u32,
+    styled: bool,
+}
+
+impl std::fmt::Debug for Nova {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nova").field("view", &self.view).finish_non_exhaustive()
+    }
+}
+
+impl Nova {
+    pub fn new(project: Project, audio: Box<dyn AudioPort>) -> Nova {
+        Nova {
+            history: History::new(project),
+            keymap: Keymap::default(),
+            view: ViewState::default(),
+            audio,
+            status: Status::default(),
+            sent_revision: None,
+            sent_rate: 0,
+            styled: false,
+        }
+    }
+
+    pub fn project(&self) -> &Project {
+        self.history.project()
+    }
+
+    /// Device rate, or 48 kHz when audio is off (for plans compiled ahead of a device).
+    pub fn rate(&self) -> u32 {
+        self.audio.device().map_or(48_000, |d| d.rate)
+    }
+
+    pub fn plan_for(project: &Project) -> impl Fn(u32) -> Arc<RenderPlan> + '_ {
+        move |rate| Arc::new(RenderPlan::compile(project, rate))
+    }
+
+    /// Sends a new plan when the document or the device rate changed.
+    fn sync_plan(&mut self) {
+        let rate = self.rate();
+        if self.sent_revision == Some(self.history.revision()) && self.sent_rate == rate {
+            return;
+        }
+        let plan = Arc::new(RenderPlan::compile(self.project(), rate));
+        if self.audio.send(Command::Plan(plan)) || self.audio.device().is_none() {
+            self.sent_revision = Some(self.history.revision());
+            self.sent_rate = rate;
+        }
+    }
+
+    /// The position shown in the control bar: playback position while playing, else the
+    /// insert marker.
+    pub fn shown_position(&self) -> Ticks {
+        if self.status.playing { self.status.position } else { self.view.insert }
+    }
+
+    pub fn act(&mut self, action: Action, now: f64) {
+        let _ = now;
+        match action {
+            Action::PlayStop => {
+                let cmd = if self.status.playing { Command::Stop } else { Command::Play(self.view.insert) };
+                self.audio.send(cmd);
+            }
+            Action::Continue => {
+                let cmd = if self.status.playing { Command::Stop } else { Command::Resume };
+                self.audio.send(cmd);
+            }
+            Action::BackToStart => self.locate(Ticks::ZERO),
+            Action::Metronome => {
+                self.history.edit(strings::UNDO_METRONOME, |p| p.metronome.on = !p.metronome.on);
+            }
+            Action::Undo => {
+                self.view.message = match self.history.undo_label() {
+                    Some(l) => strings::undo_named(l),
+                    None => strings::NOTHING_TO_UNDO.to_owned(),
+                };
+                self.history.undo();
+            }
+            Action::Redo => {
+                self.view.message = match self.history.redo_label() {
+                    Some(l) => strings::redo_named(l),
+                    None => strings::NOTHING_TO_REDO.to_owned(),
+                };
+                self.history.redo();
+            }
+            Action::Settings => {
+                self.view.settings_open = !self.view.settings_open;
+                self.view.settings = settings::Cache::default();
+            }
+        }
+    }
+
+    /// Moves the insert marker; playback, if running, jumps there too.
+    pub fn locate(&mut self, to: Ticks) {
+        self.view.insert = to.max(Ticks::ZERO);
+        self.audio.send(Command::Locate(self.view.insert));
+    }
+
+    /// Draws the whole window.
+    pub fn ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if !self.styled {
+            // Fonts take effect on the next frame: draw nothing until then.
+            theme::install(&ctx, Theme::DARK);
+            self.styled = true;
+            ctx.request_repaint();
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        for a in self.keymap.triggered(&ctx) {
+            self.act(a, now);
+        }
+        self.audio.collect();
+        self.status = self.audio.status();
+        let th = Theme::current(&ctx);
+
+        egui::Panel::top("control-bar")
+            .exact_size(theme::CONTROL_BAR_HEIGHT)
+            .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
+            .show(ui, |ui| control_bar::show(self, ui));
+        egui::Panel::bottom("status-bar")
+            .exact_size(theme::STATUS_BAR_HEIGHT)
+            .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
+            .show(ui, |ui| self.status_bar(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(th.window)).show(ui, |_ui| {});
+        if self.view.settings_open {
+            settings::window(self, &ctx);
+        }
+        self.sync_plan();
+        if self.status.playing || self.audio.device().is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let th = Theme::current(ui.ctx());
+        ui.horizontal_centered(|ui| {
+            let msg = match self.audio.device().and_then(|d| d.error) {
+                Some(e) => strings::audio_error(&e),
+                None => self.view.message.clone(),
+            };
+            ui.label(egui::RichText::new(msg).color(th.text2).font(theme::body(theme::SIZE_SMALL)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let text = match self.audio.device() {
+                    Some(d) => format!(
+                        "{} · {} · {} {} · {} {}",
+                        d.host,
+                        d.device,
+                        d.rate,
+                        strings::HZ,
+                        d.frames,
+                        strings::SAMPLES
+                    ),
+                    None => strings::AUDIO_OFF.to_owned(),
+                };
+                ui.label(egui::RichText::new(text).color(th.text3).font(theme::mono(theme::SIZE_SMALL)));
+            });
+        });
+    }
+}

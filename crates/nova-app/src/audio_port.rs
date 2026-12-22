@@ -1,0 +1,131 @@
+//! The interface's view of the audio device, backed by `nova-io`.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+use nova_engine::plan::RenderPlan;
+use nova_engine::realtime::{Command, EngineHandle, engine};
+use nova_engine::render::Status;
+use nova_io::audio::{self, AudioOutput, AudioSettings};
+use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus};
+
+#[derive(Debug, Default)]
+pub struct LiveAudio {
+    out: Option<AudioOutput>,
+    handle: Option<EngineHandle>,
+    choice: AudioChoice,
+    last: Status,
+    error: Option<String>,
+}
+
+fn settings(c: &AudioChoice) -> AudioSettings {
+    AudioSettings { host: c.host.clone(), output: c.output.clone(), rate: c.rate, buffer: c.buffer }
+}
+
+impl LiveAudio {
+    /// Opens the device for `choice`; on failure audio stays off and the error is kept.
+    pub fn open(choice: AudioChoice, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> LiveAudio {
+        let mut a = LiveAudio { choice, ..Default::default() };
+        if let Err(e) = a.start(&Status::default(), plan) {
+            a.error = Some(e);
+        }
+        a
+    }
+
+    fn start(&mut self, resume: &Status, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String> {
+        let mut handle = None;
+        let out = audio::open(&settings(&self.choice), |rate| {
+            let (mut eng, h) = engine(plan(rate), audio::MAX_FRAMES);
+            eng.restore(resume);
+            handle = Some(h);
+            eng
+        })?;
+        self.out = Some(out);
+        self.handle = handle;
+        self.error = None;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Status {
+        let st = self.status();
+        // The stream owns the engine: drop it first, then free what the engine handed back.
+        self.out = None;
+        if let Some(h) = &mut self.handle {
+            h.collect();
+        }
+        self.handle = None;
+        st
+    }
+}
+
+impl AudioPort for LiveAudio {
+    fn send(&mut self, cmd: Command) -> bool {
+        self.handle.as_mut().is_some_and(|h| h.send(cmd))
+    }
+
+    fn status(&mut self) -> Status {
+        if let Some(h) = &mut self.handle {
+            self.last = h.status();
+        }
+        self.last
+    }
+
+    fn collect(&mut self) {
+        if let Some(h) = &mut self.handle {
+            h.collect();
+        }
+    }
+
+    fn device(&self) -> Option<DeviceStatus> {
+        let o = self.out.as_ref()?;
+        Some(DeviceStatus {
+            host: o.host.clone(),
+            device: o.device.clone(),
+            rate: o.rate,
+            channels: o.channels,
+            buffer: o.buffer,
+            frames: o.frames.load(Relaxed),
+            output_latency_us: o.declared_latency_us.load(Relaxed),
+            load: o.load.load(Relaxed) as f32 / 1000.0,
+            dropouts: o.xruns.load(Relaxed),
+            error: o.failed.load(Relaxed).then(|| "the device stopped".to_owned()).or_else(|| self.error.clone()),
+        })
+    }
+
+    fn hosts(&self) -> Vec<String> {
+        audio::hosts()
+    }
+
+    fn outputs(&self, host: &str) -> Result<(Vec<String>, Option<String>), String> {
+        let info = audio::host_info(Some(host))?;
+        Ok((info.outputs, info.default_output))
+    }
+
+    fn caps(&self, choice: &AudioChoice) -> Result<DeviceCaps, String> {
+        let mut s = settings(choice);
+        if s.host.is_none() {
+            s.host = self.out.as_ref().map(|o| o.host.clone());
+        }
+        let c = audio::device_caps(&s)?;
+        Ok(DeviceCaps { rates: c.rates, buffer: c.buffer })
+    }
+
+    fn apply(&mut self, choice: AudioChoice, plan: &dyn Fn(u32) -> Arc<RenderPlan>) -> Result<(), String> {
+        let resume = self.stop();
+        let previous = std::mem::replace(&mut self.choice, choice);
+        match self.start(&resume, plan) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.choice = previous;
+                if let Err(e2) = self.start(&resume, plan) {
+                    self.error = Some(e2);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn choice(&self) -> AudioChoice {
+        self.choice.clone()
+    }
+}

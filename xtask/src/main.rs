@@ -8,12 +8,14 @@ const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
-  check    format, clippy without warnings, tests, licenses";
+  check    format, clippy without warnings, tests, licenses
+  snap     regenerate interface snapshots and list those that changed";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("check") => check(),
+        Some("snap") => snap(),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
@@ -41,6 +43,31 @@ fn check() -> Result<(), String> {
         cargo(args)?;
     }
     println!("xtask check: all green");
+    Ok(())
+}
+
+fn snap() -> Result<(), String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .args(["test", "--workspace", "--locked", "--test", "snapshots"])
+        .env("UPDATE_SNAPSHOTS", "1")
+        .current_dir(workspace_root())
+        .status()
+        .map_err(|e| format!("cannot run cargo test: {e}"))?;
+    if !status.success() {
+        return Err("snapshot tests failed".into());
+    }
+    let out = Command::new("git")
+        .args(["status", "--porcelain", "--", "*.png"])
+        .current_dir(workspace_root())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let changed = String::from_utf8_lossy(&out.stdout);
+    if changed.trim().is_empty() {
+        println!("xtask snap: no snapshot changed");
+    } else {
+        println!("xtask snap: changed snapshots (open and check each one):\n{changed}");
+    }
     Ok(())
 }
 
