@@ -620,6 +620,30 @@ pub fn native_short(key: &'static str) -> String {
         text = rest.to_owned();
     }
     for (long, short) in [
+        ("Osc 1 Wave", "Wave"),
+        ("Osc 2 Wave", "Wave"),
+        ("Shape Source", "Source"),
+        ("Low-Pass Type", "Type"),
+        ("LP Source", "Src"),
+        ("Pitch Source", "Src"),
+        ("Mod 1 Source", "Src 1"),
+        ("Mod 2 Source", "Src 2"),
+        ("Mod 3 Source", "Src 3"),
+        ("Mod 1 Target", "To"),
+        ("Mod 2 Target", "To"),
+        ("Mod 3 Target", "To"),
+        ("Cycle Division", "Cyc Div"),
+        ("LFO Shape", "Shape"),
+        ("LFO Mode", "Mode"),
+        ("Cycle Mode", "Cyc Mode"),
+        ("< Velocity", "< Vel"),
+        ("< Envelope", "< Env"),
+        ("Voice Mode", "Mode"),
+        ("Filter Type", "Type"),
+        ("Trigger Mode", "Trigger"),
+        ("Glide Mode", "Glide"),
+        ("Envelope Loop", "Loop"),
+        ("Envelope Rate", "Rate"),
         ("Diffusion Scale", "Diff. Scale"),
         ("Frequency", "Freq"),
         ("Side-Chain Filter", "SC Type"),
@@ -691,6 +715,35 @@ pub fn eq_handle(n: usize) -> String {
 
 pub fn eq_edit(channel: &str) -> String {
     format!("Edit {channel}")
+}
+
+pub const SAMPLE: &str = "Sample";
+pub const LOAD_SAMPLE: &str = "Load Sample…";
+pub const LOAD_SAMPLE_TIP: &str = "Or drop an audio file here";
+pub const UNDO_LOAD_SAMPLE: &str = "Load Sample";
+pub const UNDO_SAMPLE: &str = "Change Sample";
+pub const NORMALIZE: &str = "Normalize Volume";
+pub const ZOOM_OUT_SAMPLE: &str = "Show the Whole Sample";
+pub const SAMPLER_MODE_TIP: &str = "How the sample is played";
+pub const PAGE_TIP: &str = "Show these controls";
+pub const SYNTH_WAVE: &str = "One cycle of the oscillators";
+pub const PAGE_SAMPLE: &str = "Sample";
+pub const PAGE_AMP: &str = "Amp";
+pub const PAGE_FILTER: &str = "Filter";
+pub const PAGE_PITCH: &str = "Pitch";
+pub const PAGE_LFO: &str = "LFO";
+pub const PAGE_GLOBAL: &str = "Global";
+pub const PAGE_OSC: &str = "Osc";
+pub const PAGE_ENV: &str = "Env";
+pub const PAGE_MOD: &str = "Mod";
+pub const NOT_ON_AUDIO: &str = "Samples play on MIDI tracks";
+
+pub fn sampler_mode(name: &str) -> String {
+    format!("{name} Mode")
+}
+
+pub fn page(name: &str) -> String {
+    format!("{name} page")
 }
 
 pub const CHAIN: &str = "Chain";

@@ -27,6 +27,8 @@ fn picture_width(m: Model, h: f32) -> f32 {
         Model::Filter => 60.0 * theme::GRID,
         Model::Compressor | Model::Saturator => h - TITLE - 2.0 * GAP + REDUCTION,
         Model::Scale | Model::Velocity => h - TITLE - 2.0 * GAP,
+        Model::Sampler => 96.0 * theme::GRID,
+        Model::Synth => 44.0 * theme::GRID,
         Model::Limiter => REDUCTION,
         _ => 0.0,
     }
@@ -43,6 +45,113 @@ enum Cell {
     Steps,
     Learn,
     Empty,
+}
+
+/// Width of the names of the pages.
+const PAGES: f32 = 13.0 * theme::GRID;
+
+/// A place left empty among them, so that what goes together makes a column.
+const NOTHING: usize = usize::MAX;
+
+/// Its name and its controls.
+type Page = (&'static str, Vec<usize>);
+
+/// The controls of an instrument, by page.
+fn pages(n: &Native) -> Vec<Page> {
+    match n.model {
+        Model::Sampler => {
+            use nova_core::native::instruments::{BY_BEAT, BY_HAND, BY_REGION, BY_TRANSIENT, ONE_SHOT, SLICING};
+            use nova_core::native::sampler::*;
+            let now = |k: usize| n.model.specs()[k].plain(n.value(k as u32).unwrap_or(0.0)) as usize;
+            let end = [TRANSPOSE, DETUNE, VOLUME];
+            let sample = match now(MODE) {
+                ONE_SHOT => vec![START, LENGTH, SNAP, GAIN, TRIGGER, FADE_IN, FADE_OUT, RETRIG],
+                SLICING => {
+                    let how = match now(SLICE_BY) {
+                        BY_TRANSIENT => Some(SENSITIVITY),
+                        BY_BEAT => Some(DIVISION),
+                        BY_REGION => Some(REGIONS),
+                        BY_HAND.. => None,
+                    };
+                    let many: &[usize] = if now(PLAYBACK) == 1 { &[VOICES, RETRIG] } else { &[] };
+                    let all = [SLICE_BY].into_iter().chain(how);
+                    all.chain([PLAYBACK, TRIGGER, FADE_IN, FADE_OUT, GAIN]).chain(many.iter().copied()).collect()
+                }
+                _ => vec![START, LENGTH, LOOP, LOOP_LENGTH, LOOP_FADE, SNAP, GAIN, VOICES, RETRIG],
+            };
+            let amp = if now(MODE) == 0 { (ATTACK..=ENV_DIVISION).collect() } else { Vec::new() };
+            vec![
+                (s::PAGE_SAMPLE, sample.into_iter().chain(end).collect()),
+                (s::PAGE_AMP, amp.into_iter().chain([VEL_VOLUME, PAN, SPREAD, RANDOM_PAN]).collect()),
+                (s::PAGE_FILTER, (FILTER..=FILTER_LFO).chain(FILTER_ATTACK..=FILTER_RELEASE).collect()),
+                (s::PAGE_PITCH, (PITCH_ENV..=PITCH_RELEASE).chain([GLIDE, GLIDE_TIME]).collect()),
+                (s::PAGE_LFO, (LFO..=LFO_PAN).collect()),
+            ]
+        }
+        Model::Synth => {
+            use nova_core::native::synth::*;
+            vec![
+                (
+                    s::PAGE_OSC,
+                    vec![
+                        OSC1_ON,
+                        OSC1_KIND,
+                        OSC1_OCTAVE,
+                        OSC1_GAIN,
+                        OSC1_SHAPE,
+                        SHAPE_SOURCE,
+                        SHAPE_AMOUNT,
+                        OSC1_FILTER,
+                        OSC2_ON,
+                        OSC2_KIND,
+                        OSC2_OCTAVE,
+                        OSC2_GAIN,
+                        OSC2_DETUNE,
+                        RETRIG,
+                        NOTHING,
+                        OSC2_FILTER,
+                        NOISE_ON,
+                        NOISE_GAIN,
+                        NOTHING,
+                        NOISE_FILTER,
+                    ],
+                ),
+                (s::PAGE_FILTER, (SLOPE..=HIGH_PASS).collect()),
+                (s::PAGE_ENV, (ATTACK..=CYCLE_DIVISION).collect()),
+                (s::PAGE_LFO, (LFO_SHAPE..=LFO_AMOUNT).collect()),
+                (
+                    s::PAGE_MOD,
+                    vec![
+                        SOURCE1,
+                        TARGET1,
+                        AMOUNT1,
+                        NOTHING,
+                        SOURCE2,
+                        TARGET2,
+                        AMOUNT2,
+                        NOTHING,
+                        SOURCE3,
+                        TARGET3,
+                        AMOUNT3,
+                        NOTHING,
+                        PITCH_SOURCE1,
+                        PITCH_AMOUNT1,
+                        PITCH_SOURCE2,
+                        PITCH_AMOUNT2,
+                    ],
+                ),
+                (s::PAGE_GLOBAL, (VOICE_MODE..=VOLUME).collect()),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The page of an instrument, and what it holds.
+fn page(nova: &Nova, id: DeviceId, n: &Native) -> Option<(usize, Vec<Page>)> {
+    let all = pages(n);
+    let k = nova.device_view.pages.get(&id).copied().unwrap_or(0).min(all.len().checked_sub(1)?);
+    Some((k, all))
 }
 
 /// Controls shown, in order, `rows` to a column.
@@ -73,9 +182,14 @@ fn cells(n: &Native, band: (usize, usize), rows: usize) -> Vec<Cell> {
     }
 }
 
-pub fn width(n: &Native, h: f32) -> f32 {
+pub fn width(nova: &Nova, id: DeviceId, n: &Native, h: f32) -> f32 {
     let side = if n.model.side_input() { SIDE + GAP } else { 0.0 };
     let picture = picture_width(n.model, h);
+    if let Some((_, all)) = page(nova, id, n) {
+        // As wide as the widest, so that nothing moves from one to the next.
+        let most = all.iter().map(|p| p.1.len()).max().unwrap_or(0).div_ceil(rows(h)) as f32;
+        return picture + PAGES + most * CELL.x + 4.0 * GAP;
+    }
     let columns = cells(n, (0, 0), rows(h)).len().div_ceil(rows(h)) as f32;
     side + picture + if picture > 0.0 { GAP } else { 0.0 } + columns * CELL.x + 2.0 * GAP
 }
@@ -204,6 +318,43 @@ fn acts(m: Model, v: &[f64], k: usize, keyed: bool) -> bool {
             use nova_core::native::notes::velocity::*;
             v[MODE] < 1.5 || matches!(k, OPERATION | MODE | OUT_HI)
         }
+        Model::Sampler => {
+            use nova_core::native::sampler::*;
+            match k {
+                LOOP_LENGTH | LOOP_FADE => v[MODE] < 0.5 && on(LOOP),
+                MORPH => on(FILTER) && v[KIND] > 3.5,
+                KIND..=FILTER_LFO => on(FILTER),
+                FILTER_ATTACK..=FILTER_RELEASE => on(FILTER) && v[FILTER_ENV] != 0.0,
+                ENV_TIME => matches!(v[ENV_LOOP] as usize, 1 | 4),
+                ENV_DIVISION => matches!(v[ENV_LOOP] as usize, 2 | 3),
+                PITCH_ATTACK..=PITCH_RELEASE => v[PITCH_ENV] != 0.0,
+                LFO_RATE | LFO_KEY => on(LFO) && !on(LFO_SYNC),
+                LFO_DIVISION => on(LFO) && on(LFO_SYNC),
+                LFO_SHAPE..=LFO_PAN => on(LFO),
+                GLIDE_TIME => v[GLIDE] > 0.5,
+                _ => true,
+            }
+        }
+        Model::Synth => {
+            use nova_core::native::synth::*;
+            let mode = |what: usize, k: usize, first: usize| v[what] as usize == k - first;
+            match k {
+                OSC1_KIND..=OSC1_OCTAVE | OSC1_GAIN | OSC1_FILTER => on(OSC1_ON),
+                OSC2_KIND..=OSC2_OCTAVE | OSC2_GAIN | OSC2_FILTER => on(OSC2_ON),
+                NOISE_GAIN | NOISE_FILTER => on(NOISE_ON),
+                ATTACK2..=RELEASE2 => !on(CYCLE),
+                TILT..=CYCLE_MODE => on(CYCLE),
+                CYCLE_RATE..=CYCLE_DIVISION => on(CYCLE) && mode(CYCLE_MODE, k, CYCLE_RATE),
+                LFO_RATE..=LFO_DIVISION => mode(LFO_MODE, k, LFO_RATE),
+                SOURCE1 | AMOUNT1 => on(TARGET1),
+                SOURCE2 | AMOUNT2 => on(TARGET2),
+                SOURCE3 | AMOUNT3 => on(TARGET3),
+                THICKNESS | LEGATO | GLIDE => v[VOICE_MODE] as usize == 1,
+                SPREAD => v[VOICE_MODE] as usize == 2,
+                STRENGTH => v[VOICE_MODE] as usize == 3,
+                _ => true,
+            }
+        }
         Model::Pitch | Model::Random => true,
         Model::Limiter => k != nova_core::native::limiter::RELEASE || !on(nova_core::native::limiter::AUTO),
     }
@@ -218,6 +369,7 @@ fn values(nova: &Nova, p: &Project, id: DeviceId, m: Model) -> Vec<f64> {
 pub fn body(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<Device>, color: egui::Color32) {
     let Some(n) = d.native() else { return };
     let Some(track) = nova_core::edit::track_of(p, d.id) else { return };
+    let th = Theme::current(ui.ctx());
     let v = values(nova, p, d.id, n.model);
     let w = picture_width(n.model, body.height() + TITLE + 2.0 * GAP);
     if w > 0.0 {
@@ -229,6 +381,8 @@ pub fn body(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<D
             Model::Saturator => saturator_ui(ui, area, &v, color),
             Model::Scale => matrix_ui(nova, ui, area, (track, d.id), &v, color),
             Model::Velocity => velocity_ui(ui, area, &v, color),
+            Model::Sampler => crate::sampler_view::show(nova, ui, area, d.id, &v, color),
+            Model::Synth => wave_ui(ui, area, &v, color),
             _ => reduction(nova, ui, area, d.id),
         }
         body.min.x += w + GAP;
@@ -238,7 +392,25 @@ pub fn body(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<D
     if n.model == Model::Chord {
         learn(nova, p, track, d.id, &v);
     }
-    for (i, c) in cells(n, band, per_column).into_iter().enumerate() {
+    let shown = match page(nova, d.id, n) {
+        Some((now, all)) => {
+            let area = body.with_max_x(body.left() + PAGES);
+            ui.scope_builder(UiBuilder::new().max_rect(area).id_salt("pages"), |ui| {
+                ui.spacing_mut().item_spacing.y = theme::GRID / 2.0;
+                for (k, (name, _)) in all.iter().enumerate() {
+                    if widgets::small_toggle(ui, k == now, name, &s::page(name), th.accent, s::PAGE_TIP).clicked() {
+                        nova.device_view.pages.insert(d.id, k);
+                    }
+                }
+            });
+            body.min.x += PAGES + GAP;
+            let cell = |k: &usize| if *k == NOTHING { Cell::Empty } else { Cell::Control(*k as u32) };
+            // The empty places are for columns of four.
+            all[now].1.iter().filter(|k| per_column == 4 || **k != NOTHING).map(cell).collect()
+        }
+        None => cells(n, band, per_column),
+    };
+    for (i, c) in shown.into_iter().enumerate() {
         let at = vec2((i / per_column) as f32 * CELL.x, (i % per_column) as f32 * CELL.y);
         let r = Rect::from_min_size(body.min + at, CELL).shrink2(vec2(GAP / 2.0, 1.0));
         match c {
@@ -683,6 +855,35 @@ fn reduction(nova: &Nova, ui: &mut Ui, area: Rect, id: DeviceId) {
     };
     p.rect_filled(fill, 1.0, th.accent);
     resp.on_hover_text(format!("{}: {db:.1} dB", s::GAIN_REDUCTION));
+}
+
+/// Two cycles of what the oscillators make, before the filters.
+fn wave_ui(ui: &mut Ui, area: Rect, v: &[f64], color: egui::Color32) {
+    use nova_core::native::synth::*;
+    use nova_dsp::blep::Wave;
+    let th = Theme::current(ui.ctx());
+    let resp = ui.interact(area, ui.scope_id().with("wave"), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, s::SYNTH_WAVE));
+    let p = ui.painter_at(area);
+    p.rect(area, theme::RADIUS, th.lane, Stroke::new(1.0, th.line), StrokeKind::Inside);
+    let n = area.width() as usize * 2;
+    let waves = [
+        (OSC1_ON, Wave::FIRST[v[OSC1_KIND] as usize], v[OSC1_SHAPE] / 100.0, OSC1_GAIN),
+        (OSC2_ON, Wave::SECOND[v[OSC2_KIND] as usize], 0.0, OSC2_GAIN),
+    ];
+    for (i, (on, wave, shape, level)) in waves.into_iter().enumerate().rev() {
+        if v[on] < 0.5 {
+            continue;
+        }
+        let level = nova_dsp::effect::gain(v[level]).min(1.2) / 1.5;
+        let at = |i: usize| {
+            let phase = 2.0 * i as f64 / n as f64;
+            let y = wave.at(phase.fract(), 2.0 / n as f64, shape) * level;
+            pos2(area.left() + i as f32 / 2.0, area.center().y - area.height() / 2.0 * y as f32)
+        };
+        let ink = if i == 0 { color } else { th.text3 };
+        p.add(egui::Shape::line((0..=n).map(at).collect(), Stroke::new(1.5, ink)));
+    }
 }
 
 /// What each value becomes.

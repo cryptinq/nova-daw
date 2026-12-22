@@ -76,6 +76,11 @@ pub struct DeviceViewState {
     pub listening: HashSet<DeviceId>,
     input: MeterView,
     pub racks: RackView,
+    /// Instruments: the page of controls that is shown.
+    pub pages: HashMap<DeviceId, usize>,
+    /// Samplers: what is seen of the sound, and what the mouse holds of it.
+    pub looks: HashMap<DeviceId, crate::sampler_view::View>,
+    pub sample_hold: Option<(DeviceId, crate::sampler_view::Hold)>,
     /// Where devices and chains can be dropped, as drawn in this frame.
     drops: Vec<Row>,
     pub lists: Vec<ChainList>,
@@ -123,6 +128,9 @@ impl Default for DeviceViewState {
             listening: HashSet::new(),
             input: MeterView::default(),
             racks: RackView::default(),
+            pages: HashMap::new(),
+            looks: HashMap::new(),
+            sample_hold: None,
             drops: Vec::new(),
             lists: Vec::new(),
         }
@@ -549,6 +557,36 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         r.view = rect;
     }
     move_devices(nova, ui);
+    drop_files(nova, ui, rect);
+}
+
+/// Files dropped from the system between devices become samplers.
+fn drop_files(nova: &mut Nova, ui: &Ui, area: Rect) {
+    let paths = crate::sampler_view::dropped(ui, area);
+    let (false, Some(pos)) = (paths.is_empty(), ui.input(|i| i.pointer.hover_pos())) else { return };
+    // The waveforms took theirs.
+    if nova.device_view.lists.iter().any(|l| l.1.contains(pos)) || !on_card(nova, pos) {
+        let Some(Drop::Devices(spot)) = drop_at(nova, ui, pos, false) else { return };
+        for path in paths {
+            let before = nova.device_view.selected.clone();
+            add_at(nova, spot, DeviceKind::Native(Box::new(Native::new(Model::Sampler))));
+            let new = nova.device_view.selected.first().copied().filter(|_| nova.device_view.selected != before);
+            match new.map(|id| crate::sampler_view::load(nova, id, &path)) {
+                Some(Err(e)) => nova.view.message = e,
+                None => nova.view.message = s::NOT_ON_AUDIO.to_owned(),
+                Some(Ok(())) => {}
+            }
+        }
+    }
+}
+
+fn on_card(nova: &Nova, pos: egui::Pos2) -> bool {
+    let cards = nova.device_view.drops.iter().flat_map(|r| &r.cards);
+    let mut on = cards.filter(|(_, r)| r.contains(pos)).map(|c| c.0);
+    on.any(|id| {
+        let d = find_device(nova.project(), id);
+        d.and_then(|(_, d)| d.native()).is_some_and(|n| n.model == Model::Sampler)
+    })
 }
 
 /// Width of devices side by side, with what adds one.
@@ -595,6 +633,11 @@ pub fn row_ui(
     nova.device_view.drops.push(Row { spot, view, cards });
 }
 
+/// On its card, a sampler has the name of what it plays.
+fn title(p: &Project, d: &Device) -> String {
+    d.native().and_then(|n| crate::sampler_view::sample_name(p, n)).unwrap_or_else(|| name(d))
+}
+
 fn name(d: &Device) -> String {
     params::device_name(d)
 }
@@ -625,7 +668,7 @@ fn width(nova: &Nova, d: &Device, h: f32) -> f32 {
         return if nova.device_view.compact.contains(&d.id) {
             MIN_CARD
         } else {
-            native_view::width(n, h).max(MIN_CARD)
+            native_view::width(nova, d.id, n, h).max(MIN_CARD)
         };
     }
     if let Some(r) = d.rack() {
@@ -643,7 +686,7 @@ fn width(nova: &Nova, d: &Device, h: f32) -> f32 {
 
 fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, color: egui::Color32) {
     let th = Theme::current(ui.ctx());
-    let label = name(d);
+    let label = title(p, d);
     let selected = nova.device_view.selected.contains(&d.id);
     let folded = nova.device_view.folded.contains(&d.id);
     let edge = if selected { th.accent } else { th.line };

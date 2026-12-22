@@ -1,8 +1,10 @@
 //! Runs the devices of Nova: their DSP is in `nova-dsp`, and takes its controls in their own
 //! units every few samples. Here they glide there without a click.
 
+use nova_core::midi::{ALL_SOUND_OFF, Message};
 use nova_core::native::{Model, Role, Spec};
 use nova_dsp::effect::{Context, Effect, STEP};
+use nova_dsp::instrument::Instrument;
 
 use crate::graph::{Block, Processor};
 
@@ -46,6 +48,14 @@ fn effect(m: Model, v: &[f64], rate: f64) -> Box<dyn Effect> {
     }
 }
 
+fn instrument(m: Model, v: &[f64]) -> Box<dyn Instrument> {
+    match m {
+        Model::Sampler => Box::new(nova_dsp::sampler::Sampler::new(v)),
+        Model::Synth => Box::new(nova_dsp::synth::Synth::new(v)),
+        _ => unreachable!("not an instrument"),
+    }
+}
+
 /// Allocates.
 pub fn build(m: Model, values: &[f64], rate: u32) -> Box<dyn Processor> {
     match m.role() {
@@ -53,7 +63,7 @@ pub fn build(m: Model, values: &[f64], rate: u32) -> Box<dyn Processor> {
             Box::new(Audio::new(m, effect(m, &plain(m, values), f64::from(rate)), values, latency(m, values, rate)))
         }
         Role::Midi => crate::note_effects::build(m, plain(m, values), m.specs()),
-        Role::Instrument => unreachable!("no such device yet"),
+        Role::Instrument => Box::new(Player::new(m, instrument(m, &plain(m, values)), values)),
     }
 }
 
@@ -158,13 +168,7 @@ impl Processor for Audio {
         let n = l.len();
         let mut at = 0;
         while at < n {
-            let cx = Context {
-                rate,
-                side: block.side.map(|s| s.map(|b| &b[at..])),
-                playing: block.transport.playing,
-                position: block.transport.position + at as f64 / rate * block.transport.bpm / 60.0,
-                bpm: block.transport.bpm,
-            };
+            let cx = context(&block, at);
             let len = (STEP - self.phase).min(n - at);
             if self.phase == 0 || at == 0 {
                 self.controls.ask(&block, at);
@@ -196,6 +200,86 @@ impl Processor for Audio {
             at += len;
         }
         block.meter.show(self.effect.shows());
+        block.meter.record(l, r);
+    }
+}
+
+/// Where the block is, `at` samples after its start.
+fn context<'a>(block: &Block<'a>, at: usize) -> Context<'a> {
+    let t = &block.transport;
+    Context {
+        rate: t.rate,
+        side: block.side.map(|s| s.map(|b| &b[at..])),
+        playing: t.playing,
+        position: t.position + at as f64 / t.rate * t.bpm / 60.0,
+        bpm: t.bpm,
+    }
+}
+
+/// Runs an instrument: each note starts at its own sample.
+#[derive(Debug)]
+struct Player {
+    instrument: Box<dyn Instrument>,
+    controls: Controls,
+    phase: usize,
+    duck: f64,
+    ducking: bool,
+}
+
+impl Player {
+    fn new(model: Model, instrument: Box<dyn Instrument>, values: &[f64]) -> Player {
+        Player { instrument, controls: Controls::new(model, values), phase: 0, duck: 1.0, ducking: false }
+    }
+}
+
+impl Processor for Player {
+    fn process(&mut self, [l, r]: [&mut [f32]; 2], block: Block<'_>) {
+        let rate = block.transport.rate;
+        let glide = 1.0 - (-(STEP as f64) / (rate * GLIDE_SECONDS)).exp();
+        let slope = 1.0 / (rate * DUCK_SECONDS);
+        let n = l.len();
+        l.fill(0.0);
+        r.fill(0.0);
+        let sound = block.sound.as_ref();
+        if block.fresh {
+            let quiet = Message::Control { controller: ALL_SOUND_OFF, value: 0 };
+            (0..16).for_each(|c| self.instrument.hear(c, quiet, sound, &context(&block, 0)));
+        }
+        let mut events = block.events.iter().peekable();
+        let mut at = 0;
+        while at < n {
+            let cx = context(&block, at);
+            if self.phase == 0 || at == 0 {
+                self.controls.ask(&block, at);
+            }
+            if self.phase == 0 || !self.controls.started {
+                let instrument = &self.instrument;
+                // Without a note, nothing has to be hidden.
+                let silent = self.duck <= 0.0 || instrument.is_silent();
+                self.ducking = !silent && self.controls.started && self.controls.jumps(|k| instrument.glides(k));
+                if self.controls.step(glide, silent, |k| instrument.glides(k)) {
+                    self.instrument.set(&self.controls.plain, sound);
+                }
+            }
+            while let Some(e) = events.next_if(|e| e.offset <= at) {
+                self.instrument.hear(e.channel, e.message, sound, &cx);
+            }
+            let next = events.peek().map_or(n, |e| e.offset.min(n));
+            let len = (STEP - self.phase).min(next - at);
+            let (a, b) = (&mut l[at..at + len], &mut r[at..at + len]);
+            self.instrument.run([&mut *a, &mut *b], sound, &cx);
+            if self.ducking || self.duck < 1.0 {
+                let step = if self.ducking { -slope } else { slope };
+                for (l, r) in a.iter_mut().zip(b) {
+                    self.duck = (self.duck + step).clamp(0.0, 1.0);
+                    *l *= self.duck as f32;
+                    *r *= self.duck as f32;
+                }
+            }
+            self.phase = (self.phase + len) % STEP;
+            at += len;
+        }
+        block.meter.show(self.instrument.shows());
         block.meter.record(l, r);
     }
 }
@@ -242,6 +326,7 @@ pub(crate) mod tests {
             };
             let block = Block {
                 scale: Default::default(),
+                sound: None,
                 side: s.as_ref().map(|s| [&s[..], &s[..]]),
                 transport,
                 events: &[],
@@ -639,5 +724,269 @@ pub(crate) mod tests {
         // The level opens it: half of eight octaves for a sine at half the level.
         let open = at(&[(FREQ, 250.0), (ENV_AMOUNT, 100.0), (ENV_RELEASE, 1_000.0)], 1_000.0);
         assert!(open > -1.0, "{open}");
+    }
+}
+
+#[cfg(test)]
+mod instrument_tests {
+    use nova_core::native::instruments::{ONE_SHOT, SLICING};
+    use nova_core::native::{Native, sampler, synth};
+    use nova_dsp::instrument::Sound;
+    use nova_dsp::voice::Source;
+
+    use super::tests::click;
+    use super::*;
+    use crate::automation::ParamPoint;
+    use crate::graph::Transport;
+    use crate::live::MidiEvent;
+
+    const RATE: usize = 48_000;
+
+    fn on(key: u8) -> Message {
+        Message::On { key, velocity: 127 }
+    }
+
+    fn off(key: u8) -> Message {
+        Message::Off { key, velocity: 64 }
+    }
+
+    fn native(m: Model, set: &[(usize, f64)]) -> Native {
+        let mut n = Native::new(m);
+        set.iter().for_each(|(k, v)| n.set(*k, *v));
+        n
+    }
+
+    /// Plays messages at their samples; `at` moves parameters.
+    fn play(
+        n: &Native,
+        file: &[f32],
+        slices: &[i64],
+        notes: &[(usize, Message)],
+        frames: usize,
+        at: impl Fn(usize) -> Vec<(usize, f64)>,
+    ) -> [Vec<f32>; 2] {
+        const N: usize = 480;
+        let mut values: Vec<f64> = n.values().collect();
+        at(0).into_iter().for_each(|(k, v)| values[k] = v);
+        let mut p = build(n.model, &values, RATE as u32);
+        let mut out = [Vec::new(), Vec::new()];
+        for from in (0..frames).step_by(N) {
+            let (mut l, mut r) = (vec![0.0; N], vec![0.0; N]);
+            let mut params = Vec::new();
+            for o in (0..N).step_by(STEP) {
+                params.extend(at(from + o).into_iter().map(|(k, value)| ParamPoint { offset: o, id: k as u32, value }));
+            }
+            let events: Vec<MidiEvent> = notes
+                .iter()
+                .filter(|n| (from..from + N).contains(&n.0))
+                .map(|n| MidiEvent { offset: n.0 - from, channel: 0, message: n.1 })
+                .collect();
+            let transport = Transport {
+                playing: true,
+                rate: RATE as f64,
+                sample: from as i64,
+                position: from as f64 / 24_000.0,
+                bar: 0.0,
+                cycle: None,
+                bpm: 120.0,
+                signature: (4, 4),
+            };
+            let source = Source { left: file, right: file };
+            let block = Block {
+                scale: Default::default(),
+                side: None,
+                sound: (!file.is_empty()).then_some(Sound { source, from: 0, to: file.len() as i64, slices }),
+                transport,
+                events: &events,
+                fresh: false,
+                params: &params,
+                aux: &mut [],
+                values: &values,
+                moving: &[],
+                out: &mut Vec::new(),
+                meter: &Default::default(),
+            };
+            p.process([&mut l, &mut r], block);
+            out[0].extend(l);
+            out[1].extend(r);
+        }
+        out
+    }
+
+    fn tone(hz: f64, n: usize) -> Vec<f32> {
+        (0..n).map(|i| (0.5 * (std::f64::consts::TAU * hz * i as f64 / RATE as f64).sin()) as f32).collect()
+    }
+
+    /// Frequency by the rising zero crossings.
+    fn pitch(x: &[f32]) -> f64 {
+        let up: Vec<f64> = (1..x.len())
+            .filter(|i| x[i - 1] < 0.0 && x[*i] >= 0.0)
+            .map(|i| i as f64 - f64::from(x[i]) / f64::from(x[i] - x[i - 1]))
+            .collect();
+        (up.len() - 1) as f64 / (up[up.len() - 1] - up[0]) * RATE as f64
+    }
+
+    fn peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0, |a, x| a.max(x.abs()))
+    }
+
+    const NOTHING: fn(usize) -> Vec<(usize, f64)> = |_| Vec::new();
+
+    #[test]
+    fn a_sampler_plays_the_file_itself_at_its_root() {
+        // Up to the last fade, bit for bit, wherever the note falls.
+        let file = tone(330.0, 9_600);
+        for mode in [0, ONE_SHOT] {
+            let n = native(Model::Sampler, &[(sampler::MODE, mode as f64), (sampler::ATTACK, 0.0)]);
+            let x = &play(&n, &file, &[], &[(1_003, on(60))], 14_400, NOTHING)[0];
+            assert!(x[..1_003].iter().all(|x| *x == 0.0));
+            // The first sample of an envelope is its first step.
+            let worst = (1..9_400).map(|i| (x[1_003 + i] - file[i]).abs()).fold(0.0, f32::max);
+            assert!(worst < 1e-6, "mode {mode}: {worst}");
+            assert!(x[1_003 + 9_600..].iter().all(|x| *x == 0.0));
+        }
+    }
+
+    #[test]
+    fn keys_wheel_and_transposition_change_the_pitch() {
+        let file = tone(440.0, RATE * 2);
+        let n = native(Model::Sampler, &[(sampler::TRANSPOSE, -12.0), (sampler::DETUNE, 20.0)]);
+        let hz = |notes: &[(usize, Message)]| pitch(&play(&n, &file, &[], notes, 24_000, NOTHING)[0][4_800..]);
+        let up = |semitones: f64| 440.0 * ((semitones - 11.8) / 12.0).exp2();
+        for k in [48u8, 60, 67, 84] {
+            let (got, want) = (hz(&[(0, on(k))]), up(f64::from(k) - 60.0));
+            assert!((got / want - 1.0).abs() < 2e-4, "{k}: {got} for {want}");
+        }
+        assert!((hz(&[(0, Message::Bend(16_383)), (0, on(60))]) / up(5.0) - 1.0).abs() < 3e-4);
+    }
+
+    #[test]
+    fn loops_are_seamless_and_moved_without_a_click() {
+        use sampler::*;
+        // 100 whole periods of 480 frames.
+        let file = tone(100.0, 48_000);
+        let n = native(Model::Sampler, &[(LOOP, 1.0), (LOOP_LENGTH, 50.0), (SUSTAIN, 0.0)]);
+        let x = &play(&n, &file, &[], &[(0, on(60))], RATE * 4, NOTHING)[0];
+        let worst = (2_400..x.len()).map(|i| (x[i] - file[i % 480]).abs()).fold(0.0, f32::max);
+        assert!(worst < 1e-3, "{worst}");
+        // A loop that does not fall right clicks, and its fade hides that.
+        let file: Vec<f32> = tone(107.3, 48_000);
+        let bad = [(LOOP, 1.0), (LOOP_LENGTH, 30.0), (SNAP, 0.0)];
+        let hard = play(&native(Model::Sampler, &bad), &file, &[], &[(0, on(60))], RATE * 4, NOTHING);
+        let mut n = native(Model::Sampler, &bad);
+        n.set(LOOP_FADE, 40.0);
+        let soft = play(&n, &file, &[], &[(0, on(60))], RATE * 4, NOTHING);
+        assert!(click(&soft[0], 6_000.0) < -60.0, "{} {}", click(&hard[0], 6_000.0), click(&soft[0], 6_000.0));
+    }
+
+    #[test]
+    fn slices_start_at_c1_and_gates_close() {
+        use sampler::*;
+        // Each slice has its own level.
+        let file: Vec<f32> = (0..4_800).map(|i| (i / 1_200 + 1) as f32 * 0.1).collect();
+        let cuts = [0, 1_200, 2_400, 3_600];
+        let run = |set: &[(usize, f64)], notes: &[(usize, Message)]| {
+            let mut n = native(Model::Sampler, &[(MODE, SLICING as f64)]);
+            set.iter().for_each(|(k, v)| n.set(*k, *v));
+            play(&n, &file, &cuts, notes, 9_600, NOTHING)[0].clone()
+        };
+        let x = run(&[], &[(0, on(38)), (100, off(38)), (4_800, on(35)), (6_000, on(40))]);
+        assert!((x[600] - 0.3).abs() < 1e-6 && x[1_201] == 0.0, "{} {}", x[600], x[1_201]);
+        // Keys without a slice are silent.
+        assert_eq!(peak(&x[4_800..]), 0.0);
+        // Through the next ones, to the end.
+        let x = run(&[(PLAYBACK, 2.0)], &[(0, on(37))]);
+        assert!((x[2_000] - 0.3).abs() < 1e-6 && (x[3_000] - 0.4).abs() < 1e-6 && x[3_601] == 0.0);
+        let x = run(&[(TRIGGER, 1.0), (FADE_OUT, 5.0)], &[(0, on(36)), (400, off(36))]);
+        assert!((x[399] - 0.1).abs() < 1e-6 && (x[520] - 0.05).abs() < 0.001 && x[645] == 0.0);
+        // One at a time, or several.
+        let notes = [(0, on(36)), (300, on(37))];
+        assert!((run(&[], &notes)[800] - 0.2).abs() < 1e-6);
+        assert!((run(&[(PLAYBACK, 1.0)], &notes)[800] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn voices_are_stolen_and_the_pedal_holds() {
+        let flat = vec![0.1f32; RATE];
+        let n = native(Model::Sampler, &[(sampler::VOICES, 1.0), (sampler::RELEASE, 1.0)]);
+        let x = &play(&n, &flat, &[], &[(0, on(60)), (0, on(60)), (4_800, on(60))], 9_600, NOTHING)[0];
+        assert!((x[4_000] - 0.2).abs() < 1e-5 && (x[9_000] - 0.2).abs() < 1e-5, "{} {}", x[4_000], x[9_000]);
+        let pedal = |value| Message::Control { controller: 64, value };
+        let notes = [(0, pedal(127)), (0, on(60)), (1_000, off(60)), (4_800, pedal(0))];
+        let x = &play(&n, &flat, &[], &notes, 9_600, NOTHING)[0];
+        assert!((x[4_700] - 0.1).abs() < 1e-5 && x[5_000] == 0.0);
+    }
+
+    #[test]
+    fn a_synth_is_in_tune_and_moves_what_it_is_told_to() {
+        use synth::*;
+        let alone: &[(usize, f64)] = &[(OSC2_ON, 0.0), (DRIFT, 0.0), (OSC1_KIND, 0.0)];
+        let make = |more: &[(usize, f64)]| native(Model::Synth, &[alone, more].concat());
+        let run = |n: &Native, notes: &[(usize, Message)]| play(n, &[], &[], notes, 48_000, NOTHING);
+        for k in [33u8, 69, 93] {
+            let got = pitch(&run(&make(&[]), &[(0, on(k))])[0][9_600..]);
+            let want = 440.0 * ((f64::from(k) - 69.0) / 12.0).exp2();
+            assert!((got / want - 1.0).abs() < 1e-4, "{k}: {got} for {want}");
+        }
+        // The first envelope opens the low-pass, or not.
+        let dark = [(OSC1_KIND, 4.0), (FREQ, 100.0), (SLOPE, 1.0)];
+        let closed = peak(&run(&make(&dark), &[(0, on(81))])[0][9_600..]);
+        let open = [&dark[..], &[(FREQ_SOURCE1, 0.0), (FREQ_AMOUNT1, 100.0)]].concat();
+        let open = peak(&run(&make(&open), &[(0, on(81))])[0][9_600..]);
+        assert!(closed < 0.01 && open > 0.2, "{closed} {open}");
+        // One voice, tied: the pitch slides without a new attack.
+        let mono = make(&[(VOICE_MODE, 1.0), (LEGATO, 1.0), (GLIDE, 100.0)]);
+        let x = &run(&mono, &[(0, on(57)), (14_400, on(69)), (28_800, off(69))])[0];
+        let near = |a: usize, b: usize, hz: f64| (pitch(&x[a..b]) / hz - 1.0).abs() < 2e-3;
+        assert!(near(9_600, 14_400, 220.0) && near(21_600, 28_800, 440.0) && near(38_400, 48_000, 220.0));
+        // The wheel, by a free route.
+        let wheel = |v| [(0, Message::Control { controller: 1, value: v }), (0, on(69))];
+        let quiet = make(&[(SOURCE1, 5.0), (TARGET1, 11.0), (AMOUNT1, -100.0)]);
+        assert!(peak(&run(&quiet, &wheel(127))[0][9_600..]) < 1e-3 && peak(&run(&quiet, &wheel(0))[0]) > 0.2);
+        // Two sides.
+        let [l, r] = run(&make(&[(VOICE_MODE, 2.0), (SPREAD, 100.0), (DRIFT, 50.0)]), &[(0, on(69))]);
+        assert!(l.iter().zip(&r).any(|(l, r)| (l - r).abs() > 0.1));
+    }
+
+    #[test]
+    fn no_control_of_an_instrument_clicks() {
+        let file = tone(100.0, RATE);
+        let mut bad = Vec::new();
+        let setups: [(Model, &[(usize, f64)]); 4] = [
+            (Model::Sampler, &[(sampler::LOOP, 1.0), (sampler::LFO, 1.0), (sampler::FILTER, 1.0)]),
+            (
+                Model::Sampler,
+                &[
+                    (sampler::LOOP, 1.0),
+                    (sampler::LFO, 1.0),
+                    (sampler::LFO_VOLUME, 50.0),
+                    (sampler::LFO_PITCH, 2.0),
+                    (sampler::LFO_PAN, 50.0),
+                    (sampler::FILTER, 1.0),
+                    (sampler::FREQ, 500.0),
+                ],
+            ),
+            (Model::Synth, &[(synth::OSC1_KIND, 0.0), (synth::OSC2_KIND, 0.0)]),
+            (
+                Model::Synth,
+                &[(synth::OSC1_KIND, 0.0), (synth::OSC2_KIND, 0.0), (synth::FREQ, 600.0), (synth::FREQ_AMOUNT2, 10.0)],
+            ),
+        ];
+        for (m, set) in setups {
+            // Noise is made of clicks.
+            let noise = |k: usize| m == Model::Synth && k == synth::NOISE_ON;
+            for (k, spec) in m.specs().iter().enumerate().filter(|s| !s.1.fixed && !noise(s.0)) {
+                let n = native(m, set);
+                let notes = [(0, on(48))];
+                let sweep = |i: usize| vec![(k, ((i % 24_000) as f64 / 12_000.0).min(1.0))];
+                let moved = click(&play(&n, &file, &[], &notes, 72_000, sweep)[0], 9_000.0);
+                let ends = [0.0, 0.25, 0.5, 0.75, 1.0]
+                    .map(|v| click(&play(&n, &file, &[], &notes, 72_000, |_| vec![(k, v)])[0], 9_000.0));
+                if moved > ends.into_iter().fold(-50.0, f64::max) + 1.0 {
+                    bad.push(format!("{} {}: {moved:.1} dB, still {ends:.1?}", m.name(), spec.name));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

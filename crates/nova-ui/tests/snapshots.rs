@@ -1159,6 +1159,97 @@ fn native_midi_effects() {
     }
 }
 
+/// A MIDI track with an instrument.
+fn instrument_harness(model: nova_core::native::Model) -> (Harness<'static, Nova>, nova_core::arrangement::DeviceId) {
+    let mut h = native_harness(1.0, &[]);
+    h.set_size(egui::vec2(1_600.0, 760.0));
+    let n = h.state_mut();
+    let mut track = None;
+    n.history.edit("setup", |p| {
+        track = Some(nova_core::edit::add_track(p, nova_core::arrangement::TrackKind::Midi, Some(0)))
+    });
+    n.arrange.selection = nova_ui::arrange::Selection::Tracks(track.into_iter().collect());
+    nova_ui::device_view::add_native(n, model);
+    h.run_steps(3);
+    let id = h.state().project().tracks[0].chain[0].id;
+    (h, id)
+}
+
+#[test]
+fn instruments_have_their_cards() {
+    use nova_core::native::{Model, sampler, synth};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, id) = instrument_harness(Model::Synth);
+    results.add(h.try_snapshot("synth_osc"));
+    click_on(&mut h, "Mod page");
+    let n = h.state_mut();
+    let place = |k: usize, v: f64| (k as u32, Model::Synth.specs()[k].place(v));
+    nova_ui::device_view::set_parameters(n, id, &[place(synth::TARGET1, 6.0), place(synth::OSC1_KIND, 2.0)]);
+    h.run_steps(2);
+    results.add(h.try_snapshot("synth_mod"));
+    for page in ["Filter", "Env", "Global"] {
+        click_on(&mut h, &format!("{page} page"));
+        results.add(h.try_snapshot(format!("synth_{}", page.to_lowercase())));
+    }
+    assert_named(&h);
+
+    let (mut h, id) = instrument_harness(Model::Sampler);
+    results.add(h.try_snapshot("sampler_empty"));
+    let file = test_files()[0].clone();
+    nova_ui::sampler_view::load(h.state_mut(), id, &file).unwrap();
+    let n = h.state_mut();
+    n.media.sync(n.history.project(), 48_000);
+    n.media.wait();
+    let place = |k: usize, v: f64| (k as u32, Model::Sampler.specs()[k].place(v));
+    nova_ui::device_view::set_parameters(
+        n,
+        id,
+        &[place(sampler::LOOP, 1.0), place(sampler::LOOP_LENGTH, 40.0), place(sampler::LOOP_FADE, 30.0)],
+    );
+    h.run_steps(3);
+    results.add(h.try_snapshot("sampler_classic"));
+    let sample = |h: &Harness<'static, Nova>| {
+        let d = nova_core::edit::find_device(h.state().project(), id).unwrap().1.native().unwrap().clone();
+        (d.sample.clone().unwrap(), d)
+    };
+    // The end, by its line.
+    let r = h.get_by_label("Sample").rect();
+    let from = egui::pos2(r.right() - 2.0, r.center().y);
+    drag_from(&mut h, from, egui::pos2(r.center().x, r.center().y));
+    let length = sampler::LENGTH as u32;
+    let v = sample(&h).1.value(length).unwrap();
+    assert!((v - 0.5).abs() < 0.02, "{v}");
+    assert_eq!(h.state().history.undo_label(), Some("Change Sample"));
+    // Slices: found, then one by hand.
+    click_on(&mut h, "Slicing Mode");
+    let place = |k: usize, v: f64| (k as u32, Model::Sampler.specs()[k].place(v));
+    nova_ui::device_view::set_parameters(h.state_mut(), id, &[place(sampler::SLICE_BY, 2.0)]);
+    h.run_steps(30);
+    let at = egui::pos2(r.left() + r.width() * 0.3, r.center().y);
+    double_click(&mut h, at);
+    assert_eq!(sample(&h).0.cuts.len(), 1);
+    results.add(h.try_snapshot("sampler_slicing"));
+    assert_named(&h);
+    for page in ["Amp", "LFO"] {
+        click_on(&mut h, &format!("{page} page"));
+        results.add(h.try_snapshot(format!("sampler_{}", page.to_lowercase())));
+    }
+}
+
+/// Press, move, release.
+fn drag_from(h: &mut Harness<'static, Nova>, from: egui::Pos2, to: egui::Pos2) {
+    h.hover_at(from);
+    h.run_steps(1);
+    h.drag_at(from);
+    h.run_steps(1);
+    h.hover_at(from + (to - from) / 2.0);
+    h.run_steps(1);
+    h.hover_at(to);
+    h.run_steps(1);
+    h.drop_at(to);
+    h.run_steps(2);
+}
+
 /// An audio rack of two chains: a delay and an equalizer, then a filter.
 fn rack_harness() -> (Harness<'static, Nova>, nova_core::arrangement::DeviceId) {
     use nova_core::native::Model;

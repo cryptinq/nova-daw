@@ -11,16 +11,9 @@ use crate::lfo::{Clock, wave};
 const LFO_OCTAVES: f64 = 4.0;
 const ENV_OCTAVES: f64 = 8.0;
 
-/// Resonances of both stages.
-fn resonances(v: &[f64]) -> [f64; 2] {
-    let more = 24f64.powf(v[RES] / 100.0);
-    if v[SLOPE] > 0.5 { [0.541_2, 1.306_6 * more] } else { [0.5f64.sqrt() * more, 1.0] }
-}
-
-/// The filter at a frequency, one stage or two.
-pub fn shapes(v: &[f64], freq: f64, morph: f64, rate: f64) -> ([Shape; 2], usize) {
-    let n = if v[SLOPE] > 0.5 { 2 } else { 1 };
-    let make = |q: f64| match v[KIND] as usize {
+/// One stage of a kind: low, high, band, notch, or what lies between them (`morph`, in percent).
+pub fn shape(kind: usize, freq: f64, q: f64, morph: f64, rate: f64) -> Shape {
+    match kind {
         0 => Shape::low_pass(freq, q, rate),
         1 => Shape::high_pass(freq, q, rate),
         2 => Shape::band_pass(freq, q, rate),
@@ -33,8 +26,20 @@ pub fn shapes(v: &[f64], freq: f64, morph: f64, rate: f64) -> ([Shape; 2], usize
             let (a, b, t) = (all[k](freq, q, rate), all[k + 1](freq, q, rate), at - k as f64);
             Shape { m: [0, 1, 2].map(|i| a.m[i] + (b.m[i] - a.m[i]) * t), ..a }
         }
-    };
-    let q = resonances(v);
+    }
+}
+
+/// Resonances of both stages, from one in percent.
+pub fn resonances(res: f64, two: bool) -> [f64; 2] {
+    let more = 24f64.powf(res / 100.0);
+    if two { [0.541_2, 1.306_6 * more] } else { [0.5f64.sqrt() * more, 1.0] }
+}
+
+/// The filter at a frequency, one stage or two.
+pub fn shapes(v: &[f64], freq: f64, morph: f64, rate: f64) -> ([Shape; 2], usize) {
+    let n = if v[SLOPE] > 0.5 { 2 } else { 1 };
+    let make = |q: f64| shape(v[KIND] as usize, freq, q, morph, rate);
+    let q = resonances(v[RES], v[SLOPE] > 0.5);
     ([make(q[0]), make(q[1])], n)
 }
 

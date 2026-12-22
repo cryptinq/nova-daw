@@ -604,6 +604,31 @@ fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: S
     Ok(())
 }
 
+/// Writes a part of a file, in its own frames, to a new one.
+pub fn write_part(
+    nova: &Nova,
+    asset: nova_core::arrangement::AssetId,
+    (from, to): (i64, i64),
+    kind: SampleEdit,
+    name: &str,
+) -> Result<(Asset, AudioData), String> {
+    let src = source_audio(nova, asset)?;
+    let clamp = |f: i64| f.clamp(0, src.frames as i64) as usize;
+    let (a, b) = (clamp(from), clamp(to));
+    let (folder, suffix) = match kind {
+        SampleEdit::Reverse => ("Reverse", " R"),
+        SampleEdit::Crop => ("Crop", ""),
+    };
+    let channel = |ch: &Vec<f32>| match kind {
+        SampleEdit::Reverse => ch[a..b].iter().rev().copied().collect(),
+        SampleEdit::Crop => ch[a..b].to_vec(),
+    };
+    let new = AudioData { rate: src.rate, frames: b - a, channels: src.channels.iter().map(channel).collect() };
+    let path = unique_path(&processed_dir(nova, folder), &format!("{name}{suffix}"));
+    nova_io::decode::write_wav(&path, &new)?;
+    Ok((asset_for(&path, &new), new))
+}
+
 /// Plays another file in these clips.
 pub fn replace_file(nova: &mut Nova, ids: &[PlacementId], path: &Path) -> Result<(), String> {
     let asset = crate::media::probe_asset(path)?;

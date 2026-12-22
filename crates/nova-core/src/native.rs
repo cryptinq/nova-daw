@@ -25,7 +25,10 @@ macro_rules! ids {
 }
 
 mod effects;
+pub mod instruments;
 pub mod notes;
+
+pub use instruments::{Sample, sampler, synth};
 
 pub use effects::{DIVISIONS, QUARTERS, WAVES, compressor, delay, eq, filter, limiter, reverb, saturator, utility};
 
@@ -56,6 +59,8 @@ pub enum Model {
     Random,
     Scale,
     Velocity,
+    Sampler,
+    Synth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +192,8 @@ impl Spec {
 
     pub fn text(&self, v: f64) -> String {
         let x = self.plain(v);
+        // Never "-0".
+        let whole = x.round() + 0.0;
         // As many figures as can be told apart.
         let short = |x: f64| match x.abs() {
             a if a >= 99.95 => format!("{x:.0}"),
@@ -202,19 +209,19 @@ impl Spec {
             (_, Unit::Hz) => format!("{} Hz", short(x)),
             (_, Unit::Ms) if x >= 999.5 => format!("{} s", short(x / 1000.0)),
             (_, Unit::Ms) => format!("{} ms", short(x)),
-            (_, Unit::Percent) => format!("{x:.0} %"),
+            (_, Unit::Percent) => format!("{whole:.0} %"),
             // A width has no sign.
-            (Scale::Whole { min, .. }, Unit::Semitones) if min >= 0.0 || x == 0.0 => format!("{x:.0} st"),
-            (_, Unit::Semitones) => format!("{x:+.0} st"),
-            (_, Unit::Cents) => format!("{x:+.0} ct"),
-            (_, Unit::Degrees) => format!("{x:.0}°"),
+            (Scale::Whole { min, .. }, Unit::Semitones) if min >= 0.0 || whole == 0.0 => format!("{whole:.0} st"),
+            (_, Unit::Semitones) => format!("{whole:+.0} st"),
+            (_, Unit::Cents) => format!("{whole:+.0} ct"),
+            (_, Unit::Degrees) => format!("{whole:.0}°"),
             (_, Unit::Ratio) if x.is_infinite() => "inf : 1".to_owned(),
             (_, Unit::Ratio) => format!("{} : 1", short(x)),
             (_, Unit::Octaves) => format!("{} oct", short(x)),
             (_, Unit::Pan) if x.abs() < 0.5 => "C".to_owned(),
             (_, Unit::Pan) => format!("{:.0}{}", x.abs(), if x < 0.0 { "L" } else { "R" }),
             (_, Unit::Key) => crate::midi::key_name(x as u8),
-            (Scale::Whole { .. }, Unit::None) => format!("{x:.0}"),
+            (Scale::Whole { .. }, Unit::None) => format!("{whole:.0}"),
             (_, Unit::None) => short(x),
         }
     }
@@ -277,7 +284,9 @@ const fn choice(name: &'static str, all: &'static [&'static str], default: usize
 }
 
 impl Model {
-    pub const ALL: [Model; 15] = [
+    pub const ALL: [Model; 17] = [
+        Model::Sampler,
+        Model::Synth,
         Model::Arpeggiator,
         Model::Chord,
         Model::NoteLength,
@@ -312,6 +321,8 @@ impl Model {
             Model::Random => "Random",
             Model::Scale => "Scale",
             Model::Velocity => "Velocity",
+            Model::Sampler => "Sampler",
+            Model::Synth => "Synth",
         }
     }
 
@@ -324,6 +335,7 @@ impl Model {
             | Model::Random
             | Model::Scale
             | Model::Velocity => Role::Midi,
+            Model::Sampler | Model::Synth => Role::Instrument,
             _ => Role::Audio,
         }
     }
@@ -350,6 +362,8 @@ impl Model {
             Model::Random => notes::RANDOM,
             Model::Scale => notes::SCALE,
             Model::Velocity => notes::VELOCITY,
+            Model::Sampler => instruments::SAMPLER,
+            Model::Synth => instruments::SYNTH,
         }
     }
 
@@ -370,11 +384,14 @@ pub struct Native {
     pub other: Option<Settings>,
     #[serde(default)]
     pub on_b: bool,
+    /// What a sampler plays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<Sample>,
 }
 
 impl Native {
     pub fn new(model: Model) -> Native {
-        Native { model, now: Settings::default(), other: None, on_b: false }
+        Native { model, now: Settings::default(), other: None, on_b: false, sample: None }
     }
 
     /// Place of a parameter. `None`: there is none.

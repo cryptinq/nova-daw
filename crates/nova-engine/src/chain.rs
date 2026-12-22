@@ -11,10 +11,11 @@ use nova_core::arrangement::{Device, DeviceId, DeviceKind, Probe, Track};
 use nova_core::automation::ParamId;
 use nova_core::midi::{ALL_SOUND_OFF, Message, SUSTAIN};
 use nova_core::mixer::{EdgeKind, MAX_VOLUME_DB, MIN_DB, Pan, db_gain, level_at};
-use nova_core::native::{Model, Role};
+use nova_core::native::{Model, Native, Role};
 use nova_core::plugin::PluginId;
 use nova_core::rack::{self, Chain, Rack, RackKind, SELECTOR, Zone, items};
 
+use crate::audio_data::AudioData;
 use crate::automation::{Curves, Moving, POINTS_PER_CHUNK, ParamPoint, STEP, follow};
 use crate::graph::{
     Block, CHUNK, DelayLine, EdgePlan, EdgeState, GraphPlan, GraphState, Hosted, HostedDevices, NodeMeter, NodePlan,
@@ -23,6 +24,8 @@ use crate::graph::{
 use crate::live::{HeldKeys, MAX_EVENTS, MidiEvent, SPARE, insert};
 use crate::notes::NoteDelay;
 use crate::plan::RenderPlan;
+use nova_dsp::instrument::Sound;
+use nova_dsp::voice::Source;
 
 /// Notes a device in a rack can get in one block, and room for the ends of those that sound.
 const NESTED_EVENTS: usize = 768;
@@ -45,6 +48,28 @@ pub enum Maker {
     Plugin(PluginId),
     Native(Model),
     Rack(RackKind),
+}
+
+/// What a sampler plays, in frames at the rate of the plan.
+#[derive(Debug, Clone)]
+pub struct SamplePlan {
+    pub data: Arc<AudioData>,
+    pub from: i64,
+    pub to: i64,
+    pub slices: Vec<i64>,
+}
+
+impl PartialEq for SamplePlan {
+    fn eq(&self, o: &SamplePlan) -> bool {
+        Arc::ptr_eq(&self.data, &o.data) && (self.from, self.to, &self.slices) == (o.from, o.to, &o.slices)
+    }
+}
+
+impl SamplePlan {
+    pub(crate) fn sound(&self) -> Sound<'_> {
+        let source = Source { left: self.data.channel(0), right: self.data.channel(1) };
+        Sound { source, from: self.from, to: self.to, slices: &self.slices }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +101,7 @@ pub struct DevicePlan {
     /// It is in a rack.
     pub nested: bool,
     pub rack: Option<RackPlan>,
+    pub sample: Option<SamplePlan>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +147,10 @@ impl DevicePlan {
             && self.maker == o.maker
             && self.latency == o.latency
             && self.rate == o.rate
+            && match (&self.sample, &o.sample) {
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.data, &b.data),
+                (a, b) => a.is_none() && b.is_none(),
+            }
             || self.id == o.id && self.hosted.is_some() && self.hosted == o.hosted
     }
 
@@ -162,6 +192,7 @@ pub(crate) struct Compiler<'a> {
     pub t: &'a Track,
     pub curves: &'a Curves,
     pub hosted: &'a HostedDevices,
+    pub sounds: &'a dyn Fn(&Native, &[f64]) -> Option<SamplePlan>,
     pub compensation: bool,
     pub rate: u32,
     /// When everything that enters the device at this place in the document has arrived, given
@@ -201,6 +232,7 @@ impl Compiler<'_> {
                 (None, Maker::Native(m)) => crate::native::latency(*m, &values, self.rate),
                 _ => 0,
             };
+            let sample = d.native().and_then(|n| (self.sounds)(n, &values));
             let params = self.curves.ids().filter_map(|id| match id {
                 ParamId::Device(of, k) if of == d.id => Some((k, self.curves.get(self.t, id)?)),
                 _ => None,
@@ -223,6 +255,7 @@ impl Compiler<'_> {
                 upstream,
                 nested,
                 rack: None,
+                sample,
             });
             at = ready + if self.compensation { latency as i64 } else { 0 };
             if let Some(r) = d.rack() {
@@ -702,6 +735,7 @@ impl Pass<'_> {
                     scale: self.np.notes.scale(self.chunk.behind(0, dp.at)).unwrap_or(self.render.scale),
                     transport: self.render.transport(self.chunk, if audio { dp.at } else { 0 }),
                     events,
+                    sound: dp.sample.as_ref().map(SamplePlan::sound),
                     fresh: std::mem::take(&mut d.fresh),
                     aux: &mut d.aux,
                     out,
@@ -1113,6 +1147,7 @@ mod tests {
                 let block = Block {
                     scale: Default::default(),
                     side: None,
+                    sound: None,
                     transport,
                     events: &[],
                     fresh: false,

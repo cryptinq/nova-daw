@@ -7,10 +7,13 @@ use std::sync::{Arc, LazyLock};
 use nova_core::arrangement::{AssetId, EDGE_FADE_SECONDS, Placement, Track, TrackId};
 use nova_core::automation::{Envelope, ParamId};
 use nova_core::clip_envelope::{self, ClipParam, Written};
+use nova_core::native::instruments::SLICING;
+use nova_core::native::{Native, sampler};
 use nova_core::project::{ClickDivision, Project};
 
 use crate::audio_data::AudioData;
 use crate::automation::{Curve, Curves};
+use crate::chain::SamplePlan;
 use crate::clip::Place;
 use crate::graph::{CHUNK, Chunk, GraphPlan, GraphState, HostedDevices, Segment, TrackEvents, Transport};
 use crate::notes::NotePlan;
@@ -109,6 +112,8 @@ static SINC: LazyLock<nova_dsp::sinc::Sinc> = LazyLock::new(nova_dsp::sinc::Sinc
 /// Builds the tables the audio threads read.
 pub fn warm_up() {
     LazyLock::force(&SINC);
+    nova_dsp::kernel::prepare();
+    nova_dsp::blep::prepare();
 }
 
 /// Adds the clips (sorted; neighbours may overlap) heard during `segments`, `share` being the
@@ -227,6 +232,23 @@ fn click_wave(rate: u32, freq: f64, gain: f64) -> Vec<f32> {
             (gain * (-t / tau).exp() * (std::f64::consts::TAU * freq * t / rate as f64).cos() * fade) as f32
         })
         .collect()
+}
+
+/// The sound of a sampler; `None` while its file is not there.
+pub(crate) fn sample_plan(p: &Project, lib: &Library, rate: u32, n: &Native, values: &[f64]) -> Option<SamplePlan> {
+    let s = n.sample.as_ref()?;
+    let (data, file) = (lib.files.get(&s.asset)?.clone(), p.assets.get(&s.asset)?);
+    let k = f64::from(rate) / f64::from(file.rate.max(1));
+    let at = |frame: i64| if file.rate == rate { frame } else { (frame as f64 * k).round() as i64 };
+    let v: Vec<f64> = n.model.specs().iter().zip(values).map(|(s, v)| s.plain(*v)).collect();
+    let slices = if v[sampler::MODE] as usize == SLICING {
+        let found = lib.analysis.get(&s.asset).map(|a| &**a);
+        nova_dsp::sampler::slices(&v, s, file, found, p.tempo.bpm_at(Ticks::ZERO)).into_iter().map(at).collect()
+    } else {
+        Vec::new()
+    };
+    let to = at(s.to).min(data.frames as i64);
+    Some(SamplePlan { from: at(s.from).clamp(0, to), to, slices, data })
 }
 
 fn clip_event(
@@ -488,9 +510,8 @@ impl RenderPlan {
             punch.0.map_or(i64::MIN, |t| tempo.sample_at(t, rate)),
             punch.1.map_or(i64::MAX, |t| tempo.sample_at(t, rate)),
         );
-        let graph = GraphPlan::compile(project, rate, opts, &library.hosted, &library.ports, |t| {
-            cache.events(project, t, &tempo, rate, library, opts)
-        });
+        let graph =
+            GraphPlan::compile(project, rate, opts, library, |t| cache.events(project, t, &tempo, rate, library, opts));
         let meter = project.meter.clone();
         RenderPlan {
             rate,

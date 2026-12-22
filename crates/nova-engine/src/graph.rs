@@ -15,7 +15,7 @@ use nova_core::automation::ParamId;
 use nova_core::clip_envelope::ClipParam;
 use nova_core::midi::Message;
 use nova_core::mixer::{self, EdgeKind, Input, MidiSource, MidiTarget, Monitor, Output, Tap, db_gain};
-use nova_core::native::Role;
+use nova_core::native::{Native, Role};
 use nova_core::project::Project;
 
 use nova_dsp::stretch::Stretchers;
@@ -25,7 +25,7 @@ use crate::automation::{Curve, Curves, MixerMoves, Moving, ParamPoint, STEP, sen
 use crate::chain::{self, DevicePlan, DeviceState};
 use crate::live::{HeldKeys, LiveEvent, MAX_EVENTS, MidiEvent, SPARE, Source, insert, is_panic};
 use crate::notes::{NoteDelay, NotePlan, NotePlayer};
-use crate::plan::{ClipEvent, RenderOptions, RenderPlan, prepare_events, render_events};
+use crate::plan::{ClipEvent, Library, RenderOptions, RenderPlan, prepare_events, render_events};
 
 /// Largest number of frames the graph processes at once.
 pub const CHUNK: usize = 512;
@@ -237,15 +237,16 @@ impl GraphPlan {
         self.index.binary_search_by_key(&id, |(t, _)| *t).ok().map(|i| self.index[i].1)
     }
 
-    /// `events`: the clips of each track. `ports`: the names behind the port numbers.
+    /// `events`: the clips of each track. `library`: files, plug-ins and ports.
     pub fn compile(
         p: &Project,
         rate: u32,
         opts: RenderOptions,
-        hosted: &HostedDevices,
-        ports: &[String],
+        library: &Library,
         events: impl FnMut(&nova_core::arrangement::Track) -> TrackEvents,
     ) -> GraphPlan {
+        let (hosted, ports) = (&library.hosted, &library.ports);
+        let sounds = |n: &Native, v: &[f64]| crate::plan::sample_plan(p, library, rate, n, v);
         let tracks: Vec<_> = p.all_tracks().collect();
         let mut index: Vec<(TrackId, usize)> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         index.sort_unstable();
@@ -311,6 +312,7 @@ impl GraphPlan {
                 t,
                 curves,
                 hosted,
+                sounds: &sounds,
                 compensation: on,
                 rate,
                 ready: &ready,
@@ -593,6 +595,8 @@ pub struct Transport {
 pub struct Block<'a> {
     /// The side-chain, `None` when the device has no source.
     pub side: Option<[&'a [f32]; 2]>,
+    /// What a sampler plays.
+    pub sound: Option<nova_dsp::instrument::Sound<'a>>,
     pub transport: Transport,
     /// Scale of the clip that plays, or else of the set.
     pub scale: nova_core::scale::Scale,

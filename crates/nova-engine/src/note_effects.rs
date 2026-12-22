@@ -948,6 +948,7 @@ mod tests {
             let (mut l, mut r) = (vec![0.0; len], vec![0.0; len]);
             let block = Block {
                 side: None,
+                sound: None,
                 transport,
                 scale: C_MAJOR,
                 events: &events,

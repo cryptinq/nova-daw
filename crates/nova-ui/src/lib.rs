@@ -27,6 +27,7 @@ pub mod plugins;
 pub mod rack_view;
 pub mod record;
 pub mod sample_editor;
+pub mod sampler_view;
 pub mod settings;
 pub mod strings;
 pub mod strip;
