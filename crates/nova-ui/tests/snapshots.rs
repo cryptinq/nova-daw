@@ -1623,7 +1623,8 @@ fn drawing_makes_steps_and_commands_act_on_lanes() {
     n.automation.add_lane(t, ParamId::Pan);
     n.arrange.grid = nova_ui::grid::Grid { adaptive: false, level: 5, ..Default::default() };
     h.run_steps(2);
-    assert_eq!(h.state().automation.rows[1].param, ParamId::Pan);
+    let of = h.state().automation.rows[1].of;
+    assert!(matches!(of, nova_ui::automation_lane::Of::Track(_, ParamId::Pan)));
     h.key_press(egui::Key::B);
     h.run_steps(2);
     let (a, b) = (on_lane(&h, 1, 1.5, 0.9), on_lane(&h, 1, 2.5, 0.9));
@@ -1802,4 +1803,113 @@ fn the_menu_of_an_envelope_types_values_and_inserts_shapes() {
     let v = h.state().project().tracks[0].automation[&ParamId::Volume].points[1].value;
     let n = h.state();
     assert_eq!(nova_ui::automation::text(n, n.project(), ParamId::Volume, v), "-12.0 dB");
+}
+
+/// On screen: a time and a value on the envelope of the Clip View.
+fn on_clip(h: &Harness<'static, Nova>, quarters: f64, value: f64) -> egui::Pos2 {
+    use nova_ui::automation_lane::Of;
+    let n = h.state();
+    let r = *n.automation.rows.iter().rev().find(|r| matches!(r.of, Of::Clip(..))).unwrap();
+    let Of::Clip(id, _) = r.of else { unreachable!() };
+    let ax = nova_ui::clip_envelope::axis(n, r.rect, id);
+    egui::pos2(ax.x_of(Ticks::from_quarters(quarters)), r.y(value))
+}
+
+#[test]
+fn midi_clips_have_envelopes_for_controllers() {
+    use nova_core::clip_envelope::ClipParam;
+    let mut h = midi_harness(1.0);
+    h.get_by_label("Show Envelopes").click();
+    h.run_steps(3);
+    let of = |h: &Harness<'static, Nova>, id: ClipParam| -> Vec<(f64, f64)> {
+        let c = &h.state().project().tracks[1].clips[0].clip;
+        let round = |v: f64| (v * 100.0).round() / 100.0;
+        c.envelopes
+            .get(id)
+            .map_or(vec![], |e| e.envelope.points.iter().map(|p| (round(p.at.as_quarters()), round(p.value))).collect())
+    };
+    // Nothing yet: a dashed line at the centre of the bend.
+    let at = on_clip(&h, 1.0, 0.9);
+    // Long after the click on the tab, or this would be a triple click.
+    h.run_steps(30);
+    double_click(&mut h, at);
+    h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 0.3);
+    h.run_steps(10);
+    let bend = of(&h, ClipParam::Bend);
+    assert_eq!((bend[0], bend[1].0), ((0.0, 0.5), 1.0), "{bend:?}");
+    assert!((bend[1].1 - 0.9).abs() < 0.02);
+    let (a, b) = (on_clip(&h, 1.0, bend[1].1), on_clip(&h, 2.0, 0.2));
+    drag(&mut h, a, b);
+    let bend = of(&h, ClipParam::Bend);
+    assert!(bend[1].0 == 2.0 && (bend[1].1 - 0.2).abs() < 0.02, "{bend:?}");
+    // The modulation wheel, chosen in the menu, drawn in steps.
+    h.get_by_label("Control of the envelope").click();
+    h.run_steps(3);
+    h.get_by_label("1 Modulation").click();
+    h.run_steps(3);
+    h.state_mut().notes.draw = true;
+    let (a, b) = (on_clip(&h, 0.1, 0.1), on_clip(&h, 1.9, 0.8));
+    drag(&mut h, a, b);
+    h.state_mut().notes.draw = false;
+    h.run_steps(2);
+    assert!(of(&h, ClipParam::Control(1)).len() > 6);
+    // Unlinked, with a loop of half a bar: the brace on screen is the one of the envelope.
+    h.get_by_label("Unlink envelope from clip").click();
+    h.run_steps(3);
+    let window = |h: &Harness<'static, Nova>| {
+        let c = &h.state().project().tracks[1].clips[0].clip;
+        (c.envelopes.get(ClipParam::Control(1)).unwrap().window, c.midi().unwrap().window)
+    };
+    let (own, clip) = window(&h);
+    assert_eq!(own, Some(clip));
+    let brace = |h: &Harness<'static, Nova>, q: i64| {
+        let n = &h.state().notes;
+        egui::pos2(n.x_of(Ticks::quarters(q)) - 1.0, n.area.top() - 3.0 * nova_ui::theme::GRID)
+    };
+    let (a, b) = (brace(&h, 4), brace(&h, 2));
+    drag(&mut h, a, b);
+    let (own, now) = window(&h);
+    assert_eq!((own.unwrap().brace.len, now), (Ticks::quarters(2), clip));
+    let at = on_clip(&h, 1.0, 0.5);
+    h.hover_at(at);
+    h.run_steps(2);
+    h.snapshot("clip_envelopes_midi_x1");
+    // Selected and cleared with the keyboard.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert!(of(&h, ClipParam::Control(1)).is_empty() && !of(&h, ClipParam::Bend).is_empty());
+    let notes = h.state().project().tracks[1].clips[0].clip.midi().unwrap().notes.len();
+    assert_eq!(notes, 6);
+}
+
+#[test]
+fn audio_clips_have_envelopes_over_their_wave() {
+    use nova_core::clip_envelope::ClipParam;
+    let mut h = arrangement_harness(1.0);
+    let c = h.state().project().tracks[0].clips[0].id;
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Clips(vec![c]);
+    h.state_mut().clip_view.open = true;
+    h.set_size(egui::vec2(1280.0, 720.0));
+    h.run_steps(3);
+    h.get_by_label("Show Envelopes").click();
+    h.run_steps(3);
+    // The line at 100 % goes down, whole.
+    let (a, b) = (on_clip(&h, 2.0, 1.0), on_clip(&h, 2.0, 0.6));
+    drag(&mut h, a, b);
+    let points = |h: &Harness<'static, Nova>| -> Vec<(f64, f64)> {
+        let c = &h.state().project().tracks[0].clips[0].clip;
+        let e = c.envelopes.get(ClipParam::Gain).map(|e| e.envelope.clone()).unwrap_or_default();
+        e.points.iter().map(|p| (p.at.as_quarters(), p.value)).collect()
+    };
+    let p = points(&h);
+    assert!(p.len() == 1 && (p[0].1 - 0.6).abs() < 0.02, "{p:?}");
+    let at = on_clip(&h, 4.0, p[0].1);
+    click(&mut h, at);
+    let (a, b) = (on_clip(&h, 4.0, p[0].1), on_clip(&h, 6.0, 0.1));
+    drag(&mut h, a, b);
+    let p = points(&h);
+    assert!(p.len() == 2 && p[1].0 == 6.0, "{p:?}");
+    h.snapshot("clip_envelopes_audio_x1");
 }

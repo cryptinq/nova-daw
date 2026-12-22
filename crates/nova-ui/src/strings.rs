@@ -284,6 +284,51 @@ pub const INSERT_MIDI_TRACK: &str = "Insert MIDI Track";
 pub const TAB_CLIP: &str = "Clip";
 pub const TAB_NOTES: &str = "Pitch & Time";
 pub const TAB_QUANTIZE: &str = "Quantize";
+pub const TAB_ENVELOPES: &str = "Envelopes";
+pub const ENVELOPE_DEVICE: &str = "Device";
+pub const ENVELOPE_DEVICE_TIP: &str = "Device of the envelope";
+pub const ENVELOPE_CONTROL: &str = "Control";
+pub const ENVELOPE_CONTROL_TIP: &str = "Control of the envelope";
+pub const ONLY_ADJUSTED: &str = "Only Show Adjusted Envelopes";
+pub const MIDI_CTRL: &str = "MIDI Ctrl";
+pub const CLIP_GAIN_ENVELOPE: &str = "Gain";
+pub const PITCH_BEND: &str = "Pitch Bend";
+pub const CHANNEL_PRESSURE: &str = "Channel Pressure";
+pub const LINKED: &str = "Linked";
+pub const UNLINKED: &str = "Unlinked";
+pub const UNLINK: &str = "Unlink envelope from clip";
+pub const UNLINK_TIP: &str =
+    "Linked: the envelope follows the region and the loop of the clip. Unlinked: it has its own";
+pub const UNDO_LINK: &str = "Link Envelope";
+pub const PAN_STUCK: &str = "The pan knob is all the way to one side: nothing moves.";
+
+/// A MIDI controller, with the use the standard gives it.
+pub fn controller(n: u8) -> String {
+    let name = match n {
+        0 => "Bank Select",
+        1 => "Modulation",
+        2 => "Breath",
+        4 => "Foot Pedal",
+        5 => "Portamento Time",
+        6 => "Data Entry",
+        7 => "Volume",
+        8 => "Balance",
+        10 => "Pan",
+        11 => "Expression",
+        64 => "Hold Pedal",
+        65 => "Portamento",
+        66 => "Sostenuto",
+        67 => "Soft Pedal",
+        71 => "Resonance",
+        72 => "Release Time",
+        73 => "Attack Time",
+        74 => "Brightness",
+        91 => "Reverb",
+        93 => "Chorus",
+        _ => return format!("{n} Controller"),
+    };
+    format!("{n} {name}")
+}
 pub const TAB_FIND: &str = "Find";
 pub const NOTE_EDITOR: &str = "Note Editor";
 pub const LANE_VELOCITY: &str = "Velocity";

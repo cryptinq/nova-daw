@@ -10,7 +10,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 3 | Mixer, routing, compensation de latence | fait |
 | 4 | Plugins VST3 et VST2 | fait |
 | 5 | MIDI | fait |
-| 6 | Automation | à faire |
+| 6 | Automation | fait |
 | 7 | Enregistrement et comping | à faire |
 | 8 | Warp | à faire |
 | 9 | Devices natifs et racks | à faire |
@@ -127,7 +127,7 @@ Critères :
 - Plugins qui plantent, bloquent ou sont invalides mis de côté : `nova-plugins/tests/scan.rs`.
 - Interface (`decisions/0012`) : Vue Device, fenêtres, Configure, pad X-Y, A/B, presets, side-chain, sorties multiples, onglet Plug-ins des réglages. Tests avec un plugin d'essai, captures `device_view` et `settings_plugins`. Application lancée sur un écran virtuel avec un VST3 et un VST2 réels : ajout, geste dans la fenêtre, annulation et rétablissement.
 - Le travail `plugin-bench` de la CI a changé et n'a pas encore tourné : rien n'est poussé.
-- Reporté, absent de l'interface : instruments, notes, MPE et multitimbral (phase 5) ; décalage de l'automation dans le bloc et confirmation avant de retirer un paramètre automatisé (phase 6) ; classement, remplacement à chaud et presets de Nova dans le navigateur (phase 10) ; éditeurs VST2, position des fenêtres et touche Espace hors de Linux, à écrire et à essayer sur ces systèmes (phase 11).
+- Reporté, absent de l'interface : instruments, notes, MPE et multitimbral (phase 5) ; classement, remplacement à chaud et presets de Nova dans le navigateur (phase 10) ; éditeurs VST2, position des fenêtres et touche Espace hors de Linux, à écrire et à essayer sur ces systèmes (phase 11).
 
 ## Phase 5 : MIDI
 
@@ -149,7 +149,7 @@ Critères :
 - `.mid` : aller-retour exact à 96, 120, 384, 480 et 960 ticks par noire (`nova-project`, `midi_file::tests`), et par l'interface (`a_midi_clip_goes_to_a_file_and_back`).
 - Enregistrement : prise, overdub en boucle, décompte, punch, quantification annulable seule, pas à pas, Capture MIDI. Testés de bout en bout dans l'interface, captures `recording` et `count_in`. Décisions `0013` et `0014`.
 - Compilation : `decisions/0015`, le terminal ne tombe plus avec elle.
-- Reporté, absent de l'interface : contrôleurs, pitch bend et pression, joués en direct mais ni enregistrés ni importés (phase 6, enveloppes de clip) ; passes gardées dans des take lanes (phase 7) ; Sync et Remote par port (phase 11) ; MIDI Tools (phase 11).
+- Reporté, absent de l'interface : passes gardées dans des take lanes (phase 7) ; Sync et Remote par port (phase 11) ; MIDI Tools (phase 11).
 
 ## Phase 6 : automation
 
@@ -163,6 +163,14 @@ Critères :
 - Déplacer un clip emporte son automation, sauf si les enveloppes sont verrouillées.
 - Bouger un paramètre automatisé suspend son automation, la réactivation la rétablit.
 - L'automation d'un paramètre VST3 est envoyée avec son décalage dans le bloc.
+
+État au 22/12/2026 :
+
+- Rampe de volume : écart maximal de 0,0027 dB (`an_automated_volume_follows_its_ramp_within_a_hundredth_of_a_db`).
+- Clips et automation déplacés ensemble, sauf verrou : `automation_goes_with_the_clips_unless_it_is_locked`. Suspension et réactivation : `moving_an_automated_control_suspends_it_and_nothing_else`, et à la souris dans l'interface.
+- Plugins : `a_plugin_gets_its_automation_and_the_modulation_of_the_clip` pour le moteur ; `nova-cli plugins --smoke` cherche l'échantillon où le son de chaque plugin change.
+- Édition, enregistrement, menus, enveloppes de clip : testés à la souris, captures `automation_*` et `clip_envelopes_*`. Décisions `0016`, `0017` et `0018`.
+- Reporté, absent de l'interface : modulation de la transposition et du décalage du sample (phase 8) ; « latch » des contrôleurs MIDI (phase 11). Capture MIDI dans un clip existant n'y ajoute que les notes.
 
 ## Phase 7 : enregistrement et comping
 

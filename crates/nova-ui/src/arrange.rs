@@ -409,7 +409,6 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     let max_scroll = (content_h - lanes.height() + DEFAULT_TRACK_HEIGHT).max(0.0);
     nova.arrange.scroll_y = nova.arrange.scroll_y.clamp(0.0, max_scroll);
 
-    nova.automation.rows.clear();
     lanes_ui(nova, ui, lanes);
     ruler_ui(nova, ui, ruler);
     nav::overview_ui(nova, ui, overview);

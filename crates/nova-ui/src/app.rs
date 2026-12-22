@@ -400,6 +400,7 @@ impl Nova {
         crate::automation::draw_key(self, &ctx);
         crate::plugins::update(self, &ctx);
         self.arrange.start_frame();
+        self.automation.rows.clear();
         crate::strip::update(self, ctx.input(|i| i.stable_dt));
         let th = Theme::current(&ctx);
 

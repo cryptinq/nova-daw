@@ -106,6 +106,9 @@ pub fn load_with_view(path: &Path) -> Result<(Project, serde_json::Value), Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nova_core::arrangement::DeviceId;
+    use nova_core::automation::{Envelope, ParamId, Point};
+    use nova_core::clip_envelope::ClipParam;
     use nova_core::time::{Signature, SignatureChange, TempoPoint, Ticks};
 
     fn sample() -> Project {
@@ -119,6 +122,19 @@ mod tests {
             nova_core::arrangement::Asset { path: "/tmp/a.wav".into(), rate: 44_100, channels: 2, frames: 441_000 };
         nova_core::edit::import_audio(&mut p, t, asset, Ticks::quarters(2), "a");
         nova_core::edit::split(&mut p, &[t], Ticks::quarters(5));
+        // Of every kind of parameter, in the song and in a clip.
+        let line = |v| Envelope::new(vec![Point::new(Ticks::ZERO, v), Point::new(Ticks::quarters(1), 1.0)], false);
+        let params = [ParamId::Volume, ParamId::Pan, ParamId::Send(t), ParamId::Device(DeviceId(7), 42)];
+        for id in params {
+            nova_core::automation::set_envelope(&mut p, t, id, line(0.25));
+        }
+        let c = p.tracks[0].clips[0].id;
+        nova_core::edit::update_clips(&mut p, &[c], |c, _| {
+            let own = [ClipParam::Gain, ClipParam::Control(74), ClipParam::Bend, ClipParam::Pressure];
+            for id in own.into_iter().chain(params.map(ClipParam::Track)) {
+                c.envelopes.set(id, line(0.5));
+            }
+        });
         p
     }
 
@@ -129,6 +145,8 @@ mod tests {
         let (a, b) = (dir.join("a.nova"), dir.join("b.nova"));
         save(&sample(), &a).unwrap();
         let loaded = load(&a).unwrap();
+        assert_eq!(loaded.tracks[0].automation.len(), 4);
+        assert_eq!(loaded.tracks[0].clips[0].clip.envelopes.all.len(), 8);
         assert_eq!(loaded, sample());
         save(&loaded, &b).unwrap();
         assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());

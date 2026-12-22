@@ -23,14 +23,16 @@ use crate::widgets::{NumField, NumOutput, menu_button, small_toggle};
 pub enum Tab {
     #[default]
     Clip,
+    Envelopes,
     Notes,
     Quantize,
     Find,
 }
 
 impl Tab {
-    pub const ALL: [(Tab, &'static str); 4] = [
+    pub const ALL: [(Tab, &'static str); 5] = [
         (Tab::Clip, s::TAB_CLIP),
+        (Tab::Envelopes, s::TAB_ENVELOPES),
         (Tab::Notes, s::TAB_NOTES),
         (Tab::Quantize, s::TAB_QUANTIZE),
         (Tab::Find, s::TAB_FIND),
@@ -501,6 +503,7 @@ fn quantize(nova: &mut Nova, clips: &[Shown], m: &Meter) {
 pub fn tabs(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::GRID / 2.0;
         for (tab, text) in Tab::ALL {
             let on = nova.notes.tools.tab == tab;
             if small_toggle(ui, on, text, &s::show_tab(text), th.accent, &s::show_tab(text)).clicked() {
@@ -588,7 +591,7 @@ pub fn panel(nova: &mut Nova, ui: &mut Ui, clips: &[Shown]) {
     egui::ScrollArea::vertical().id_salt("note-tools").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(theme::GRID, theme::GRID);
         match nova.notes.tools.tab {
-            Tab::Clip => {}
+            Tab::Clip | Tab::Envelopes => {}
             Tab::Notes => pitch_and_time(nova, ui, clips, &m),
             Tab::Quantize => {
                 let mut t = nova.notes.tools.clone();

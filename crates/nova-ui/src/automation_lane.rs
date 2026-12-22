@@ -3,14 +3,16 @@
 
 use egui::{CursorIcon, Painter, Pos2, Rect, Response, Sense, Shape as Mark, Stroke, StrokeKind, Ui};
 use egui::{pos2, vec2};
-use nova_core::arrangement::{Track, TrackId, TrackKind};
+use nova_core::arrangement::{PlacementId, Track, TrackId, TrackKind};
 use nova_core::automation::{self as core, Envelope, MAX_CURVE, ParamId, Point, Shape};
+use nova_core::clip_envelope::ClipParam;
 use nova_core::project::{Project, TickRange};
-use nova_core::time::Ticks;
+use nova_core::time::{Meter, Ticks};
 
 use crate::app::Nova;
 use crate::arrange::{ArrangeState, FOLDED_HEIGHT, MAX_TRACK_HEIGHT, Selection, TITLE_HEIGHT};
 use crate::automation::{self, Copied, MIN_LANE_HEIGHT};
+use crate::clip_envelope as clips;
 use crate::keymap::Action;
 use crate::strings as s;
 use crate::theme::{self, Theme};
@@ -27,11 +29,37 @@ const TOLERANCE: f64 = 0.01;
 /// Straight pieces a bend is drawn with.
 const PIECES: usize = 16;
 
+/// Whose envelope it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Of {
+    Track(TrackId, ParamId),
+    Clip(PlacementId, ClipParam),
+}
+
+impl Of {
+    /// Envelopes that can take each other's place.
+    fn same_kind(self, other: Of) -> bool {
+        match (self, other) {
+            (Of::Track(_, a), Of::Track(_, b)) => a == b,
+            (Of::Clip(_, a), Of::Clip(_, b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn color(self, th: &Theme) -> egui::Color32 {
+        if let Of::Clip(..) = self { th.modulation } else { th.automation }
+    }
+
+    /// Songs have a start, the content of clips does not.
+    fn earliest(self) -> Ticks {
+        if let Of::Clip(..) = self { Ticks(i64::MIN / 2) } else { Ticks::ZERO }
+    }
+}
+
 /// An envelope on screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Row {
-    pub track: TrackId,
-    pub param: ParamId,
+    pub of: Of,
     pub rect: Rect,
     /// From the lowest value to the highest.
     pub band: Rect,
@@ -42,6 +70,11 @@ pub struct Row {
 impl Row {
     pub fn y(&self, v: f64) -> f32 {
         self.band.bottom() - v as f32 * self.band.height()
+    }
+
+    /// The lane of a track.
+    fn lane(&self) -> Option<(TrackId, ParamId)> {
+        if let Of::Track(t, id) = self.of { Some((t, id)) } else { None }
     }
 
     fn value(&self, y: f32) -> f64 {
@@ -127,7 +160,7 @@ pub fn rows(nova: &Nova, tracks: &[(&Track, f32, f32)], area: Rect) -> Vec<Row> 
         let lane = |top: f32, h: f32, title: f32, param, own| {
             let rect = Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + h));
             let band = Rect::from_min_max(rect.min + vec2(0.0, title + theme::GRID), rect.max - vec2(0.0, theme::GRID));
-            Row { track: t.id, param, rect, band, own }
+            Row { of: Of::Track(t.id, param), rect, band, own }
         };
         let title = if t.kind.has_clips() { TITLE_HEIGHT } else { 0.0 };
         if let Some(param) = nova.automation.main_param(t.id).filter(|_| title == 0.0 || h > FOLDED_HEIGHT) {
@@ -144,40 +177,52 @@ pub fn rows(nova: &Nova, tracks: &[(&Track, f32, f32)], area: Rect) -> Vec<Row> 
 
 /// The time selected on an envelope.
 fn selected(nova: &Nova, row: &Row) -> Option<TickRange> {
+    let Of::Track(track, param) = row.of else { return nova.automation.clip.range };
     match &nova.arrange.selection {
-        Selection::Range { range, tracks } if row.own && tracks.contains(&row.track) => Some(*range),
-        Selection::Envelope { range, lanes } if lanes.contains(&(row.track, row.param)) => Some(*range),
+        Selection::Range { range, tracks } if row.own && tracks.contains(&track) => Some(*range),
+        Selection::Envelope { range, lanes } if lanes.contains(&(track, param)) => Some(*range),
         _ => None,
     }
 }
 
-fn set_range(nova: &mut Nova, new: TickRange) {
+fn set_range(nova: &mut Nova, of: Of, new: TickRange) {
+    if let Of::Clip(..) = of {
+        nova.automation.clip.range = Some(new);
+        return;
+    }
     if let Selection::Range { range, .. } | Selection::Envelope { range, .. } = &mut nova.arrange.selection {
         *range = new;
     }
     nova.view.insert = new.start;
 }
 
+/// Where new things go.
+fn insert_at(nova: &Nova, of: Of) -> Ticks {
+    match of {
+        Of::Track(..) => nova.view.insert,
+        Of::Clip(id, _) => nova.automation.clip.range.map_or_else(|| clips::start(nova, id), |r| r.start),
+    }
+}
+
 /// Frame of the transformation handles.
-fn frame(st: &ArrangeState, area: Rect, row: &Row, r: TickRange) -> Rect {
-    Rect::from_min_max(pos2(st.x_of(area, r.start), row.band.top()), pos2(st.x_of(area, r.end()), row.band.bottom()))
+fn frame(ax: &Axis, row: &Row, r: TickRange) -> Rect {
+    Rect::from_min_max(pos2(ax.x_of(r.start), row.band.top()), pos2(ax.x_of(r.end()), row.band.bottom()))
 }
 
 fn handle_at(f: Rect, h: Handle) -> Pos2 {
     f.center() + vec2(f32::from(h.x) * f.width() / 2.0, -f32::from(h.y) * f.height() / 2.0)
 }
 
-fn hit(nova: &Nova, area: Rect, row: &Row, e: &Envelope, base: f64, pos: Pos2) -> Hit {
-    let st = &nova.arrange;
+fn hit(nova: &Nova, ax: &Axis, row: &Row, e: &Envelope, base: f64, pos: Pos2) -> Hit {
     if !e.is_empty()
         && let Some(r) = selected(nova, row).filter(|r| !r.is_empty())
     {
-        let f = frame(st, area, row, r);
+        let f = frame(ax, row, r);
         if let Some(h) = HANDLES.into_iter().find(|h| handle_at(f, *h).distance(pos) <= GRAB) {
             return Hit::Handle(h);
         }
     }
-    let at = |q: &Point| pos2(st.x_of(area, q.at), row.y(q.value)).distance(pos);
+    let at = |q: &Point| pos2(ax.x_of(q.at), row.y(q.value)).distance(pos);
     let near = e.points.iter().enumerate().map(|(i, q)| (i, at(q))).min_by(|a, b| a.1.total_cmp(&b.1));
     if let Some((i, _)) = near.filter(|n| n.1 <= GRAB) {
         return Hit::Point(i);
@@ -186,10 +231,10 @@ fn hit(nova: &Nova, area: Rect, row: &Row, e: &Envelope, base: f64, pos: Pos2) -
         return if (pos.y - row.y(base)).abs() <= GRAB { Hit::Line } else { Hit::Nothing };
     }
     // A steep line is as easy to hold as a flat one.
-    let ys = [-GRAB, -GRAB / 2.0, 0.0, GRAB / 2.0, GRAB].map(|d| row.y(e.value_at(st.t_of(area, pos.x + d))));
+    let ys = [-GRAB, -GRAB / 2.0, 0.0, GRAB / 2.0, GRAB].map(|d| row.y(e.value_at(ax.t_of(pos.x + d))));
     let (lo, hi) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), y| (a.min(*y), b.max(*y)));
     if pos.y >= lo - GRAB && pos.y <= hi + GRAB {
-        let t = st.t_of(area, pos.x);
+        let t = ax.t_of(pos.x);
         return Hit::Segment(e.points.partition_point(|q| q.at <= t));
     }
     Hit::Nothing
@@ -197,8 +242,9 @@ fn hit(nova: &Nova, area: Rect, row: &Row, e: &Envelope, base: f64, pos: Pos2) -
 
 pub fn draw(nova: &Nova, painter: &Painter, p: &Project, area: Rect, rows: &[Row], hover: Option<Pos2>) {
     let th = Theme::current(painter.ctx());
-    let st = &nova.arrange;
     for row in rows.iter().filter(|r| r.rect.intersects(area)) {
+        let ax = axis(nova, area, row.of);
+        let own_color = row.of.color(&th);
         if row.own {
             // The clips step back.
             painter.rect_filled(row.band.expand2(vec2(0.0, theme::GRID)), 0.0, th.lane.gamma_multiply(0.45));
@@ -207,28 +253,37 @@ pub fn draw(nova: &Nova, painter: &Painter, p: &Project, area: Rect, rows: &[Row
             let y = row.rect.bottom();
             painter.line_segment([pos2(area.left(), y), pos2(area.right(), y)], Stroke::new(1.0, th.line));
         }
-        if let (Selection::Envelope { .. }, Some(r)) = (&st.selection, selected(nova, row)) {
-            let (a, b) = (st.x_of(area, r.start), st.x_of(area, r.end()));
+        if let (Selection::Envelope { .. }, Some(r)) =
+            (&nova.arrange.selection, selected(nova, row).filter(|_| matches!(row.of, Of::Track(..))))
+        {
+            let (a, b) = (ax.x_of(r.start), ax.x_of(r.end()));
             let rr = Rect::from_min_max(pos2(a, row.rect.top()), pos2(b.max(a + 1.0), row.rect.bottom()));
             painter.rect_filled(rr, 0.0, th.accent.gamma_multiply(0.18));
             if r.is_empty() && !nova.status.playing {
                 painter.line_segment([rr.left_top(), rr.left_bottom()], Stroke::new(1.0, th.text));
             }
         }
+        if let Of::Clip(id, param) = row.of {
+            clips::draw_region(nova, painter, &ax, row, id, param);
+            if let Some(r) = selected(nova, row) {
+                let (a, b) = (ax.x_of(r.start), ax.x_of(r.end()));
+                let rr = Rect::from_min_max(pos2(a, row.rect.top()), pos2(b.max(a + 1.0), row.rect.bottom()));
+                painter.rect_filled(rr, 0.0, th.modulation.gamma_multiply(0.18));
+            }
+        }
         let hovered = hover.filter(|h| row.rect.contains(*h));
-        let base = automation::base(nova, p, row.track, row.param);
-        let e = automation::envelope(nova, p, row.track, row.param);
+        let base = base_of(nova, p, row.of);
+        let e = envelope_of(nova, p, row.of);
         if e.is_empty() {
             let y = row.y(base);
             let line = [pos2(area.left(), y), pos2(area.right(), y)];
-            let stroke = Stroke::new(1.0, th.automation.gamma_multiply(0.8));
+            let stroke = Stroke::new(1.0, own_color.gamma_multiply(0.8));
             painter.extend(Mark::dashed_line(&line, stroke, 1.5 * theme::GRID, theme::GRID));
         } else {
-            let on = !core::is_suspended(p, row.track, row.param);
-            let color = if on { th.automation } else { th.text3 };
-            painter.add(Mark::line(line(st, area, row, &e), Stroke::new(1.5, color)));
+            let color = if is_suspended(p, row.of) { th.text3 } else { own_color };
+            painter.add(Mark::line(line(&ax, area, row, &e), Stroke::new(1.5, color)));
             for q in e.points.iter() {
-                let at = pos2(st.x_of(area, q.at), row.y(q.value));
+                let at = pos2(ax.x_of(q.at), row.y(q.value));
                 if (area.left() - POINT..=area.right() + POINT).contains(&at.x) {
                     painter.circle(at, POINT, th.lane, Stroke::new(1.5, color));
                 }
@@ -236,29 +291,29 @@ pub fn draw(nova: &Nova, painter: &Painter, p: &Project, area: Rect, rows: &[Row
         }
         let held = nova.automation.drag.as_ref().filter(|d| d.row.rect == row.rect);
         if let Some(pos) = hovered.or(held.and(hover)) {
-            let what = hit(nova, area, row, &e, base, pos);
+            let what = hit(nova, &ax, row, &e, base, pos);
             if let Some(r) = selected(nova, row).filter(|r| !r.is_empty() && !e.is_empty() && !nova.notes.draw) {
-                let f = frame(st, area, row, r);
+                let f = frame(&ax, row, r);
                 for h in HANDLES {
                     let color = if what == Hit::Handle(h) { th.accent } else { th.text };
                     let square = Rect::from_center_size(handle_at(f, h), vec2(HANDLE, HANDLE));
                     painter.rect(square, 1.0, th.lane, Stroke::new(1.0, color), StrokeKind::Inside);
                 }
             }
-            let t = st.t_of(area, pos.x);
+            let t = ax.t_of(pos.x);
             let value = match (what, held.map(|d| &d.kind)) {
                 (_, Some(Kind::Select(_))) | (Hit::Nothing | Hit::Handle(_), None) => None,
                 (_, Some(Kind::Draw { .. })) => Some(row.value(pos.y)),
                 (Hit::Point(i), _) => {
-                    let at = pos2(st.x_of(area, e.points[i].at), row.y(e.points[i].value));
-                    painter.circle(at, POINT + 1.0, th.automation, Stroke::new(1.5, th.text));
+                    let at = pos2(ax.x_of(e.points[i].at), row.y(e.points[i].value));
+                    painter.circle(at, POINT + 1.0, own_color, Stroke::new(1.5, th.text));
                     Some(e.points[i].value)
                 }
                 _ if e.is_empty() => Some(base),
                 _ => Some(e.value_at(t)),
             };
             if let Some(v) = value {
-                let text = automation::text(nova, p, row.param, v);
+                let text = text_of(nova, p, row.of, v);
                 let text = painter.layout_no_wrap(text, theme::mono(theme::SIZE_SMALL), th.text);
                 let size = text.size() + vec2(2.0 * theme::GRID, theme::GRID);
                 let x = (pos.x + 3.0 * theme::GRID).min(area.right() - size.x);
@@ -272,21 +327,21 @@ pub fn draw(nova: &Nova, painter: &Painter, p: &Project, area: Rect, rows: &[Row
 }
 
 /// The visible part of an envelope.
-fn line(st: &ArrangeState, area: Rect, row: &Row, e: &Envelope) -> Vec<Pos2> {
-    let (from, to) = (st.t_of(area, area.left()), st.t_of(area, area.right()));
+fn line(ax: &Axis, area: Rect, row: &Row, e: &Envelope) -> Vec<Pos2> {
+    let (from, to) = (ax.t_of(area.left()), ax.t_of(area.right()));
     let first = e.points.partition_point(|q| q.at <= from);
     let last = e.points.partition_point(|q| q.at < to);
     let mut out = vec![pos2(area.left(), row.y(e.value_at(from)))];
     let mut before = (from, first.checked_sub(1).map_or(0.0, |i| e.points[i].curve));
     for i in first..=last {
         let (t, v) = e.points.get(i).filter(|_| i < last).map_or((to, e.value_before(to)), |q| (q.at, q.value));
-        let x = st.x_of(area, t);
+        let x = ax.x_of(t);
         if e.stepped {
             out.push(pos2(x, out.last().map_or(0.0, |o| o.y)));
         } else if before.1 != 0.0 {
             let n = PIECES as i64;
             let middle = (1..n).map(|k| before.0 + Ticks((t - before.0).0 * k / n));
-            out.extend(middle.map(|t| pos2(st.x_of(area, t), row.y(e.value_at(t)))));
+            out.extend(middle.map(|t| pos2(ax.x_of(t), row.y(e.value_at(t)))));
         }
         out.push(pos2(x, row.y(v)));
         before = (t, e.points.get(i).map_or(0.0, |q| q.curve));
@@ -295,8 +350,8 @@ fn line(st: &ArrangeState, area: Rect, row: &Row, e: &Envelope) -> Vec<Pos2> {
 }
 
 /// To the nearest value the parameter can have.
-fn rounded(nova: &Nova, id: ParamId, mut e: Envelope) -> Envelope {
-    if let Some(n) = automation::steps(nova, id) {
+fn rounded(nova: &Nova, of: Of, mut e: Envelope) -> Envelope {
+    if let Some(n) = steps_of(nova, of) {
         let n = f64::from(n);
         let points = e.points.iter().map(|q| Point { value: (q.value * n).round() / n, ..*q });
         e = Envelope::new(points.collect(), true);
@@ -304,20 +359,142 @@ fn rounded(nova: &Nova, id: ParamId, mut e: Envelope) -> Envelope {
     e
 }
 
-fn put(nova: &mut Nova, label: &'static str, track: TrackId, id: ParamId, e: Envelope) {
-    let e = rounded(nova, id, e);
-    nova.history.edit(label, |p| core::set_envelope(p, track, id, e));
+fn write(p: &mut Project, of: Of, e: Envelope) {
+    match of {
+        Of::Track(t, id) => core::set_envelope(p, t, id, e),
+        Of::Clip(c, id) => nova_core::edit::update_clips(p, &[c], |c, _| c.envelopes.set(id, e.clone())),
+    }
+}
+
+fn put(nova: &mut Nova, label: &'static str, of: Of, e: Envelope) {
+    let e = rounded(nova, of, e);
+    nova.history.edit(label, |p| write(p, of, e));
+}
+
+fn steps_of(nova: &Nova, of: Of) -> Option<u32> {
+    if let Of::Track(_, id) = of { automation::steps(nova, id) } else { None }
+}
+
+fn base_of(nova: &Nova, p: &Project, of: Of) -> f64 {
+    match of {
+        Of::Track(t, id) => automation::base(nova, p, t, id),
+        Of::Clip(_, id) => id.neutral(),
+    }
+}
+
+fn envelope_of(nova: &Nova, p: &Project, of: Of) -> Envelope {
+    match of {
+        Of::Track(t, id) => automation::envelope(nova, p, t, id),
+        Of::Clip(c, id) => stored(p, Of::Clip(c, id)).unwrap_or_default(),
+    }
+}
+
+/// The envelope in the document.
+fn stored(p: &Project, of: Of) -> Option<Envelope> {
+    match of {
+        Of::Track(t, id) => core::envelope(p, t, id),
+        Of::Clip(c, id) => {
+            let (_, c) = nova_core::edit::find(p, c)?;
+            c.clip.envelopes.get(id).map(|e| e.envelope.clone())
+        }
+    }
+}
+
+fn is_suspended(p: &Project, of: Of) -> bool {
+    matches!(of, Of::Track(t, id) if core::is_suspended(p, t, id))
+}
+
+fn text_of(nova: &Nova, p: &Project, of: Of, v: f64) -> String {
+    match of {
+        Of::Track(_, id) => automation::text(nova, p, id, v),
+        Of::Clip(_, id) => clips::text(id, v),
+    }
+}
+
+fn parse_of(nova: &Nova, p: &Project, of: Of, typed: &str) -> Option<f64> {
+    match of {
+        Of::Track(_, id) => automation::parse(nova, p, id, typed),
+        Of::Clip(_, id) => clips::parse(id, typed),
+    }
 }
 
 /// The envelope of a parameter, or the start of one where its control is.
-fn started(nova: &Nova, track: TrackId, id: ParamId) -> Envelope {
+fn started(nova: &Nova, of: Of) -> Envelope {
     let p = nova.project();
-    let e = automation::envelope(nova, p, track, id);
-    if e.is_empty() {
-        Envelope::new(vec![Point::new(Ticks::ZERO, automation::base(nova, p, track, id))], e.stepped)
-    } else {
-        e
+    let e = envelope_of(nova, p, of);
+    if e.is_empty() { Envelope::new(vec![Point::new(Ticks::ZERO, base_of(nova, p, of))], e.stepped) } else { e }
+}
+
+/// Time across the screen.
+#[derive(Debug)]
+pub enum Axis<'a> {
+    Arrange(&'a ArrangeState, Rect),
+    Notes(&'a crate::note_editor::NoteEditor, Ticks),
+    Sample(clips::Sample<'a>, Rect),
+}
+
+impl Axis<'_> {
+    pub fn x_of(&self, t: Ticks) -> f32 {
+        match self {
+            Axis::Arrange(st, area) => st.x_of(*area, t),
+            Axis::Notes(ed, origin) => ed.x_of(*origin + t),
+            Axis::Sample(s, area) => s.x_of(*area, t),
+        }
     }
+
+    pub fn t_of(&self, x: f32) -> Ticks {
+        match self {
+            Axis::Arrange(st, area) => st.t_of(*area, x),
+            Axis::Notes(ed, origin) => ed.t_of(x) - *origin,
+            Axis::Sample(s, area) => s.t_of(*area, x),
+        }
+    }
+}
+
+fn axis(nova: &Nova, area: Rect, of: Of) -> Axis<'_> {
+    if let Of::Clip(id, _) = of { clips::axis(nova, area, id) } else { Axis::Arrange(&nova.arrange, area) }
+}
+
+/// The grid that edits land on.
+#[derive(Debug)]
+pub struct Snap {
+    pub grid: crate::grid::Grid,
+    pub px: f32,
+    pub meter: Meter,
+    /// Where the zero of the envelope is on it.
+    pub origin: Ticks,
+    /// Nothing goes before.
+    pub first: Ticks,
+}
+
+impl Snap {
+    fn snap(&self, t: Ticks, free: bool) -> Ticks {
+        let to = if self.grid.snap == free { t } else { self.near(t) };
+        to.max(self.first)
+    }
+
+    fn near(&self, t: Ticks) -> Ticks {
+        self.grid.snap(&self.meter, self.px, t + self.origin) - self.origin
+    }
+
+    /// The next line.
+    fn next(&self, t: Ticks, forward: bool) -> Ticks {
+        self.grid.step_from(&self.meter, self.px, t + self.origin, forward) - self.origin
+    }
+
+    /// Start of the step at `t`.
+    fn cell(&self, t: Ticks) -> Ticks {
+        let near = self.near(t);
+        if near > t { self.next(near, false) } else { near }
+    }
+}
+
+fn snap_of(nova: &Nova, of: Of) -> Snap {
+    if let Of::Clip(id, _) = of {
+        return clips::snap(nova, id);
+    }
+    let (st, meter) = (&nova.arrange, nova.project().meter.clone());
+    Snap { grid: st.grid, px: st.px_per_quarter, meter, origin: Ticks::ZERO, first: Ticks::ZERO }
 }
 
 fn transform(base: &Envelope, r: TickRange, h: Handle, dt: Ticks, dv: f64, mirror: bool) -> (Envelope, TickRange) {
@@ -360,7 +537,7 @@ fn transform(base: &Envelope, r: TickRange, h: Handle, dt: Ticks, dv: f64, mirro
 }
 
 /// Steps as wide as the grid, or a free line, between two places of the pencil.
-fn pencil(nova: &Nova, e: &mut Envelope, from: (Ticks, f64), to: (Ticks, f64), free: bool) {
+fn pencil(on: &Snap, e: &mut Envelope, from: (Ticks, f64), to: (Ticks, f64), free: bool) {
     let (a, b) = if from.0 <= to.0 { (from, to) } else { (to, from) };
     if free {
         if a.0 < b.0 {
@@ -369,11 +546,9 @@ fn pencil(nova: &Nova, e: &mut Envelope, from: (Ticks, f64), to: (Ticks, f64), f
         }
         return;
     }
-    let p = nova.project();
-    let (grid, px) = (nova.arrange.grid, nova.arrange.px_per_quarter);
-    let mut start = cell(nova, a.0);
+    let mut start = on.cell(a.0);
     while start <= b.0 {
-        let end = grid.step_from(&p.meter, px, start, true);
+        let end = on.next(start, true);
         // The value the line had in the middle of the step; the pointer's own at its end.
         let middle = start + Ticks((end - start).0 / 2);
         let v = if to.0 >= start && to.0 < end {
@@ -392,20 +567,18 @@ fn pencil(nova: &Nova, e: &mut Envelope, from: (Ticks, f64), to: (Ticks, f64), f
     }
 }
 
-/// Start of the step of the grid at `t`.
-fn cell(nova: &Nova, t: Ticks) -> Ticks {
-    let (p, st) = (nova.project(), &nova.arrange);
-    let near = st.grid.snap(&p.meter, st.px_per_quarter, t);
-    if near > t { st.grid.step_from(&p.meter, st.px_per_quarter, near, false) } else { near }
-}
-
 /// What the mouse does to envelopes. `false`: it is somewhere else, or on what is behind.
 pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[Row]) -> bool {
     if resp.secondary_clicked() {
         nova.automation.menu = None;
     }
     let mods = ui.input(|i| i.modifiers);
-    if nova.automation.drag.is_some() {
+    if let Some(d) = &nova.automation.drag {
+        // The arrangement and the Clip View are on screen together.
+        let of_clip = |r: &Row| matches!(r.of, Of::Clip(..));
+        if of_clip(&d.row) != rows.iter().any(of_clip) {
+            return false;
+        }
         if let Some(pos) = resp.interact_pointer_pos() {
             drag(nova, area, rows, pos, mods);
         }
@@ -426,12 +599,15 @@ pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[
         return false;
     }
     // Lanes have nothing behind them.
-    let alone = !row.own || !nova.project().track(row.track).is_some_and(|t| t.kind.has_clips());
-    let (track, id) = (row.track, row.param);
-    let e = automation::envelope(nova, nova.project(), track, id);
-    let what = hit(nova, area, &row, &e, automation::base(nova, nova.project(), track, id), pos);
-    let t = nova.arrange.t_of(area, pos.x).max(Ticks::ZERO);
-    let at = nova.arrange.snap(nova.project(), t, mods.alt, &[]);
+    let behind = |t| nova.project().track(t).is_some_and(|t| t.kind.has_clips());
+    let alone = !row.own || !matches!(row.of, Of::Track(t, _) if behind(t));
+    let of = row.of;
+    let e = envelope_of(nova, nova.project(), of);
+    let ax = axis(nova, area, of);
+    let what = hit(nova, &ax, &row, &e, base_of(nova, nova.project(), of), pos);
+    let t = ax.t_of(pos.x).max(of.earliest());
+    let on_grid = snap_of(nova, of);
+    let at = on_grid.snap(t, mods.alt);
     let pencil_on = nova.notes.draw;
     ui.ctx().set_cursor_icon(match what {
         _ if pencil_on => CursorIcon::Crosshair,
@@ -450,7 +626,7 @@ pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[
             (Hit::Segment(_), _) => e.value_at(at),
             _ => row.value(pos.y),
         };
-        let text = automation::text(nova, nova.project(), id, shown);
+        let text = text_of(nova, nova.project(), of, shown);
         nova.automation.menu = Some(Menu { row, at, point, text });
         let inside = selected(nova, &row).is_some_and(|r| r.start <= t && t <= r.end());
         if !inside {
@@ -464,8 +640,8 @@ pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[
         let label = if pencil_on { s::UNDO_DRAW_AUTOMATION } else { s::UNDO_AUTOMATION };
         let kind = match what {
             _ if pencil_on => {
-                base = started(nova, track, id);
-                Kind::Draw { last: (t, row.value(pos.y)), free: nova.arrange.grid.snap == mods.alt }
+                base = started(nova, of);
+                Kind::Draw { last: (t, row.value(pos.y)), free: on_grid.grid.snap == mods.alt }
             }
             Hit::Handle(h) => match selected(nova, &row) {
                 Some(r) => Kind::Handle(h, r),
@@ -488,7 +664,13 @@ pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[
                     Kind::Points { lead: ids[0], ids, flat: true }
                 }
             },
-            Hit::Line => Kind::Control(automation::base(nova, nova.project(), track, id)),
+            Hit::Line => match of {
+                Of::Track(..) => Kind::Control(base_of(nova, nova.project(), of)),
+                Of::Clip(..) => {
+                    base = started(nova, of);
+                    Kind::Points { ids: vec![0], lead: 0, flat: true }
+                }
+            },
             Hit::Nothing if alone => Kind::Select(at),
             Hit::Nothing => return false,
         };
@@ -506,12 +688,12 @@ pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[
             Hit::Segment(i) if mods.alt && i > 0 => {
                 let mut e = e;
                 e.set_curve(i - 1, 0.0);
-                put(nova, s::UNDO_AUTOMATION, track, id, e);
+                put(nova, s::UNDO_AUTOMATION, of, e);
             }
             Hit::Nothing if !pencil_on => {
-                let mut e = started(nova, track, id);
+                let mut e = started(nova, of);
                 e.insert(at, row.value(pos.y));
-                put(nova, s::UNDO_ADD_POINT, track, id, e);
+                put(nova, s::UNDO_ADD_POINT, of, e);
             }
             _ => {}
         }
@@ -520,26 +702,26 @@ pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[
     if resp.clicked() {
         match what {
             _ if pencil_on => {
-                let mut e = started(nova, track, id);
+                let mut e = started(nova, of);
                 let v = (t, row.value(pos.y));
-                if nova.arrange.grid.snap == mods.alt {
+                if on_grid.grid.snap == mods.alt {
                     e.insert(t, v.1);
                 } else {
-                    pencil(nova, &mut e, v, v, false);
+                    pencil(&on_grid, &mut e, v, v, false);
                 }
-                put(nova, s::UNDO_DRAW_AUTOMATION, track, id, e);
+                put(nova, s::UNDO_DRAW_AUTOMATION, of, e);
             }
             Hit::Point(i) => {
                 let mut e = e;
                 e.remove(i);
-                put(nova, s::UNDO_DELETE_POINT, track, id, e);
+                put(nova, s::UNDO_DELETE_POINT, of, e);
             }
             // Alt is the first half of the double-click that straightens.
             Hit::Segment(_) | Hit::Line if !mods.alt => {
-                let mut e = started(nova, track, id);
+                let mut e = started(nova, of);
                 let v = e.value_at(at);
                 e.insert(at, v);
-                put(nova, s::UNDO_ADD_POINT, track, id, e);
+                put(nova, s::UNDO_ADD_POINT, of, e);
             }
             Hit::Nothing if alone => {
                 let from = selected(nova, &row).filter(|_| mods.shift);
@@ -561,31 +743,37 @@ fn between(e: &Envelope, r: TickRange) -> Vec<usize> {
 }
 
 fn select(nova: &mut Nova, row: &Row, alone: bool, range: TickRange) {
+    let Of::Track(track, param) = row.of else {
+        nova.automation.clip.range = Some(range);
+        return;
+    };
     nova.arrange.selection = if alone {
-        Selection::Envelope { range, lanes: vec![(row.track, row.param)] }
+        Selection::Envelope { range, lanes: vec![(track, param)] }
     } else {
-        Selection::Range { range, tracks: vec![row.track] }
+        Selection::Range { range, tracks: vec![track] }
     };
     nova.view.insert = range.start;
 }
 
 fn drag(nova: &mut Nova, area: Rect, rows: &[Row], pos: Pos2, mods: egui::Modifiers) {
     let Some(Drag { row, base, grab, kind }) = nova.automation.drag.clone() else { return };
-    let (track, id) = (row.track, row.param);
+    let of = row.of;
     let free = mods.alt;
     let moved = pos - grab;
     let dv = f64::from(-moved.y / row.band.height() / if mods.shift { FINE } else { 1.0 });
-    let t = nova.arrange.t_of(area, pos.x).max(Ticks::ZERO);
-    let t0 = nova.arrange.t_of(area, grab.x);
+    let ax = axis(nova, area, of);
+    let t = ax.t_of(pos.x).max(of.earliest());
+    let t0 = ax.t_of(grab.x);
+    let on_grid = snap_of(nova, of);
     // How far a place moves when it follows the pointer and lands on the grid.
-    let step = |nova: &Nova, from: Ticks| nova.arrange.snap(nova.project(), from + (t - t0), free, &[]) - from;
+    let step = |from: Ticks| on_grid.snap(from + (t - t0), free) - from;
     let mut e = base.clone();
     match kind {
         Kind::Points { ids, lead, flat } => {
             // With Shift, along one axis only.
             let across = mods.shift && moved.x.abs() > moved.y.abs();
             let still = flat || mods.shift && !across || moved.x.abs() < 1.0;
-            let dt = if still { Ticks::ZERO } else { step(nova, base.points[lead].at) };
+            let dt = if still { Ticks::ZERO } else { step(base.points[lead].at) };
             e.move_points(&ids, dt, if across && !flat { 0.0 } else { dv });
         }
         Kind::Level(r) => e.transform(r, |t, v| (t, v + dv)),
@@ -596,12 +784,13 @@ fn drag(nova: &mut Nova, area: Rect, rows: &[Row], pos: Pos2, mods: egui::Modifi
         }
         Kind::Handle(h, r) => {
             let from = if h.x < 0 { r.start } else { r.end() };
-            let dt = if h.y == 0 { step(nova, from) } else { Ticks::ZERO };
+            let dt = if h.y == 0 { step(from) } else { Ticks::ZERO };
             let (new, range) = transform(&base, r, h, dt, dv, mods.alt);
             e = new;
-            set_range(nova, range);
+            set_range(nova, of, range);
         }
         Kind::Control(v0) => {
+            let Of::Track(track, id) = of else { return };
             let n = automation::steps(nova, id).map(f64::from);
             let v = (v0 + dv).clamp(0.0, 1.0);
             let v = n.map_or(v, |n| (v * n).round() / n);
@@ -616,22 +805,26 @@ fn drag(nova: &mut Nova, area: Rect, rows: &[Row], pos: Pos2, mods: egui::Modifi
         }
         Kind::Draw { last, free } => {
             let now = (t, row.value(pos.y));
-            pencil(nova, &mut e, last, now, free);
+            pencil(&on_grid, &mut e, last, now, free);
             if let Some(d) = &mut nova.automation.drag {
                 (d.base, d.kind) = (e.clone(), Kind::Draw { last: now, free });
             }
         }
         Kind::Select(from) => {
-            let to = nova.arrange.snap(nova.project(), t, free, &[]);
+            let to = on_grid.snap(t, free);
+            if let Of::Clip(..) = of {
+                nova.automation.clip.range = Some(TickRange::new(from, to));
+                return;
+            }
             let (a, b) = (grab.y.min(pos.y), grab.y.max(pos.y));
             let over = rows.iter().filter(|r| r.own == row.own || !r.own);
-            let lanes = over.filter(|r| r.rect.top() <= b && r.rect.bottom() > a).map(|r| (r.track, r.param)).collect();
+            let lanes = over.filter(|r| r.rect.top() <= b && r.rect.bottom() > a).filter_map(Row::lane).collect();
             nova.arrange.selection = Selection::Envelope { range: TickRange::new(from, to), lanes };
             nova.view.insert = from.min(to);
             return;
         }
     }
-    put(nova, s::UNDO_AUTOMATION, track, id, e);
+    put(nova, s::UNDO_AUTOMATION, of, e);
 }
 
 fn end(nova: &mut Nova) {
@@ -641,7 +834,7 @@ fn end(nova: &mut Nova) {
         let all = e.points.first().zip(e.points.last()).map(|(a, b)| TickRange::new(a.at, b.at));
         if let Some(r) = all {
             e.simplify(r, TOLERANCE / 2.0);
-            put(nova, s::UNDO_DRAW_AUTOMATION, d.row.track, d.row.param, e);
+            put(nova, s::UNDO_DRAW_AUTOMATION, d.row.of, e);
         }
     }
     if !matches!(d.kind, Kind::Select(_)) {
@@ -654,9 +847,9 @@ fn shape_range(nova: &Nova, row: &Row) -> TickRange {
     if let Some(r) = selected(nova, row).filter(|r| !r.is_empty()) {
         return r;
     }
-    let (st, from) = (&nova.arrange, nova.view.insert);
-    let bar = nova.project().meter.signature_at(from).bar_len();
-    TickRange { start: from, len: st.grid.step(st.px_per_quarter).ticks(bar, st.grid.triplet) }
+    let (on, from) = (snap_of(nova, row.of), insert_at(nova, row.of));
+    let bar = on.meter.signature_at(from + on.origin).bar_len();
+    TickRange { start: from, len: on.grid.step(on.px).ticks(bar, on.grid.triplet) }
 }
 
 fn shape_name(x: Shape) -> &'static str {
@@ -677,14 +870,14 @@ fn shape_name(x: Shape) -> &'static str {
 /// The context menu of an envelope. `false`: it was not opened on one.
 pub fn menu(nova: &mut Nova, ui: &mut Ui) -> bool {
     let Some(mut m) = nova.automation.menu.take() else { return false };
-    let (track, id) = (m.row.track, m.row.param);
+    let of = m.row.of;
     let mut close = false;
     ui.horizontal(|ui| {
         ui.label(if m.point.is_some() { s::EDIT_VALUE } else { s::ADD_VALUE });
         let r = ui.add(egui::TextEdit::singleline(&mut m.text).desired_width(24.0 * theme::GRID));
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, s::ENVELOPE_VALUE));
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            if let Some(v) = automation::parse(nova, nova.project(), id, &m.text) {
+            if let Some(v) = parse_of(nova, nova.project(), of, &m.text) {
                 set_value(nova, &m, v);
             } else {
                 nova.view.message = s::NOT_A_VALUE.to_owned();
@@ -695,23 +888,23 @@ pub fn menu(nova: &mut Nova, ui: &mut Ui) -> bool {
     if let Some(i) = m.point
         && ui.button(s::DELETE_POINT).clicked()
     {
-        let mut e = started(nova, track, id);
+        let mut e = started(nova, of);
         e.remove(i);
-        put(nova, s::UNDO_DELETE_POINT, track, id, e);
+        put(nova, s::UNDO_DELETE_POINT, of, e);
         close = true;
     }
-    let stepped = automation::steps(nova, id).is_some();
+    let stepped = steps_of(nova, of).is_some();
     ui.menu_button(s::INSERT_SHAPE, |ui| {
         for x in Shape::ALL.into_iter().filter(|x| !stepped || *x == Shape::Square) {
             if ui.button(shape_name(x)).clicked() {
-                let mut e = started(nova, track, id);
+                let mut e = started(nova, of);
                 e.insert_shape(shape_range(nova, &m.row), x);
-                put(nova, s::INSERT_SHAPE, track, id, e);
+                put(nova, s::INSERT_SHAPE, of, e);
                 close = true;
             }
         }
     });
-    let e = automation::envelope(nova, nova.project(), track, id);
+    let e = envelope_of(nova, nova.project(), of);
     let range = selected(nova, &m.row).filter(|r| !r.is_empty());
     if let Some(r) = range
         && !stepped
@@ -720,17 +913,17 @@ pub fn menu(nova: &mut Nova, ui: &mut Ui) -> bool {
     {
         let mut e = e.clone();
         e.simplify(r, TOLERANCE);
-        put(nova, s::SIMPLIFY_ENVELOPE, track, id, e);
+        put(nova, s::SIMPLIFY_ENVELOPE, of, e);
         close = true;
     }
     if !e.is_empty() {
         let keys = nova.keymap.shortcut(Action::ClearEnvelope).unwrap_or_default();
         if ui.add(egui::Button::new(s::CLEAR_ENVELOPE).shortcut_text(keys)).clicked() {
-            automation::delete(nova, track, id);
+            nova.history.edit(s::CLEAR_ENVELOPE, |p| write(p, of, Envelope::default()));
             close = true;
         }
-        if core::is_suspended(nova.project(), track, id) && ui.button(s::RE_ENABLE_AUTOMATION).clicked() {
-            automation::re_enable(nova, Some((track, id)));
+        if is_suspended(nova.project(), of) && ui.button(s::RE_ENABLE_AUTOMATION).clicked() {
+            automation::re_enable(nova, m.row.lane());
             close = true;
         }
     }
@@ -744,7 +937,9 @@ pub fn menu(nova: &mut Nova, ui: &mut Ui) -> bool {
     ] {
         let keys = nova.keymap.shortcut(action).unwrap_or_default();
         if ui.add(egui::Button::new(label).shortcut_text(keys)).clicked() {
-            crate::commands::run(nova, action);
+            if !run(nova, action, None) {
+                crate::commands::run(nova, action);
+            }
             close = true;
         }
     }
@@ -757,30 +952,34 @@ pub fn menu(nova: &mut Nova, ui: &mut Ui) -> bool {
 
 /// Gives a point an exact value; the others selected with it move by as much.
 fn set_value(nova: &mut Nova, m: &Menu, v: f64) {
-    let (track, id) = (m.row.track, m.row.param);
-    let mut e = started(nova, track, id);
+    let of = m.row.of;
+    let mut e = started(nova, of);
     match m.point.and_then(|i| Some((i, *e.points.get(i)?))) {
         Some((i, q)) => {
             let around = selected(nova, &m.row).filter(|r| r.start <= q.at && q.at <= r.end() && !r.is_empty());
             let ids = around.map_or(vec![i], |r| between(&e, r));
             e.move_points(&ids, Ticks::ZERO, v - q.value);
             // Free of rounding on the one that was typed.
-            put(nova, s::EDIT_VALUE, track, id, e);
+            put(nova, s::EDIT_VALUE, of, e);
         }
         None => {
             e.insert(m.at, v);
-            put(nova, s::ADD_VALUE, track, id, e);
+            put(nova, s::ADD_VALUE, of, e);
         }
     }
 }
 
 /// Envelopes that commands act on when no clip is meant.
-fn targets(nova: &Nova) -> Vec<(TrackId, ParamId)> {
+fn targets(nova: &Nova) -> Vec<Of> {
+    if let Some(of) = clips::editing(nova) {
+        return vec![of];
+    }
+    let of = |(t, id): (TrackId, ParamId)| Of::Track(t, id);
     match &nova.arrange.selection {
-        Selection::Envelope { lanes, .. } => lanes.clone(),
+        Selection::Envelope { lanes, .. } => lanes.iter().copied().map(of).collect(),
         sel if nova.automation.on => {
             let tracks = sel.tracks(nova.project());
-            tracks.into_iter().filter_map(|t| Some((t, nova.automation.main_param(t)?))).collect()
+            tracks.into_iter().filter_map(|t| Some(of((t, nova.automation.main_param(t)?)))).collect()
         }
         _ => Vec::new(),
     }
@@ -797,7 +996,7 @@ pub fn run(nova: &mut Nova, action: Action, now: Option<f64>) -> bool {
         Action::ClearEnvelope => {
             let all = targets(nova);
             nova.history.edit(s::CLEAR_ENVELOPE, |p| {
-                all.iter().for_each(|(t, id)| core::set_envelope(p, *t, *id, Envelope::default()));
+                all.iter().for_each(|of| write(p, *of, Envelope::default()));
             });
         }
         Action::Paste if nova.automation.copied.is_some() => paste(nova),
@@ -808,21 +1007,26 @@ pub fn run(nova: &mut Nova, action: Action, now: Option<f64>) -> bool {
 
 fn paste(nova: &mut Nova) {
     let (lanes, Some(copied)) = (targets(nova), nova.automation.copied.clone()) else { return };
-    let range = TickRange { start: nova.view.insert, len: copied.len };
+    let Some(first) = lanes.first().copied() else { return };
+    let range = TickRange { start: insert_at(nova, first), len: copied.len };
     let mut new = Vec::new();
-    for (k, (track, id)) in lanes.iter().enumerate() {
+    for (k, of) in lanes.iter().enumerate() {
         // To the same parameter, or in order.
-        let own = copied.lanes.iter().find(|l| l.0 == *id && lanes.len() > 1).or(copied.lanes.get(k));
+        let own = copied.lanes.iter().find(|l| l.0.same_kind(*of) && lanes.len() > 1).or(copied.lanes.get(k));
         let Some((_, points)) = own else { continue };
-        let mut e = started(nova, *track, *id);
+        let mut e = started(nova, *of);
         e.write(range, points);
-        new.push((*track, *id, rounded(nova, *id, e)));
+        new.push((*of, rounded(nova, *of, e)));
     }
     if new.is_empty() {
         return;
     }
-    let written = new.iter().map(|n| (n.0, n.1)).collect();
-    nova.history.edit(s::UNDO_PASTE, |p| new.into_iter().for_each(|(t, id, e)| core::set_envelope(p, t, id, e)));
+    let written = new.iter().filter_map(|n| if let Of::Track(t, id) = n.0 { Some((t, id)) } else { None }).collect();
+    nova.history.edit(s::UNDO_PASTE, |p| new.into_iter().for_each(|(of, e)| write(p, of, e)));
+    if let Of::Clip(..) = first {
+        nova.automation.clip.range = Some(TickRange { start: range.end(), len: Ticks::ZERO });
+        return;
+    }
     if matches!(nova.arrange.selection, Selection::Envelope { .. }) {
         nova.arrange.selection = Selection::Envelope { range, lanes: written };
     }
@@ -830,13 +1034,21 @@ fn paste(nova: &mut Nova) {
 }
 
 fn on_selection(nova: &mut Nova, action: Action) -> bool {
-    let Selection::Envelope { range, lanes } = nova.arrange.selection.clone() else { return false };
+    let (range, lanes) = match (clips::editing(nova), &nova.arrange.selection) {
+        (Some(of), _) => {
+            let none = TickRange { start: insert_at(nova, of), len: Ticks::ZERO };
+            (nova.automation.clip.range.unwrap_or(none), vec![of])
+        }
+        (None, Selection::Envelope { range, lanes }) => (*range, lanes.iter().map(|l| Of::Track(l.0, l.1)).collect()),
+        _ => return false,
+    };
+    let Some(first) = lanes.first().copied() else { return false };
     let edit = |nova: &mut Nova, label, f: &dyn Fn(&mut Envelope)| {
         nova.history.edit(label, |p| {
-            for (track, id) in &lanes {
-                if let Some(mut e) = core::envelope(p, *track, *id) {
+            for of in &lanes {
+                if let Some(mut e) = stored(p, *of) {
                     f(&mut e);
-                    core::set_envelope(p, *track, *id, e);
+                    write(p, *of, e);
                 }
             }
         });
@@ -846,7 +1058,7 @@ fn on_selection(nova: &mut Nova, action: Action) -> bool {
             if between(e, range).len() == e.points.len() { *e = Envelope::default() } else { e.clear(range) }
         }),
         Action::Copy | Action::Cut if !range.is_empty() => {
-            let of = |(t, id): &(TrackId, ParamId)| (*id, started(nova, *t, *id).slice(range));
+            let of = |of: &Of| (*of, started(nova, *of).slice(range));
             nova.automation.copied = Some(Copied { len: range.len, lanes: lanes.iter().map(of).collect() });
             nova.arrange.clipboard = None;
             if action == Action::Cut {
@@ -859,20 +1071,23 @@ fn on_selection(nova: &mut Nova, action: Action) -> bool {
                 let points = e.slice(range);
                 e.write(next, &points);
             });
-            nova.arrange.selection = Selection::Envelope { range: next, lanes };
-            nova.view.insert = next.start;
+            set_range(nova, first, next);
         }
-        Action::SelectAll => set_range(nova, TickRange { start: Ticks::ZERO, len: nova.project().content_end() }),
+        Action::SelectAll => {
+            let song = TickRange { start: Ticks::ZERO, len: nova.project().content_end() };
+            let all = if let Of::Clip(id, param) = first { clips::region(nova, id, param) } else { song };
+            set_range(nova, first, all);
+        }
         Action::Left | Action::Right | Action::ExtendLeft | Action::ExtendRight => {
             let forward = matches!(action, Action::Right | Action::ExtendRight);
-            let (grid, px) = (nova.arrange.grid, nova.arrange.px_per_quarter);
-            let step = |t| grid.step_from(&nova.project().meter, px, t, forward);
+            let on = snap_of(nova, first);
+            let step = |t| on.next(t, forward).max(on.first);
             let new = if matches!(action, Action::Left | Action::Right) {
-                TickRange { start: step(nova.view.insert), len: Ticks::ZERO }
+                TickRange { start: step(insert_at(nova, first)), len: Ticks::ZERO }
             } else {
                 TickRange::new(range.start, step(range.end()).max(range.start))
             };
-            set_range(nova, new);
+            set_range(nova, first, new);
         }
         // Those of clips have nothing to act on here.
         Action::Copy

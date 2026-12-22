@@ -16,13 +16,13 @@ use crate::commands::{self, SampleEdit};
 use crate::keymap::{Action, Context};
 use crate::strings as s;
 use crate::theme::{self, Theme};
-use crate::widgets::{NumField, icon_button, toggle};
+use crate::widgets::{NumField, icon_button, small_toggle, toggle};
 
 pub const DEFAULT_HEIGHT: f32 = 60.0 * theme::GRID;
 pub const MIN_HEIGHT: f32 = 54.0 * theme::GRID;
 pub const MAX_HEIGHT: f32 = 140.0 * theme::GRID;
 const PANEL_WIDTH: f32 = 68.0 * theme::GRID;
-const LABEL_WIDTH: f32 = 10.0 * theme::GRID;
+pub(crate) const LABEL_WIDTH: f32 = 10.0 * theme::GRID;
 const RULER_HEIGHT: f32 = 5.0 * theme::GRID;
 const EDGE_GRAB: f32 = 1.5 * theme::GRID;
 const FLAG: f32 = 2.0 * theme::GRID;
@@ -70,11 +70,15 @@ impl Default for ClipViewState {
 }
 
 impl ClipViewState {
-    fn x_of(&self, r: Rect, frame: f64) -> f32 {
+    pub(crate) fn frames_per_px(&self) -> f64 {
+        self.frames_per_px
+    }
+
+    pub(crate) fn x_of(&self, r: Rect, frame: f64) -> f32 {
         r.left() + ((frame - self.scroll) / self.frames_per_px) as f32
     }
 
-    fn frame_of(&self, r: Rect, x: f32) -> f64 {
+    pub(crate) fn frame_of(&self, r: Rect, x: f32) -> f64 {
         self.scroll + (x - r.left()) as f64 * self.frames_per_px
     }
 
@@ -108,6 +112,9 @@ fn select_range(nova: &Nova) -> Option<TickRange> {
 /// Commands that mean something else when the Clip View has the keyboard. `false` when the
 /// command is not one of them.
 pub fn run(nova: &mut Nova, action: Action) -> bool {
+    if crate::clip_envelope::editing(nova).is_some() && crate::automation_lane::run(nova, action, None) {
+        return true;
+    }
     if crate::note_tools::run(nova, action) {
         return true;
     }
@@ -195,13 +202,27 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         if nova.notes.tools.tab == crate::note_tools::Tab::Clip {
             properties(nova, &mut child, &p, &clips);
             crate::note_tools::scale_row(nova, &mut child, &shown);
+        } else if nova.notes.tools.tab == crate::note_tools::Tab::Envelopes {
+            crate::clip_envelope::panel(nova, &mut child);
         } else {
             crate::note_tools::panel(nova, &mut child, &shown);
         }
         crate::note_editor::show(nova, ui, editor);
         return;
     }
-    properties(nova, &mut child, &p, &clips);
+    child.horizontal(|ui| {
+        for (on, text) in [(false, s::TAB_CLIP), (true, s::TAB_ENVELOPES)] {
+            let there = nova.automation.clip.audio == on;
+            if small_toggle(ui, there, text, &s::show_tab(text), th.accent, &s::show_tab(text)).clicked() {
+                nova.automation.clip.audio = on;
+            }
+        }
+    });
+    if nova.automation.clip.audio {
+        crate::clip_envelope::panel(nova, &mut child);
+    } else {
+        properties(nova, &mut child, &p, &clips);
+    }
 
     nova.clip_view.width = editor.width();
     let range = select_range(nova);
@@ -253,7 +274,7 @@ fn properties(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement]) {
 
     if let Some(m) = first.clip.midi() {
         if clips.len() == 1 {
-            window_rows(nova, ui, p, first, m.window);
+            window_rows(nova, ui, p, first, m.window, None);
         }
         return;
     }
@@ -335,7 +356,7 @@ fn color_menu(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[Placemen
     });
 }
 
-fn row_label(ui: &mut Ui, text: &str) {
+pub(crate) fn row_label(ui: &mut Ui, text: &str) {
     let th = Theme::current(ui.ctx());
     let (r, _) = ui.allocate_exact_size(vec2(LABEL_WIDTH, theme::CONTROL_HEIGHT), Sense::hover());
     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, theme::body(theme::SIZE_BODY), th.text2);
@@ -415,26 +436,34 @@ fn beat_edge_row(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge:
 }
 
 /// Start, end and loop of a MIDI clip.
-fn window_rows(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, w: Window) {
+/// Start and loop of a clip, or of one of its envelopes that has its own.
+pub(crate) fn window_rows(
+    nova: &mut Nova,
+    ui: &mut Ui,
+    p: &Project,
+    c: &Placement,
+    w: Window,
+    own: Option<nova_core::clip_envelope::ClipParam>,
+) {
     let meter = clip_meter(p, c);
     let change = |nova: &mut Nova, (began, ended): (bool, bool), new: Option<Window>| {
         if began {
             nova.history.begin_gesture(s::UNDO_CLIP_LOOP);
         }
         if let Some(new) = new {
-            nova.history.edit(s::UNDO_CLIP_LOOP, |p| edit::set_window(p, c.id, new));
+            nova.history.edit(s::UNDO_CLIP_LOOP, |p| crate::clip_envelope::set_window(p, c.id, own, new));
         }
         if ended {
             nova.history.end_gesture();
         }
     };
-    if w.looped {
+    if w.looped || own.is_some() {
         ui.horizontal(|ui| {
             row_label(ui, s::CLIP_START);
             let (new, began, ended) =
                 crate::control_bar::position_fields(ui, &meter, w.start, s::CLIP_START_BEATS, true);
             // Past the loop's end, the loop would never play.
-            let new = new.map(|t| Window { start: t.min(w.brace.end() - Ticks(1)), ..w });
+            let new = new.map(|t| Window { start: if w.looped { t.min(w.brace.end() - Ticks(1)) } else { t }, ..w });
             change(nova, (began, ended), new);
         });
     } else {
@@ -570,7 +599,11 @@ fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placeme
 
     ruler_input(nova, ui, ruler, p, c, file_frames);
     let region = edit::source_region(p, c);
-    wave_input(nova, ui, wave, c, region, file_frames);
+    let enveloped = crate::clip_envelope::shown(nova).is_some();
+    let resp = wave_input(nova, ui, wave, c, region, file_frames, !enveloped);
+    if enveloped {
+        crate::clip_envelope::edit(nova, ui, &resp, wave);
+    }
     // The region after this frame's input.
     let now = nova.project().clone();
     let Some((_, c)) = edit::find(&now, c.id) else { return };
@@ -617,6 +650,7 @@ fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placeme
         let flag = vec![pos2(x, wave.top()), pos2(x + dir * FLAG, wave.top() + FLAG / 2.0), pos2(x, wave.top() + FLAG)];
         painter.add(egui::Shape::convex_polygon(flag, th.accent, Stroke::NONE));
     }
+    crate::clip_envelope::draw(nova, ui, wave);
     if nova.status.playing
         && let Some(f) = frame_at_tick(&now, c, nova.status.position)
     {
@@ -711,15 +745,23 @@ fn ruler_input(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placement
     }
 }
 
-/// Waveform: the Start and End markers drag, wheel and pinch scroll and zoom.
-fn wave_input(nova: &mut Nova, ui: &mut Ui, r: Rect, c: &Placement, region: (i64, i64), file_frames: f64) {
+/// Waveform: the Start and End `markers` drag, wheel and pinch scroll and zoom.
+fn wave_input(
+    nova: &mut Nova,
+    ui: &mut Ui,
+    r: Rect,
+    c: &Placement,
+    region: (i64, i64),
+    file_frames: f64,
+    markers: bool,
+) -> egui::Response {
     let resp = ui.interact(r, ui.scope_id().with("clip-wave"), Sense::click_and_drag());
     let v = &nova.clip_view;
     let (x0, x1) = (v.x_of(r, region.0 as f64), v.x_of(r, region.1 as f64));
     let hit = |x: f32| {
         // On a clip narrower than the grab zones, the side of the pointer decides.
         let (d0, d1) = ((x - x0).abs(), (x - x1).abs());
-        if d0.min(d1) > EDGE_GRAB {
+        if !markers || d0.min(d1) > EDGE_GRAB {
             None
         } else if d0 < d1 || (d0 == d1 && x < x0) {
             Some(Edge::Start)
@@ -766,4 +808,5 @@ fn wave_input(nova: &mut Nova, ui: &mut Ui, r: Rect, c: &Placement, region: (i64
     let v = &mut nova.clip_view;
     let page = r.width() as f64 * v.frames_per_px;
     v.scroll = v.scroll.clamp(-page * 0.9, (file_frames - page * 0.1).max(0.0));
+    resp
 }

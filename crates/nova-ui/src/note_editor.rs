@@ -11,7 +11,7 @@ use egui_phosphor::regular as icon;
 use nova_core::arrangement::{Placement, PlacementId};
 use nova_core::edit;
 use nova_core::note_ops::MIN_LEN;
-use nova_core::notes::{Midi, Note, NoteId};
+use nova_core::notes::{Midi, Note, NoteId, Window};
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{Meter, PPQ, Ticks};
 
@@ -391,8 +391,13 @@ pub fn clips(nova: &Nova) -> Vec<Shown> {
     let several = found.len() > 1;
     let ed = &nova.notes;
     let active = found.iter().find(|c| Some(c.id) == ed.active).or(found.first()).map(|c| c.id);
+    let own = active.and_then(|id| crate::clip_envelope::own_window(nova, id));
     let shown = found.into_iter().filter_map(|c| {
-        let midi = c.clip.midi()?.clone();
+        let mut midi = c.clip.midi()?.clone();
+        // The region being edited is that of the envelope, when it has one.
+        if let Some((_, w)) = own.filter(|_| Some(c.id) == active) {
+            midi.window = w;
+        }
         let w = midi.window;
         let heard = if w.looped && w.brace.end() > w.start && w.brace.end() - w.start < c.len {
             TickRange::new(w.start.min(w.brace.start), w.brace.end())
@@ -469,7 +474,13 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     keys_input(nova, ui, Rect::from_min_max(pos2(body.left(), grid.top()), grid.left_bottom()), &clips);
     let resp = ui.interact(grid, ui.scope_id().with("note-grid"), Sense::click_and_drag());
     resp.widget_info(|| WidgetInfo::labeled(Role::GenericContainer, true, s::NOTE_EDITOR));
-    grid_input(nova, ui, &resp, &clips, &m);
+    let enveloped = crate::clip_envelope::shown(nova).is_some();
+    if enveloped {
+        wheel(nova, ui, &resp);
+        crate::clip_envelope::edit(nova, ui, &resp, grid);
+    } else {
+        grid_input(nova, ui, &resp, &clips, &m);
+    }
     stretch_input(nova, ui, handles, &clips, &m);
     let mut y = grid.bottom();
     let open: f32 = nova.notes.lanes.iter().filter(|l| l.0).map(|l| l.1).sum();
@@ -490,6 +501,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     draw_ruler(nova, ui, ruler, &m);
     draw_braces(nova, ui, braces, &clips);
     draw_grid(nova, ui, grid, &clips, &m);
+    crate::clip_envelope::draw(nova, ui, grid);
     draw_keys(nova, ui, Rect::from_min_max(pos2(body.left(), grid.top()), grid.left_bottom()), &clips);
     draw_handles(nova, ui, handles, &clips);
     for (lane, r) in lane_rects {
@@ -707,9 +719,9 @@ fn brace_input(nova: &mut Nova, ui: &mut Ui, r: Rect, clips: &[Shown], m: &Meter
             BracePart::Start => TickRange::new((brace0.start + d).min(brace0.end() - Ticks::beat(32)), brace0.end()),
             BracePart::End => TickRange { start: brace0.start, len: (brace0.len + d).max(Ticks::beat(32)) },
         };
-        nova.history.edit(s::UNDO_CLIP_LOOP, |p| {
-            edit::edit_midi(p, clip, |m| m.window.brace = brace);
-        });
+        let own = crate::clip_envelope::own_window(nova, clip).map(|o| o.0);
+        let w = Window { brace, ..c.midi.window };
+        nova.history.edit(s::UNDO_CLIP_LOOP, |p| crate::clip_envelope::set_window(p, clip, own, w));
     }
     if resp.drag_stopped() {
         nova.history.end_gesture();
@@ -1016,7 +1028,8 @@ fn drag(
             let to = nova.notes.snap(m, t, mods.alt) - c.origin;
             let mut w = c.midi.window;
             w.start = to.min(w.brace.end() - Ticks(1));
-            nova.history.edit(s::UNDO_CLIP_REGION, |p| edit::set_window(p, id, w));
+            let own = crate::clip_envelope::own_window(nova, id).map(|o| o.0);
+            nova.history.edit(s::UNDO_CLIP_REGION, |p| crate::clip_envelope::set_window(p, id, own, w));
         }
         Some(Drag::Range { t0, row0, keep }) => {
             let t1 = nova.notes.snap(m, t, mods.alt);

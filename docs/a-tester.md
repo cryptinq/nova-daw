@@ -82,3 +82,15 @@ Lancement : `pw-jack cargo run --release -p nova-app`. `Ctrl+Shift+T` crée une 
 - [ ] **Pas à pas.** Piste armée, casque actif : tiens un accord et appuie sur `→`.
 - [ ] **Capture MIDI.** Projet vide, à l'arrêt, joue quatre mesures régulières puis `Ctrl+Shift+C` : le tempo trouvé doit être le tien.
 - [ ] **Fichiers `.mid`.** Dépose un fichier à plusieurs pistes. Clic droit sur un clip, « Export MIDI Clip… », et ouvre le résultat dans un autre logiciel.
+
+## Phase 6 : automation
+
+Lancement : `pw-jack cargo run --release -p nova-app`. `A` montre et cache l'automation.
+
+- [ ] **Dessiner.** Double-clic pour ajouter un point, glisse un segment, `Alt` pour le courber, `B` pour dessiner. Les gestes doivent être ceux de Live.
+- [ ] **À l'oreille.** Automatise le volume, le pan et le filtre d'un plugin en rampes lentes, puis rapides : ni escalier, ni clic.
+- [ ] **Enregistrer.** « Automation Arm », `F9`, bouge un fader puis un réglage dans la fenêtre d'un plugin. Au relâchement, l'ancienne automation reprend. `Ctrl+Z` retire le geste.
+- [ ] **Suspendre.** À la lecture, bouge un réglage automatisé : son point devient gris. « Re-Enable Automation » le rétablit.
+- [ ] **Tempo.** Automatise Song Tempo sur Main : le métronome suit sans décrocher.
+- [ ] **Enveloppes de clip.** Vue Clip, onglet « Envelopes ». Sur un clip audio, creuse le gain. Sur un clip MIDI, dessine la modulation, « Linked » puis une boucle plus courte que le clip : les deux boucles se décalent.
+- [ ] **Molette de modulation.** Enregistre-la avec des notes : l'enveloppe se voit dans l'onglet et se rejoue à l'identique.

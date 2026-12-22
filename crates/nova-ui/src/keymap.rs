@@ -298,6 +298,7 @@ pub fn default_table() -> Vec<Binding> {
         clip(Action::Duplicate, CMD, Key::D),
         clip(Action::Delete, NONE, Key::Delete),
         clip(Action::Delete, NONE, Key::Backspace),
+        clip(Action::ClearEnvelope, CMD, Key::Backspace),
         clip(Action::CutTime, CMD_SHIFT, Key::X),
         clip(Action::PasteTime, CMD_SHIFT, Key::V),
         clip(Action::DuplicateTime, CMD_SHIFT, Key::D),

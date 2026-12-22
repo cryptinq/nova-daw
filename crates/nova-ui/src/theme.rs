@@ -17,6 +17,8 @@ pub struct Theme {
     pub rec: Color32,
     pub solo: Color32,
     pub automation: Color32,
+    /// Envelopes of clips.
+    pub modulation: Color32,
     /// One-pixel separators.
     pub line: Color32,
     /// Text drawn on top of `accent` or a track colour.
@@ -41,6 +43,7 @@ impl Theme {
         rec: Color32::from_rgb(0xFF, 0x5D, 0x5D),
         solo: Color32::from_rgb(0x6F, 0xA8, 0xFF),
         automation: Color32::from_rgb(0xFF, 0x8A, 0x7A),
+        modulation: Color32::from_rgb(0x6C, 0xC4, 0xFF),
         line: Color32::from_rgb(0x33, 0x36, 0x3C),
         on_accent: Color32::from_rgb(0x17, 0x18, 0x1B),
         meter: Color32::from_rgb(0x5F, 0xD3, 0x8D),

@@ -12,7 +12,7 @@ use nova_core::project::{MAIN, Project, TickRange};
 use nova_core::time::Ticks;
 
 use crate::app::Nova;
-use crate::automation_lane::{Drag, Menu, Row};
+use crate::automation_lane::{Drag, Menu, Of, Row};
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -45,7 +45,7 @@ struct Take {
 #[derive(Debug, Clone, Default)]
 pub struct Copied {
     pub len: Ticks,
-    pub lanes: Vec<(ParamId, Vec<Point>)>,
+    pub lanes: Vec<(Of, Vec<Point>)>,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +66,8 @@ pub struct AutomationUi {
     pub(crate) copied: Option<Copied>,
     /// A lane header being moved.
     pub(crate) moving: Option<(TrackId, usize)>,
+    /// Those of the Clip View.
+    pub clip: crate::clip_envelope::ClipEnvelopeUi,
     /// Envelopes drawn in the last frame.
     pub rows: Vec<Row>,
     /// When the key of Draw Mode went down.
@@ -285,7 +287,7 @@ pub fn text(nova: &Nova, p: &Project, id: ParamId, v: f64) -> String {
     }
 }
 
-fn number(text: &str) -> Option<f64> {
+pub(crate) fn number(text: &str) -> Option<f64> {
     let t = text.trim().replace(',', ".");
     let end = t.char_indices().find(|(i, c)| !(c.is_ascii_digit() || *c == '.' || *i == 0 && "+-".contains(*c)));
     t[..end.map_or(t.len(), |e| e.0)].parse().ok()
@@ -329,14 +331,14 @@ pub fn parse(nova: &Nova, p: &Project, id: ParamId, typed: &str) -> Option<f64> 
 }
 
 /// The mixer or a device, with its parameters.
-struct Group {
-    name: String,
+pub(crate) struct Group {
+    pub name: String,
     /// `None`: the mixer.
-    device: Option<nova_core::arrangement::DeviceId>,
-    params: Vec<ParamId>,
+    pub device: Option<nova_core::arrangement::DeviceId>,
+    pub params: Vec<ParamId>,
 }
 
-fn groups(nova: &Nova, p: &Project, t: &Track) -> Vec<Group> {
+pub(crate) fn groups(nova: &Nova, p: &Project, t: &Track) -> Vec<Group> {
     let mut mixer = vec![ParamId::Volume];
     match t.mixer.pan {
         Pan::Stereo(_) => mixer.push(ParamId::Pan),
@@ -580,6 +582,12 @@ pub fn mark(nova: &mut Nova, ui: &Ui, r: &Response, track: TrackId, id: ParamId)
     if let Some(color) = dot(ui, nova.project(), track, id) {
         let at = pos2(r.rect.left() + theme::GRID / 2.0, r.rect.top() + theme::GRID / 2.0);
         ui.painter().circle_filled(at, theme::GRID / 2.0, color);
+    }
+    let clips = nova.project().track(track).map_or(&[][..], |t| &t.clips);
+    let by = nova_core::clip_envelope::ClipParam::Track(id);
+    if clips.iter().any(|c| c.clip.envelopes.get(by).is_some()) {
+        let at = pos2(r.rect.right() - theme::GRID / 2.0, r.rect.top() + theme::GRID / 2.0);
+        ui.painter().circle_filled(at, theme::GRID / 2.0, Theme::current(ui.ctx()).modulation);
     }
     let lane = nova.automation.lanes(track).iter().any(|l| l.param == id);
     if nova.automation.on && (r.clicked() || r.drag_started()) && !lane {
