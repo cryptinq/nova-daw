@@ -8,8 +8,9 @@ use egui_phosphor::regular as icon;
 use nova_core::arrangement::{Device, DeviceId, TrackId};
 use nova_core::automation::ParamId;
 use nova_core::edit::device_mut;
-use nova_core::native::{Model, Native, Scale, eq};
+use nova_core::native::{Model, Native, Scale, Unit, eq};
 use nova_core::project::Project;
+use nova_core::scale::Scale as Scales;
 
 use crate::app::Nova;
 use crate::automation;
@@ -25,29 +26,57 @@ fn picture_width(m: Model, h: f32) -> f32 {
         Model::Eq => 96.0 * theme::GRID,
         Model::Filter => 60.0 * theme::GRID,
         Model::Compressor | Model::Saturator => h - TITLE - 2.0 * GAP + REDUCTION,
+        Model::Scale | Model::Velocity => h - TITLE - 2.0 * GAP,
         Model::Limiter => REDUCTION,
-        Model::Utility | Model::Delay | Model::Reverb => 0.0,
+        _ => 0.0,
     }
 }
 
 /// Room for a meter of what is taken away.
 const REDUCTION: f32 = 6.0 * theme::GRID;
 
-/// Controls shown, in order.
-fn cells(n: &Native, band: (usize, usize)) -> Vec<u32> {
-    let all = 0..n.model.specs().len() as u32;
-    if n.model != Model::Eq {
-        return all.collect();
+/// What a place among the controls holds.
+#[derive(Clone, Copy)]
+enum Cell {
+    Control(u32),
+    /// The buttons that move the pitch by a step.
+    Steps,
+    Learn,
+    Empty,
+}
+
+/// Controls shown, in order, `rows` to a column.
+fn cells(n: &Native, band: (usize, usize), rows: usize) -> Vec<Cell> {
+    let control = |k: usize| Cell::Control(k as u32);
+    let count = n.model.specs().len();
+    match n.model {
+        Model::Eq => {
+            let of = [eq::ON, eq::KIND, eq::FREQ, eq::GAIN, eq::Q].map(|k| eq::band(band.0, band.1, k));
+            let common = [eq::MODE, eq::ADAPTIVE, eq::SCALE, eq::OUTPUT, eq::OVERSAMPLE];
+            of.into_iter().chain(common).map(control).collect()
+        }
+        Model::Chord => {
+            use nova_core::native::notes::chord::*;
+            // A column for each note.
+            let empty = std::iter::repeat_n(Cell::Empty, rows.saturating_sub(3));
+            let of = |i| [SHIFT_1 + i, VEL_1 + i, CHANCE_1 + i].map(control);
+            let notes = (0..6).flat_map(|i| of(i).into_iter().chain(empty.clone()));
+            notes.chain((STRUM..count).map(control)).chain([Cell::Learn]).collect()
+        }
+        Model::Scale => (0..nova_core::native::notes::scale::MAP_0).map(control).collect(),
+        Model::Pitch => {
+            let mut all: Vec<Cell> = (0..count).map(control).collect();
+            all.insert(1, Cell::Steps);
+            all
+        }
+        _ => (0..count).map(control).collect(),
     }
-    let of = [eq::ON, eq::KIND, eq::FREQ, eq::GAIN, eq::Q].map(|k| eq::band(band.0, band.1, k));
-    let common = [eq::MODE, eq::ADAPTIVE, eq::SCALE, eq::OUTPUT, eq::OVERSAMPLE];
-    of.into_iter().chain(common).map(|k| k as u32).collect()
 }
 
 pub fn width(n: &Native, h: f32) -> f32 {
     let side = if n.model.side_input() { SIDE + GAP } else { 0.0 };
     let picture = picture_width(n.model, h);
-    let columns = cells(n, (0, 0)).len().div_ceil(rows(h)) as f32;
+    let columns = cells(n, (0, 0), rows(h)).len().div_ceil(rows(h)) as f32;
     side + picture + if picture > 0.0 { GAP } else { 0.0 } + columns * CELL.x + 2.0 * GAP
 }
 
@@ -131,6 +160,51 @@ fn acts(m: Model, v: &[f64], k: usize, keyed: bool) -> bool {
                 _ => true,
             }
         }
+        Model::Arpeggiator => {
+            use nova_core::native::notes::arpeggiator::*;
+            match k {
+                RATE => !on(SYNC),
+                DIVISION => on(SYNC),
+                DISTANCE => v[STEPS] > 0.0,
+                SCALE_ON => !on(USE_SCALE),
+                ROOT | SCALE => on(SCALE_ON) && !on(USE_SCALE),
+                INTERVAL => v[RETRIGGER] > 1.5,
+                DECAY | TARGET | VEL_RETRIGGER => on(VELOCITY),
+                _ => true,
+            }
+        }
+        Model::Chord => {
+            use nova_core::native::notes::{chord::*, shifts};
+            match k {
+                VEL_1..=VEL_6 => shifts(v)[k - VEL_1].is_some(),
+                CHANCE_1..=CHANCE_6 => shifts(v)[k - CHANCE_1].is_some(),
+                TENSION | CRESCENDO | DUPLICATES => v[STRUM] != 0.0,
+                _ => true,
+            }
+        }
+        Model::NoteLength => {
+            use nova_core::native::notes::note_length::*;
+            match k {
+                LENGTH => !on(LATCH) && !on(SYNC),
+                DIVISION => !on(LATCH) && on(SYNC),
+                SYNC | GATE => !on(LATCH),
+                RELEASE | DECAY | KEY_SCALE => on(TRIGGER) && !on(LATCH),
+                _ => true,
+            }
+        }
+        Model::Scale => {
+            use nova_core::native::notes::scale::*;
+            match k {
+                BASE | SCALE => !on(USE_SCALE),
+                FOLD => !on(USE_SCALE) && !on(SCALE),
+                _ => true,
+            }
+        }
+        Model::Velocity => {
+            use nova_core::native::notes::velocity::*;
+            v[MODE] < 1.5 || matches!(k, OPERATION | MODE | OUT_HI)
+        }
+        Model::Pitch | Model::Random => true,
         Model::Limiter => k != nova_core::native::limiter::RELEASE || !on(nova_core::native::limiter::AUTO),
     }
 }
@@ -153,17 +227,181 @@ pub fn body(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<D
             Model::Filter => filter_ui(nova, ui, area, d.id, &v, color),
             Model::Compressor => compressor_ui(nova, ui, area, d.id, &v, color),
             Model::Saturator => saturator_ui(ui, area, &v, color),
+            Model::Scale => matrix_ui(nova, ui, area, (track, d.id), &v, color),
+            Model::Velocity => velocity_ui(ui, area, &v, color),
             _ => reduction(nova, ui, area, d.id),
         }
         body.min.x += w + GAP;
     }
     let band = nova.device_view.bands.get(&d.id).copied().unwrap_or_default();
     let per_column = rows(body.height() + TITLE + 2.0 * GAP);
-    for (i, k) in cells(n, band).into_iter().enumerate() {
+    if n.model == Model::Chord {
+        learn(nova, p, track, d.id, &v);
+    }
+    for (i, c) in cells(n, band, per_column).into_iter().enumerate() {
         let at = vec2((i / per_column) as f32 * CELL.x, (i % per_column) as f32 * CELL.y);
         let r = Rect::from_min_size(body.min + at, CELL).shrink2(vec2(GAP / 2.0, 1.0));
-        cell(nova, ui, r, p, (track, d.id, k, acts(n.model, &v, k as usize, d.sidechain.is_some())), color);
+        match c {
+            Cell::Control(k) => {
+                cell(nova, ui, r, p, (track, d.id, k, acts(n.model, &v, k as usize, d.sidechain.is_some())), color);
+            }
+            Cell::Steps => step_buttons(nova, ui, r, d.id, &v),
+            Cell::Learn => {
+                let r = r.with_max_y(r.top() + theme::CONTROL_HEIGHT);
+                let on = nova.device_view.learning.as_ref().is_some_and(|l| l.0 == d.id);
+                let button = |ui: &mut Ui| widgets::small_toggle(ui, on, s::LEARN, s::LEARN, color, s::LEARN_TIP);
+                if ui.scope_builder(UiBuilder::new().max_rect(r), button).inner.clicked() {
+                    nova.device_view.learning = (!on).then(|| (d.id, Vec::new()));
+                }
+            }
+            Cell::Empty => {}
+        }
     }
+}
+
+/// The scale notes follow on a track: that of the clip at the playhead, or of the set.
+fn scale_there(nova: &Nova, p: &Project, track: TrackId) -> Scales {
+    let at = nova.shown_position();
+    let clip = p.track(track).and_then(|t| t.clips.iter().find(|c| c.start <= at && at < c.end()));
+    clip.and_then(|c| c.clip.midi()).map_or(p.scale, |m| m.scale)
+}
+
+/// Fills a chord with the keys held: the first is its root, the others its notes.
+fn learn(nova: &mut Nova, p: &Project, track: TrackId, id: DeviceId, v: &[f64]) {
+    use nova_core::native::notes::{chord::*, current};
+    let Some((learner, mut held)) = nova.device_view.learning.take() else { return };
+    if learner == id {
+        let state = nova.compiler.state().cloned();
+        let find = |c: &nova_engine::graph::ChainMeters| c.devices.iter().find(|(d, _)| *d == id).map(|d| d.1.keys());
+        let keys = state.as_ref().and_then(|s| s.chain(track)).and_then(find).unwrap_or(0);
+        if keys == 0 {
+            held.clear();
+        }
+        let before = held.len();
+        let new: Vec<u8> = (0..128).filter(|k| keys & 1 << k != 0 && !held.contains(k)).collect();
+        held.extend(new);
+        held.truncate(7);
+        if held.len() > before.max(1) {
+            let scale = current(v[USE_SCALE], scale_there(nova, p, track));
+            let by = |k: u8| scale.map_or(i32::from(k) - i32::from(held[0]), |s| s.degrees_between(held[0], k));
+            let shift = |i: usize| {
+                let x = held.get(i + 1).map_or(0, |k| by(*k));
+                ((SHIFT_1 + i) as u32, Model::Chord.specs()[SHIFT_1 + i].place(f64::from(x)))
+            };
+            set_parameters(nova, id, &(0..6).map(shift).collect::<Vec<_>>());
+        }
+    }
+    nova.device_view.learning = Some((learner, held));
+}
+
+fn step_buttons(nova: &mut Nova, ui: &mut Ui, r: Rect, id: DeviceId, v: &[f64]) {
+    use nova_core::native::notes::pitch::*;
+    let r = r.with_max_y(r.top() + theme::CONTROL_HEIGHT);
+    ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+        ui.horizontal_centered(|ui| {
+            for (text, name, by) in [(icon::MINUS, s::STEP_DOWN, -1.0), (icon::PLUS, s::STEP_UP, 1.0)] {
+                let b = ui.button(text);
+                b.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+                if b.on_hover_text(name).clicked() {
+                    let to = Model::Pitch.specs()[PITCH].place(v[PITCH] + by * v[WIDTH]);
+                    set_parameters(nova, id, &[(PITCH as u32, to)]);
+                }
+            }
+        });
+    });
+}
+
+/// Where each key of the octave goes: from left to right what comes in, from the bottom what
+/// comes out.
+fn matrix_ui(
+    nova: &mut Nova,
+    ui: &mut Ui,
+    area: Rect,
+    (track, id): (TrackId, DeviceId),
+    v: &[f64],
+    color: egui::Color32,
+) {
+    use nova_core::native::notes::{current, grid, scale::*};
+    let th = Theme::current(ui.ctx());
+    let clip = scale_there(nova, nova.history.project(), track);
+    let (root, map) = grid(v, clip);
+    let r = Rect::from_min_size(area.min, egui::Vec2::splat(area.height()));
+    let size = r.width() / 13.0;
+    let resp = ui.interact(r, ui.scope_id().with("matrix"), Sense::click());
+    resp.widget_info(|| {
+        let mut w = WidgetInfo::labeled(Role::Image, true, s::NOTE_MATRIX);
+        let text = |x: &Option<i32>| x.map_or("-", |x| s::pitch_class((root + x) as u8));
+        w.current_text_value = Some(map.iter().map(text).collect::<Vec<_>>().join(" "));
+        w
+    });
+    let black = |x: i32| s::pitch_class((root + x) as u8).len() > 1;
+    let place = |x: i32, y: i32| {
+        let at = pos2(r.left() + x as f32 * size, r.bottom() - (y + 1) as f32 * size);
+        Rect::from_min_size(at, egui::Vec2::splat(size)).shrink(0.5)
+    };
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 0.0, th.line);
+    for x in 0..13 {
+        // The octave does as the root.
+        let to = map[(x % 12) as usize].map(|y| y + x / 12 * 12);
+        for y in 0..13 {
+            let fill = if to == Some(y) {
+                color
+            } else if black(x) || black(y) {
+                th.lane
+            } else {
+                th.raised
+            };
+            p.rect_filled(place(x, y), 0.0, fill);
+        }
+    }
+    let follows = current(v[USE_SCALE], clip).is_some();
+    if resp.clicked()
+        && !follows
+        && let Some(at) = resp.interact_pointer_pos()
+    {
+        let x = ((at.x - r.left()) / size) as usize;
+        let y = ((r.bottom() - at.y) / size) as i32;
+        // The octave is a picture of the root.
+        if x < 12 {
+            let mut map = map;
+            map[x] = (map[x] != Some(y)).then_some(y);
+            let specs = Model::Scale.specs();
+            let cell = |(i, to): (usize, Option<i32>)| {
+                ((MAP_0 + i) as u32, specs[MAP_0 + i].place(f64::from(to.map_or(0, |y| y + 1))))
+            };
+            // From now on a map of the user's own.
+            let mut all: Vec<(u32, f64)> = map.into_iter().enumerate().map(cell).collect();
+            all.push((SCALE as u32, 0.0));
+            set_parameters(nova, id, &all);
+        }
+    }
+    resp.on_hover_text(s::NOTE_MATRIX_TIP);
+}
+
+/// What each velocity becomes, and how far chance takes it.
+fn velocity_ui(ui: &mut Ui, area: Rect, v: &[f64], color: egui::Color32) {
+    use nova_core::native::notes::{curved, velocity::*};
+    let th = Theme::current(ui.ctx());
+    let r = Rect::from_min_size(area.min, egui::Vec2::splat(area.height()));
+    let resp = ui.interact(r, ui.scope_id().with("curve"), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, s::VELOCITY_CURVE));
+    let p = ui.painter_at(r);
+    p.rect(r, theme::RADIUS, th.lane, Stroke::new(1.0, th.line), StrokeKind::Inside);
+    let (low, high) = (v[OUT_LOW].min(v[OUT_HI]), v[OUT_LOW].max(v[OUT_HI]));
+    let y = |x: f64| r.bottom() - r.height() * (x.clamp(low, high) / 127.0) as f32;
+    let points = (0..=127).filter_map(|i| {
+        let x = r.left() + r.width() * i as f32 / 127.0;
+        Some((x, curved(v, f64::from(i))?))
+    });
+    let points: Vec<(f32, f64)> = points.collect();
+    if v[RANDOM] > 0.0 {
+        for (x, to) in &points {
+            let line = [pos2(*x, y(to - v[RANDOM])), pos2(*x, y(to + v[RANDOM]))];
+            p.line_segment(line, Stroke::new(r.width() / 127.0 + 0.5, th.line));
+        }
+    }
+    p.add(egui::Shape::line(points.iter().map(|(x, to)| pos2(*x, y(*to))).collect(), Stroke::new(1.5, color)));
 }
 
 const LOW: f64 = 10.0;
@@ -468,6 +706,22 @@ fn saturator_ui(ui: &mut Ui, area: Rect, v: &[f64], color: egui::Color32) {
     p.add(egui::Shape::line((0..=n).map(at).collect(), Stroke::new(1.5, color)));
 }
 
+/// Whether a control counts the degrees of a scale.
+fn in_degrees(nova: &Nova, p: &Project, track: TrackId, n: &Native, k: u32) -> bool {
+    use nova_core::native::notes::{arpeggiator as arp, chord, current, pitch, random};
+    let k = k as usize;
+    let on = |k: usize| n.value(k as u32).unwrap_or(0.0);
+    let follows = match n.model {
+        Model::Arpeggiator if k == arp::DISTANCE && on(arp::USE_SCALE) < 0.5 => return on(arp::SCALE_ON) > 0.5,
+        Model::Arpeggiator if k == arp::DISTANCE => arp::USE_SCALE,
+        Model::Chord if k <= chord::SHIFT_6 => chord::USE_SCALE,
+        Model::Pitch if k <= pitch::WIDTH => pitch::USE_SCALE,
+        Model::Random if k == random::INTERVAL => random::USE_SCALE,
+        _ => return false,
+    };
+    current(on(follows), scale_there(nova, p, track)).is_some()
+}
+
 /// One control: a switch, a list or a bar.
 pub fn cell(
     nova: &mut Nova,
@@ -543,7 +797,11 @@ pub fn cell(
             ui.interact(r.with_max_x(at.left()), ui.scope_id().with("name"), Sense::click())
         }
         _ => {
-            let text = params::text(nova, p, id, k, v);
+            let mut text = params::text(nova, p, id, k, v);
+            // Steps of a scale rather than semitones.
+            if spec.unit == Unit::Semitones && in_degrees(nova, p, track, n, k) {
+                text = text.replace(" st", s::DEGREES_SHORT);
+            }
             let slide = Slide { label: name, pos: v as f32, default: spec.start() as f32, text, enabled: free };
             let out = slide.short_bar(ui, r.size(), color, &short);
             gesture(nova, &out, s::UNDO_PARAMETER, |nova, pos| set_parameters(nova, id, &[(k, f64::from(pos))]));

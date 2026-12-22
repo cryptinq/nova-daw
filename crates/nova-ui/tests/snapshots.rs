@@ -1097,6 +1097,69 @@ fn native_audio_effects() {
 }
 
 #[test]
+fn native_midi_effects() {
+    use nova_core::native::Model;
+    use nova_core::native::notes::{chord, scale, velocity};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let sets: [(&str, &[Model]); 3] = [
+        ("notes_1", &[Model::Arpeggiator, Model::Pitch, Model::Random]),
+        ("notes_2", &[Model::Scale, Model::Velocity, Model::NoteLength]),
+        ("notes_3", &[Model::Chord]),
+    ];
+    for (name, models) in sets {
+        let mut h = native_harness(1.0, &[]);
+        let n = h.state_mut();
+        n.history.edit("setup", |p| {
+            nova_core::edit::add_track(p, nova_core::arrangement::TrackKind::Midi, None);
+        });
+        let track = n.project().tracks.iter().find(|t| t.kind == nova_core::arrangement::TrackKind::Midi).unwrap().id;
+        n.arrange.selection = nova_ui::arrange::Selection::Tracks(vec![track]);
+        h.run_steps(2);
+        models.iter().for_each(|m| nova_ui::device_view::add_native(h.state_mut(), *m));
+        let n = h.state_mut();
+        n.history.edit("setup", |p| {
+            let ids: Vec<_> = p.track(track).unwrap().chain.iter().map(|d| d.id).collect();
+            for id in ids {
+                let n = nova_core::edit::device_mut(p, id).unwrap().native_mut().unwrap();
+                match n.model {
+                    Model::Chord => {
+                        n.set(chord::SHIFT_1, 4.0);
+                        n.set(chord::SHIFT_2, 7.0);
+                        n.set(chord::STRUM, 60.0);
+                    }
+                    Model::Scale => n.set(scale::SCALE, 2.0),
+                    Model::Velocity => {
+                        n.set(velocity::OUT_LOW, 40.0);
+                        n.set(velocity::DRIVE, 15.0);
+                        n.set(velocity::RANDOM, 12.0);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        n.device_view.selected.clear();
+        h.run_steps(3);
+        assert_named(&h);
+        results.add(h.try_snapshot(format!("native_{name}")));
+        if name == "notes_2" {
+            // A click makes the scale the user's own: the root goes nowhere, the rest stays.
+            let r = h.get_by_label("Note Matrix").rect();
+            let at = r.left_bottom() + egui::vec2(r.width() / 26.0, -r.width() / 26.0);
+            h.hover_at(at);
+            h.run_steps(1);
+            h.drag_at(at);
+            h.drop_at(at);
+            h.run_steps(2);
+            let p = h.state().project();
+            let d = p.track(track).unwrap().chain.iter().find_map(|d| d.native().filter(|n| n.model == Model::Scale));
+            let v: Vec<f64> = d.unwrap().values().zip(Model::Scale.specs()).map(|(v, s)| s.plain(v)).collect();
+            let (root, grid) = nova_core::native::notes::grid(&v, Default::default());
+            assert_eq!((root, v[scale::SCALE], grid[0], grid[3], grid[4]), (0, 0.0, None, Some(3), Some(3)));
+        }
+    }
+}
+
+#[test]
 fn the_eq_is_shaped_with_its_handles() {
     use nova_core::native::{Model, eq};
     let mut h = native_harness(1.0, &[Model::Eq]);

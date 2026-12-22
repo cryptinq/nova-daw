@@ -520,16 +520,7 @@ pub const UNDO_QUANTIZE_NOTES: &str = "Quantize";
 pub const UNDO_DOUBLE_LOOP: &str = "Duplicate Loop";
 pub const UNDO_SCALE: &str = "Change Scale";
 
-const PITCHES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-
-pub fn pitch_class(k: u8) -> &'static str {
-    PITCHES[k as usize % 12]
-}
-
-/// 60 is C3.
-pub fn key_name(k: u8) -> String {
-    format!("{}{}", pitch_class(k), k as i32 / 12 - 2)
-}
+pub use nova_core::midi::{key_name, pitch_class};
 
 pub fn show_lane(name: &str) -> String {
     format!("Show the {name} lane")
@@ -648,6 +639,13 @@ pub fn native_short(key: &'static str) -> String {
         ("Stereo Link", "Link"),
         ("LFO Stereo", "LFO St."),
         ("Bass Frequency", "Bass Freq"),
+        ("Use Current Scale", "Clip Scale"),
+        ("Velocity Retrigger", "Vel Retrig"),
+        ("Strum Duplicates", "Duplicates"),
+        ("Release Velocity", "Rel. Vel."),
+        ("Velocity ", "Vel "),
+        ("Operation", "Acts On"),
+        ("Scale Name", "Scale"),
         ("LFO Shape", "Shape"),
         ("Post Clip", "Post"),
     ] {
@@ -668,6 +666,15 @@ pub const GAIN_REDUCTION: &str = "Gain Reduction";
 pub const REDUCTION_SHORT: &str = "GR";
 pub const LEFT_RIGHT: [&str; 2] = ["L", "R"];
 pub const MID_SIDE: [&str; 2] = ["M", "S"];
+pub const VELOCITY_CURVE: &str = "Velocity Curve";
+pub const NOTE_MATRIX: &str = "Note Matrix";
+pub const NOTE_MATRIX_TIP: &str = "Columns: notes in; rows: notes out. Click to move or remove a note";
+pub const STEP_UP: &str = "Step Up";
+pub const STEP_DOWN: &str = "Step Down";
+pub const LEARN: &str = "Learn";
+pub const LEARN_TIP: &str = "Hold keys: the first is the root, the others fill the shifts";
+/// Of a scale, after a number.
+pub const DEGREES_SHORT: &str = " sd";
 pub const EQ_BAND_TIP: &str = "Click to edit the band, click again to turn it on or off";
 pub const EQ_AUDITION: &str = "Audition Mode";
 pub const EQ_AUDITION_TIP: &str = "Hold a handle to hear its band alone";

@@ -10,6 +10,7 @@ pub mod clip;
 pub mod graph;
 pub mod live;
 pub mod native;
+mod note_effects;
 pub mod notes;
 pub mod offline;
 pub mod plan;

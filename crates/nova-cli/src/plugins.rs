@@ -243,6 +243,7 @@ impl Feed {
             let params = std::mem::take(&mut self.params);
             let aux = &mut self.aux;
             let block = Block {
+                scale: Default::default(),
                 side: None,
                 transport,
                 events: &notes,

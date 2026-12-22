@@ -48,6 +48,8 @@ pub struct RenderPlan {
     pub meter: Meter,
     /// Loop range on the song timeline, in samples from tick 0, when the loop is on.
     pub loop_samples: Option<(i64, i64)>,
+    /// Of the set.
+    pub scale: nova_core::scale::Scale,
     pub click: ClickPlan,
     pub graph: GraphPlan,
     /// Recording adds to the clips instead of replacing them.
@@ -496,6 +498,7 @@ impl RenderPlan {
             tempo_id: cache.tempo_id,
             meter,
             loop_samples,
+            scale: project.scale,
             click,
             graph,
             overdub: project.overdub,

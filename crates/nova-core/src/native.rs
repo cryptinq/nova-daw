@@ -25,6 +25,7 @@ macro_rules! ids {
 }
 
 mod effects;
+pub mod notes;
 
 pub use effects::{DIVISIONS, QUARTERS, WAVES, compressor, delay, eq, filter, limiter, reverb, saturator, utility};
 
@@ -48,6 +49,13 @@ pub enum Model {
     Reverb,
     Saturator,
     Limiter,
+    Arpeggiator,
+    Chord,
+    NoteLength,
+    Pitch,
+    Random,
+    Scale,
+    Velocity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +75,8 @@ pub enum Unit {
     Octaves,
     /// A balance: left, centre, right.
     Pan,
+    /// A key: C3 is 60.
+    Key,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,6 +203,8 @@ impl Spec {
             (_, Unit::Ms) if x >= 999.5 => format!("{} s", short(x / 1000.0)),
             (_, Unit::Ms) => format!("{} ms", short(x)),
             (_, Unit::Percent) => format!("{x:.0} %"),
+            // A width has no sign.
+            (Scale::Whole { min, .. }, Unit::Semitones) if min >= 0.0 || x == 0.0 => format!("{x:.0} st"),
             (_, Unit::Semitones) => format!("{x:+.0} st"),
             (_, Unit::Cents) => format!("{x:+.0} ct"),
             (_, Unit::Degrees) => format!("{x:.0}°"),
@@ -201,6 +213,7 @@ impl Spec {
             (_, Unit::Octaves) => format!("{} oct", short(x)),
             (_, Unit::Pan) if x.abs() < 0.5 => "C".to_owned(),
             (_, Unit::Pan) => format!("{:.0}{}", x.abs(), if x < 0.0 { "L" } else { "R" }),
+            (_, Unit::Key) => crate::midi::key_name(x as u8),
             (Scale::Whole { .. }, Unit::None) => format!("{x:.0}"),
             (_, Unit::None) => short(x),
         }
@@ -228,6 +241,11 @@ impl Spec {
         }
         if t.starts_with("inf") {
             return Some(1.0);
+        }
+        if self.unit == Unit::Key
+            && let Some(k) = (0..128).find(|k| crate::midi::key_name(*k).to_lowercase() == t)
+        {
+            return Some(self.place(f64::from(k)));
         }
         let end = t.find(|c: char| !(c.is_ascii_digit() || "+-., ".contains(c))).unwrap_or(t.len());
         let x: f64 = t[..end].trim().replace(',', ".").parse().ok()?;
@@ -259,7 +277,14 @@ const fn choice(name: &'static str, all: &'static [&'static str], default: usize
 }
 
 impl Model {
-    pub const ALL: [Model; 8] = [
+    pub const ALL: [Model; 15] = [
+        Model::Arpeggiator,
+        Model::Chord,
+        Model::NoteLength,
+        Model::Pitch,
+        Model::Random,
+        Model::Scale,
+        Model::Velocity,
         Model::Compressor,
         Model::Delay,
         Model::Eq,
@@ -280,11 +305,27 @@ impl Model {
             Model::Reverb => "Reverb",
             Model::Saturator => "Saturator",
             Model::Limiter => "Limiter",
+            Model::Arpeggiator => "Arpeggiator",
+            Model::Chord => "Chord",
+            Model::NoteLength => "Note Length",
+            Model::Pitch => "Pitch",
+            Model::Random => "Random",
+            Model::Scale => "Scale",
+            Model::Velocity => "Velocity",
         }
     }
 
     pub fn role(self) -> Role {
-        Role::Audio
+        match self {
+            Model::Arpeggiator
+            | Model::Chord
+            | Model::NoteLength
+            | Model::Pitch
+            | Model::Random
+            | Model::Scale
+            | Model::Velocity => Role::Midi,
+            _ => Role::Audio,
+        }
     }
 
     /// Takes a side-chain.
@@ -302,6 +343,13 @@ impl Model {
             Model::Reverb => effects::REVERB,
             Model::Saturator => effects::SATURATOR,
             Model::Limiter => effects::LIMITER,
+            Model::Arpeggiator => notes::ARPEGGIATOR,
+            Model::Chord => notes::CHORD,
+            Model::NoteLength => notes::NOTE_LENGTH,
+            Model::Pitch => notes::PITCH,
+            Model::Random => notes::RANDOM,
+            Model::Scale => notes::SCALE,
+            Model::Velocity => notes::VELOCITY,
         }
     }
 

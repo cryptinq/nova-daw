@@ -699,6 +699,7 @@ impl Pass<'_> {
                     values: &dp.values,
                     moving: &dp.params,
                     side: fed.then_some([&shared.side[0][..n], &shared.side[1][..n]]),
+                    scale: self.np.notes.scale(self.chunk.behind(0, dp.at)).unwrap_or(self.render.scale),
                     transport: self.render.transport(self.chunk, if audio { dp.at } else { 0 }),
                     events,
                     fresh: std::mem::take(&mut d.fresh),
@@ -1110,6 +1111,7 @@ mod tests {
                 l.fill(x[0]);
                 r.fill(x[1]);
                 let block = Block {
+                    scale: Default::default(),
                     side: None,
                     transport,
                     events: &[],

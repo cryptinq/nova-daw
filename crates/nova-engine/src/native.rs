@@ -27,7 +27,7 @@ pub fn latency(m: Model, values: &[f64], rate: u32) -> usize {
         Model::Compressor => nova_dsp::compressor::latency(&v, rate),
         Model::Saturator => nova_dsp::saturator::latency(&v),
         Model::Limiter => nova_dsp::limiter::latency(&v, rate),
-        Model::Utility | Model::Filter | Model::Delay | Model::Reverb => 0,
+        _ => 0,
     }
 }
 
@@ -42,6 +42,7 @@ fn effect(m: Model, v: &[f64], rate: f64) -> Box<dyn Effect> {
         Model::Reverb => Box::new(nova_dsp::reverb::Reverb::new(v, rate)),
         Model::Saturator => Box::new(nova_dsp::saturator::Saturator::new(v)),
         Model::Limiter => Box::new(nova_dsp::limiter::Limiter::new(v, rate)),
+        _ => unreachable!("not an audio effect"),
     }
 }
 
@@ -51,7 +52,8 @@ pub fn build(m: Model, values: &[f64], rate: u32) -> Box<dyn Processor> {
         Role::Audio => {
             Box::new(Audio::new(m, effect(m, &plain(m, values), f64::from(rate)), values, latency(m, values, rate)))
         }
-        Role::Midi | Role::Instrument => unreachable!("no such device yet"),
+        Role::Midi => crate::note_effects::build(m, plain(m, values), m.specs()),
+        Role::Instrument => unreachable!("no such device yet"),
     }
 }
 
@@ -239,6 +241,7 @@ pub(crate) mod tests {
                 signature: (4, 4),
             };
             let block = Block {
+                scale: Default::default(),
                 side: s.as_ref().map(|s| [&s[..], &s[..]]),
                 transport,
                 events: &[],

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use nova_core::arrangement::Placement;
 use nova_core::clip_envelope::{ClipParam, MAX_CONTROLLER, Written};
 use nova_core::notes::GroupMode;
+use nova_core::scale::Scale;
 use nova_core::time::TempoMap;
 
 use nova_core::midi::Message;
@@ -49,6 +50,8 @@ pub struct NotePlan {
     /// Where the clips are, in order.
     pub clips: Arc<[(i64, i64)]>,
     pub controls: Arc<[Control]>,
+    /// The scale of each clip.
+    scales: Arc<[Scale]>,
 }
 
 /// A controller that clips move.
@@ -133,14 +136,22 @@ impl NotePlan {
         spans.sort_by_key(|s| (s.on, s.key));
         let longest = spans.iter().map(|s| s.off - s.on).max().unwrap_or(0);
         let place = |c: &Placement| (tempo.sample_at(c.start, rate), tempo.sample_at(c.end(), rate));
-        let clips = clips.iter().filter(|c| c.clip.active && c.clip.midi().is_some()).map(place).collect();
+        let midi = || clips.iter().filter(|c| c.clip.active).filter_map(|c| Some((c, c.clip.midi()?)));
+        let scales = midi().map(|(_, m)| m.scale).collect();
+        let clips = midi().map(|(c, _)| place(c)).collect();
         let sample = |t| tempo.sample_at(t, rate);
         let controls = envelopes.iter().filter(|w| w.param.is_midi()).map(|w| Control {
             param: w.param,
             curve: Curve::compile(&w.envelope, tempo, rate),
             ranges: w.ranges.iter().map(|r| (sample(r.start), sample(r.end()))).collect(),
         });
-        NotePlan { spans: spans.into(), longest, clips, controls: controls.collect() }
+        NotePlan { spans: spans.into(), longest, clips, controls: controls.collect(), scales }
+    }
+
+    /// The scale of the clip that plays at this sample.
+    pub fn scale(&self, song: i64) -> Option<Scale> {
+        let i = self.clips.partition_point(|c| c.1 <= song);
+        self.clips.get(i).filter(|c| c.0 <= song).and_then(|_| self.scales.get(i).copied())
     }
 
     /// Whether a clip plays at this sample.

@@ -32,6 +32,17 @@ pub enum Message {
     },
 }
 
+pub const PITCHES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+pub fn pitch_class(k: u8) -> &'static str {
+    PITCHES[k as usize % 12]
+}
+
+/// 60 is C3.
+pub fn key_name(k: u8) -> String {
+    format!("{}{}", pitch_class(k), k as i32 / 12 - 2)
+}
+
 impl Message {
     /// Reads a channel message: its channel from zero, and what it says. System messages and
     /// program changes give `None`.

@@ -594,6 +594,8 @@ pub struct Block<'a> {
     /// The side-chain, `None` when the device has no source.
     pub side: Option<[&'a [f32]; 2]>,
     pub transport: Transport,
+    /// Scale of the clip that plays, or else of the set.
+    pub scale: nova_core::scale::Scale,
     /// Notes and controllers for this block, in order.
     pub events: &'a [MidiEvent],
     /// The device was off until now: notes it may still hold must end.
@@ -724,6 +726,8 @@ pub struct NodeMeter {
     notes: AtomicU32,
     /// What a device of Nova shows of itself.
     shows: [AtomicU32; 4],
+    /// Keys held on a MIDI effect, a bit each from the lowest.
+    keys: [AtomicU32; 4],
     /// The last samples, for a device that shows a spectrum.
     scope: Option<Box<Scope>>,
 }
@@ -760,6 +764,14 @@ impl NodeMeter {
     pub(crate) fn with_scope() -> NodeMeter {
         let past = (0..SCOPE).map(|_| AtomicU32::new(0)).collect();
         NodeMeter { scope: Some(Box::new(Scope { past, at: AtomicU32::new(0) })), ..Default::default() }
+    }
+
+    pub fn keys(&self) -> u128 {
+        self.keys.iter().rev().fold(0, |k, w| k << 32 | u128::from(w.load(Relaxed)))
+    }
+
+    pub(crate) fn hold(&self, keys: u128) {
+        self.keys.iter().enumerate().for_each(|(i, w)| w.store((keys >> (32 * i)) as u32, Relaxed));
     }
 
     pub fn scope(&self) -> Option<&Scope> {

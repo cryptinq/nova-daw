@@ -62,6 +62,8 @@ pub struct DeviceViewState {
     meters: HashMap<DeviceId, MeterView>,
     /// What the devices of Nova show of themselves.
     pub shows: HashMap<DeviceId, [f32; 4]>,
+    /// The chord device that learns, and the keys held on it so far, the root first.
+    pub learning: Option<(DeviceId, Vec<u8>)>,
     pub spectra: HashMap<DeviceId, Vec<f64>>,
     /// Equalizers: the side and the band whose controls are shown, and those whose handles
     /// are heard while they are held.
@@ -86,6 +88,7 @@ impl Default for DeviceViewState {
             search: String::new(),
             meters: HashMap::new(),
             shows: HashMap::new(),
+            learning: None,
             spectra: HashMap::new(),
             bands: HashMap::new(),
             listening: HashSet::new(),
