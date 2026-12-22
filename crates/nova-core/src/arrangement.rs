@@ -131,7 +131,10 @@ impl Device {
     pub fn set_value(&mut self, param: u32, v: Option<f64>) {
         let settings = match &mut self.kind {
             DeviceKind::Plugin(p) => &mut p.now,
-            DeviceKind::Native(n) if n.model.spec(param).is_some() => &mut n.now,
+            DeviceKind::Native(n) => {
+                let start = n.model.spec(param).map_or(0.0, |s| s.start());
+                return n.put(param, v.unwrap_or(start));
+            }
             DeviceKind::Rack(r) => return v.into_iter().for_each(|v| r.set_value(param, v)),
             _ => return,
         };

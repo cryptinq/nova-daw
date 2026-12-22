@@ -106,6 +106,16 @@ impl Svf {
         out
     }
 
+    /// The same, with a band that saturates: it sings less the louder it is.
+    #[inline]
+    pub fn next_saturated(&mut self, x: [f64; 2]) -> [f64; 2] {
+        let out = self.next(x);
+        for ic in self.ic.iter_mut() {
+            ic[0] = 2.0 * (ic[0] / 2.0).tanh();
+        }
+        out
+    }
+
     pub fn reset(&mut self) {
         self.ic = Default::default();
     }

@@ -81,7 +81,7 @@ pub fn info(nova: &Nova, p: &Project, id: DeviceId, k: u32) -> Option<Info> {
             DeviceKind::Native(n) => {
                 let spec = n.model.spec(k)?;
                 let steps = spec.steps().map_or(0, |n| n as u32 - 1);
-                Some(Info { steps, ..free(s::native(spec.name).to_owned(), spec.start()) })
+                Some(Info { steps, automatable: !spec.fixed, ..free(s::native(spec.name).to_owned(), spec.start()) })
             }
             DeviceKind::Rack(_) if k == rack::SELECTOR => {
                 Some(Info { steps: 127, ..free(s::CHAIN_SELECTOR.to_owned(), 0.0) })
@@ -154,7 +154,10 @@ pub fn all(nova: &Nova, i: Item<'_>) -> Vec<u32> {
                 let params = nova.plugins.rack.get(d.id).map(|i| i.params()).unwrap_or_default();
                 params.iter().filter(|p| !p.read_only && p.automatable).map(|p| p.id).collect()
             }
-            DeviceKind::Native(n) => (0..n.model.specs().len() as u32).collect(),
+            DeviceKind::Native(n) => {
+                let all = n.model.specs().iter().enumerate().filter(|(_, s)| !s.fixed);
+                all.map(|(k, _)| k as u32).collect()
+            }
             DeviceKind::Rack(r) => (0..u32::from(r.shown)).chain([rack::SELECTOR]).collect(),
             DeviceKind::Probe(_) => Vec::new(),
         },

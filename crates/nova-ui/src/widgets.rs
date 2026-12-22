@@ -426,6 +426,12 @@ impl Slide<'_> {
 
     /// A horizontal bar under its name, with the value on the right.
     pub fn bar(self, ui: &mut Ui, size: Vec2, color: egui::Color32) -> SlideOutput {
+        let shown = self.label;
+        self.short_bar(ui, size, color, shown)
+    }
+
+    /// The same, showing a shorter name.
+    pub fn short_bar(self, ui: &mut Ui, size: Vec2, color: egui::Color32, shown: &str) -> SlideOutput {
         let th = Theme::current(ui.ctx());
         let (rect, mut out) = self.interact(ui, size, size.x);
         // Horizontal drags move it too; `interact` counts the vertical ones.
@@ -443,7 +449,7 @@ impl Slide<'_> {
         let fg = if self.enabled { th.text } else { th.text3 };
         let value = ui.painter().layout_no_wrap(self.text.clone(), theme::mono(theme::SIZE_SMALL), th.text2);
         let left = (rect.width() - value.size().x - theme::GRID).max(rect.width() / 2.0);
-        let mut job = egui::text::LayoutJob::simple_singleline(self.label.to_owned(), font, fg);
+        let mut job = egui::text::LayoutJob::simple_singleline(shown.to_owned(), font, fg);
         job.wrap = egui::text::TextWrapping::truncate_at_width(left);
         let name = ui.fonts_mut(|f| f.layout_job(job));
         let p = ui.painter_at(rect);

@@ -34,7 +34,7 @@ const FOLDED: f32 = 7.0 * theme::GRID;
 const MIN_CARD: f32 = 60.0 * theme::GRID;
 const METER: f32 = 3.0 * theme::GRID;
 pub const CELL: egui::Vec2 = vec2(30.0 * theme::GRID, 9.0 * theme::GRID);
-const SIDE: f32 = 40.0 * theme::GRID;
+pub const SIDE: f32 = 40.0 * theme::GRID;
 const PAD_MENU: f32 = 5.0 * theme::GRID;
 pub const GAP: f32 = theme::GRID;
 /// Peak fall of the meters, in dB per second.
@@ -60,6 +60,13 @@ pub struct DeviceViewState {
     param_drag: Option<u32>,
     search: String,
     meters: HashMap<DeviceId, MeterView>,
+    /// What the devices of Nova show of themselves.
+    pub shows: HashMap<DeviceId, [f32; 4]>,
+    pub spectra: HashMap<DeviceId, Vec<f64>>,
+    /// Equalizers: the side and the band whose controls are shown, and those whose handles
+    /// are heard while they are held.
+    pub bands: HashMap<DeviceId, (usize, usize)>,
+    pub listening: HashSet<DeviceId>,
     input: MeterView,
 }
 
@@ -78,6 +85,10 @@ impl Default for DeviceViewState {
             param_drag: None,
             search: String::new(),
             meters: HashMap::new(),
+            shows: HashMap::new(),
+            spectra: HashMap::new(),
+            bands: HashMap::new(),
+            listening: HashSet::new(),
             input: MeterView::default(),
         }
     }
@@ -301,8 +312,9 @@ fn read_meters(nova: &mut Nova, track: TrackId, dt: f32) {
     };
     let chain = nova.compiler.state().and_then(|s| s.chain(track));
     fall(&mut v.input, chain.map_or([0.0; 2], |c| c.input.take().peak));
-    let levels: HashMap<DeviceId, [f32; 2]> =
-        chain.iter().flat_map(|c| &c.devices).map(|(id, m)| (*id, m.take().peak)).collect();
+    let all: Vec<_> = chain.iter().flat_map(|c| &c.devices).map(|(id, m)| (*id, m.take())).collect();
+    v.shows = all.iter().map(|(id, l)| (*id, l.shows)).collect();
+    let levels: HashMap<DeviceId, [f32; 2]> = all.into_iter().map(|(id, l)| (id, l.peak)).collect();
     v.meters.retain(|id, _| levels.contains_key(id));
     for (id, peak) in levels {
         fall(v.meters.entry(id).or_default(), peak);
@@ -611,7 +623,13 @@ fn plugin_presets(nova: &mut Nova, ui: &mut Ui, id: DeviceId, plugin: &Plugin) {
 
 fn body_ui(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<Device>, color: egui::Color32) {
     let th = Theme::current(ui.ctx());
-    if d.native().is_some() && !nova.device_view.compact.contains(&d.id) {
+    if let Some(n) = d.native() {
+        if nova.device_view.compact.contains(&d.id) {
+            return;
+        }
+        if n.model.side_input() {
+            side_area(nova, ui, &mut body, p, d);
+        }
         native_view::body(nova, ui, body, p, d, color);
     }
     let Some(plugin) = d.plugin() else { return };
@@ -637,11 +655,7 @@ fn body_ui(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<De
         return;
     }
     if nova.plugins.rack.get(d.id).is_some_and(|i| i.side_input()) {
-        let area = Rect::from_min_size(body.min, vec2(SIDE, body.height()));
-        sidechain_ui(nova, ui, area, p, d);
-        body.min.x += SIDE + GAP;
-        let x = body.left() - GAP / 2.0;
-        ui.painter().line_segment([pos2(x, body.top()), pos2(x, body.bottom())], Stroke::new(1.0, th.line));
+        side_area(nova, ui, &mut body, p, d);
     }
     if nova.device_view.compact.contains(&d.id) {
         return;
@@ -651,6 +665,16 @@ fn body_ui(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<De
     xy_ui(nova, ui, area, p, (d.id, plugin), color);
     body.min.x += side + GAP;
     params_ui(nova, ui, body, p, (d.id, plugin), color);
+}
+
+/// The side-chain at the left of a card, and what is left for the rest.
+fn side_area(nova: &mut Nova, ui: &mut Ui, body: &mut Rect, p: &Project, d: &Arc<Device>) {
+    let th = Theme::current(ui.ctx());
+    let area = Rect::from_min_size(body.min, vec2(SIDE, body.height()));
+    sidechain_ui(nova, ui, area, p, d);
+    body.min.x += SIDE + GAP;
+    let x = body.left() - GAP / 2.0;
+    ui.painter().line_segment([pos2(x, body.top()), pos2(x, body.bottom())], Stroke::new(1.0, th.line));
 }
 
 /// Many plug-ins write numbers with six decimals, more than the panel has room for.

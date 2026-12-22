@@ -224,6 +224,23 @@ fn ramp_quarters(b0: f64, b1: f64, span: f64, secs: f64) -> f64 {
     (b - b0) * span / (b1 - b0)
 }
 
+type Segment = (Ticks, Option<Ticks>, f64, f64);
+
+/// Seconds from `a` to `b` that fall in a segment.
+fn segment_seconds((s, e, b0, b1): Segment, a: Ticks, b: Ticks) -> f64 {
+    let (lo, hi) = (a.max(s), b.min(e.unwrap_or(Ticks(i64::MAX / 4))));
+    if hi <= lo {
+        return 0.0;
+    }
+    match e {
+        Some(e) if s.0 > i64::MIN / 4 => {
+            let span = (e - s).as_quarters();
+            ramp_seconds(b0, b1, span, (hi - s).as_quarters()) - ramp_seconds(b0, b1, span, (lo - s).as_quarters())
+        }
+        _ => 60.0 * (hi - lo).as_quarters() / b0,
+    }
+}
+
 impl TempoMap {
     pub fn constant(bpm: f64) -> TempoMap {
         TempoMap { bpm, points: Vec::new(), suspended: false, led: Vec::new() }
@@ -256,19 +273,16 @@ impl TempoMap {
         }
     }
 
-    /// Segments as (start, end or None, bpm at start, bpm at end).
-    fn segments(&self) -> Vec<(Ticks, Option<Ticks>, f64, f64)> {
+    /// Segments as (start, end or None, bpm at start, bpm at end). The audio thread reads them:
+    /// nothing is allocated.
+    fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
         let p = self.active_points().unwrap_or_default();
-        if p.is_empty() {
-            return vec![(Ticks(i64::MIN / 4), None, self.bpm, self.bpm)];
-        }
-        let mut v = vec![(Ticks(i64::MIN / 4), Some(p[0].at), p[0].bpm, p[0].bpm)];
-        for w in p.windows(2) {
-            v.push((w[0].at, Some(w[1].at), w[0].bpm, w[1].bpm));
-        }
-        let last = p[p.len() - 1];
-        v.push((last.at, None, last.bpm, last.bpm));
-        v
+        let start = Ticks(i64::MIN / 4);
+        let first = p.first().map_or(self.bpm, |q| q.bpm);
+        let lead = (start, p.first().map(|q| q.at), first, first);
+        let ramps = p.windows(2).map(|w| (w[0].at, Some(w[1].at), w[0].bpm, w[1].bpm));
+        let last = p.last().map(|q| (q.at, None, q.bpm, q.bpm));
+        std::iter::once(lead).chain(ramps).chain(last)
     }
 
     /// Seconds from tick 0 to `t` (negative before 0).
@@ -281,36 +295,17 @@ impl TempoMap {
         if b < a {
             return -self.seconds_between(b, a);
         }
-        let mut secs = 0.0;
-        for (s, e, b0, b1) in self.segments() {
-            let seg_end = e.unwrap_or(Ticks(i64::MAX / 4));
-            let lo = a.max(s);
-            let hi = b.min(seg_end);
-            if hi <= lo {
-                continue;
-            }
-            match e {
-                Some(e) if s.0 > i64::MIN / 4 => {
-                    let span = (e - s).as_quarters();
-                    let t_hi = ramp_seconds(b0, b1, span, (hi - s).as_quarters());
-                    let t_lo = ramp_seconds(b0, b1, span, (lo - s).as_quarters());
-                    secs += t_hi - t_lo;
-                }
-                _ => secs += 60.0 * (hi - lo).as_quarters() / b0,
-            }
-        }
-        secs
+        self.segments().take_while(|s| s.0 < b).map(|s| segment_seconds(s, a, b)).sum()
     }
 
     /// Position reached `secs` seconds after tick 0, as fractional quarter notes from tick 0.
     pub fn quarters_at_seconds(&self, secs: f64) -> f64 {
-        let segs = self.segments();
         if secs < 0.0 {
             // Before tick 0 the first segment's tempo holds.
-            return secs * segs[0].2 / 60.0;
+            return secs * self.segments().next().map_or(self.bpm, |s| s.2) / 60.0;
         }
         let mut left = secs;
-        for (s, e, b0, b1) in segs {
+        for segment @ (s, e, b0, b1) in self.segments() {
             let leading = s.0 <= i64::MIN / 4;
             let from = s.max(Ticks::ZERO);
             let Some(end) = e else {
@@ -319,7 +314,7 @@ impl TempoMap {
             if end <= Ticks::ZERO {
                 continue;
             }
-            let seg_secs = self.seconds_between(from, end);
+            let seg_secs = segment_seconds(segment, from, end);
             if left <= seg_secs {
                 if leading {
                     return from.as_quarters() + left * b0 / 60.0;

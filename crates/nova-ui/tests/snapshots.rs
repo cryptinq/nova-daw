@@ -1053,6 +1053,98 @@ fn native_harness(scale: f32, models: &[nova_core::native::Model]) -> Harness<'s
 }
 
 #[test]
+fn native_audio_effects() {
+    use nova_core::native::{Model, compressor, eq, filter, saturator};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let sets: [(&str, &[Model]); 4] = [
+        ("eq", &[Model::Eq]),
+        ("dynamics", &[Model::Compressor, Model::Limiter]),
+        ("color", &[Model::Filter, Model::Saturator]),
+        ("space", &[Model::Delay, Model::Reverb]),
+    ];
+    for (name, models) in sets {
+        let mut h = native_harness(1.0, models);
+        h.set_size(egui::vec2(if name == "space" { 1_920.0 } else { 1_440.0 }, 760.0));
+        let n = h.state_mut();
+        let track = n.project().tracks[0].id;
+        n.history.edit("setup", |p| {
+            let ids: Vec<_> = p.track(track).unwrap().chain.iter().map(|d| d.id).collect();
+            for id in ids {
+                let n = nova_core::edit::device_mut(p, id).unwrap().native_mut().unwrap();
+                match n.model {
+                    Model::Eq => {
+                        n.set(eq::band(0, 0, eq::KIND), eq::LOW_CUT_48 as f64);
+                        n.set(eq::band(0, 1, eq::GAIN), -7.0);
+                        n.set(eq::band(0, 2, eq::GAIN), 9.0);
+                        n.set(eq::band(0, 2, eq::Q), 3.0);
+                        n.set(eq::band(0, 3, eq::GAIN), 4.0);
+                    }
+                    Model::Filter => {
+                        n.set(filter::FREQ, 900.0);
+                        n.set(filter::RES, 40.0);
+                    }
+                    Model::Saturator => n.set(saturator::DRIVE, 12.0),
+                    Model::Compressor => n.set(compressor::KNEE, 12.0),
+                    _ => {}
+                }
+            }
+        });
+        n.device_view.selected.clear();
+        h.run_steps(3);
+        assert_named(&h);
+        results.add(h.try_snapshot(format!("native_{name}")));
+    }
+}
+
+#[test]
+fn the_eq_is_shaped_with_its_handles() {
+    use nova_core::native::{Model, eq};
+    let mut h = native_harness(1.0, &[Model::Eq]);
+    let value = |h: &Harness<'static, Nova>, k: usize| {
+        let n = h.state().project().tracks[0].chain[0].native().unwrap();
+        n.model.specs()[k].plain(n.value(k as u32).unwrap())
+    };
+    let (freq, gain, q) = (eq::band(0, 1, eq::FREQ), eq::band(0, 1, eq::GAIN), eq::band(0, 1, eq::Q));
+    let at = h.get_by_label("Handle 2").rect().center();
+    let drag = |h: &mut Harness<'static, Nova>, from: egui::Pos2, by: egui::Vec2| {
+        h.hover_at(from);
+        h.run_steps(1);
+        h.drag_at(from);
+        h.run_steps(1);
+        h.hover_at(from + by);
+        h.run_steps(1);
+        h.drop_at(from + by);
+        h.run_steps(2);
+    };
+    drag(&mut h, at, egui::vec2(40.0, -30.0));
+    let (f, g) = (value(&h, freq), value(&h, gain));
+    assert!(f > 400.0 && f < 700.0 && g > 5.0, "{f} {g}");
+    assert!((value(&h, q) - Model::Eq.specs()[q].default).abs() < 1e-9);
+    // One step to take back.
+    h.state_mut().history.undo();
+    assert!((value(&h, freq) - 250.0).abs() < 1e-6 && value(&h, gain).abs() < 1e-6);
+    // Heard alone while it is held; nothing of that is left behind.
+    h.run_steps(2);
+    h.get_by_label("Audition Mode").click();
+    h.run_steps(2);
+    let steps = h.state().history.undo_label();
+    h.hover_at(at);
+    h.run_steps(1);
+    h.drag_at(at);
+    h.run_steps(2);
+    assert_eq!(value(&h, eq::LISTEN), 2.0);
+    h.drop_at(at);
+    h.run_steps(2);
+    assert_eq!(value(&h, eq::LISTEN), 0.0);
+    assert_eq!(h.state().history.undo_label(), steps);
+    // Its button turns it off.
+    h.get_by_label("Band 2").click();
+    h.run_steps(2);
+    assert_eq!(value(&h, eq::band(0, 1, eq::ON)), 0.0);
+    assert!(h.query_by_label("Handle 2").is_none());
+}
+
+#[test]
 fn native_utility() {
     use nova_core::native::Model;
     let mut results = egui_kittest::SnapshotResults::new();

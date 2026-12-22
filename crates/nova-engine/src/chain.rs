@@ -70,6 +70,7 @@ pub struct DevicePlan {
     pub params: Vec<(u32, Moving)>,
     /// Places of the parameters of a device of Nova.
     pub values: Arc<[f64]>,
+    pub rate: u32,
     /// Stands for the devices its notes come through: when it changes, what is held must end.
     pub upstream: u64,
     /// It is in a rack.
@@ -115,7 +116,11 @@ pub struct ChainPlan {
 impl DevicePlan {
     /// Whether a processor made for `o` still serves. A plug-in follows its document by itself.
     pub fn same_processor(&self, o: &DevicePlan) -> bool {
-        self.id == o.id && self.hosted == o.hosted && self.maker == o.maker && self.latency == o.latency
+        self.id == o.id
+            && self.hosted == o.hosted
+            && self.maker == o.maker
+            && self.latency == o.latency
+            && self.rate == o.rate
             || self.id == o.id && self.hosted.is_some() && self.hosted == o.hosted
     }
 
@@ -131,6 +136,10 @@ impl DevicePlan {
                 (Some(a), Some(b)) => a.same_layout(b),
                 (a, b) => a.is_none() && b.is_none(),
             }
+    }
+
+    pub fn meter(&self) -> NodeMeter {
+        if self.maker == Maker::Native(Model::Eq) { NodeMeter::with_scope() } else { NodeMeter::default() }
     }
 
     pub fn extra_outputs(&self) -> usize {
@@ -210,6 +219,7 @@ impl Compiler<'_> {
                 switch,
                 params: params.collect(),
                 values,
+                rate: self.rate,
                 upstream,
                 nested,
                 rack: None,
@@ -521,7 +531,7 @@ fn build(d: &DevicePlan) -> Box<dyn Processor> {
     match &d.maker {
         Maker::Plugin(_) | Maker::Rack(_) => Box::new(Through),
         Maker::Probe(p) => crate::graph::probe(*p),
-        Maker::Native(m) => crate::native::build(*m, &d.values),
+        Maker::Native(m) => crate::native::build(*m, &d.values, d.rate),
     }
 }
 
@@ -1083,7 +1093,7 @@ mod tests {
             let mut n = Native::new(Model::Utility);
             set.iter().for_each(|(k, v)| n.set(*k, *v));
             let values: Vec<f64> = n.values().collect();
-            let mut p = crate::native::build(Model::Utility, &values);
+            let mut p = crate::native::build(Model::Utility, &values, 48_000);
             let (mut l, mut r) = (vec![x[0]; 512], vec![x[1]; 512]);
             let meter = NodeMeter::default();
             let transport = crate::graph::Transport {

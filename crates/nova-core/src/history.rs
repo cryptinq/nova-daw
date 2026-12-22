@@ -79,8 +79,13 @@ impl History {
         self.gesture.is_some()
     }
 
+    /// A gesture that comes back to where it started leaves no step.
     pub fn end_gesture(&mut self) {
-        self.gesture = None;
+        if let Some((_, true)) = self.gesture.take()
+            && self.undo.last().is_some_and(|s| s.before == self.project)
+        {
+            self.undo.pop();
+        }
     }
 
     pub fn can_undo(&self) -> bool {

@@ -724,6 +724,25 @@ pub struct NodeMeter {
     notes: AtomicU32,
     /// What a device of Nova shows of itself.
     shows: [AtomicU32; 4],
+    /// The last samples, for a device that shows a spectrum.
+    scope: Option<Box<Scope>>,
+}
+
+/// Both channels together, the oldest over-written first.
+#[derive(Debug)]
+pub struct Scope {
+    past: Vec<AtomicU32>,
+    at: AtomicU32,
+}
+
+pub const SCOPE: usize = 4096;
+
+impl Scope {
+    /// The last [`SCOPE`] samples, in order.
+    pub fn read(&self) -> Vec<f32> {
+        let at = self.at.load(Relaxed) as usize;
+        (0..SCOPE).map(|i| f32::from_bits(self.past[(at + i) % SCOPE].load(Relaxed))).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -737,6 +756,25 @@ pub struct Levels {
 }
 
 impl NodeMeter {
+    /// Allocates.
+    pub(crate) fn with_scope() -> NodeMeter {
+        let past = (0..SCOPE).map(|_| AtomicU32::new(0)).collect();
+        NodeMeter { scope: Some(Box::new(Scope { past, at: AtomicU32::new(0) })), ..Default::default() }
+    }
+
+    pub fn scope(&self) -> Option<&Scope> {
+        self.scope.as_deref()
+    }
+
+    pub(crate) fn record(&self, l: &[f32], r: &[f32]) {
+        let Some(s) = &self.scope else { return };
+        let at = s.at.load(Relaxed) as usize;
+        for (i, (l, r)) in l.iter().zip(r).enumerate() {
+            s.past[(at + i) % SCOPE].store(((l + r) / 2.0).to_bits(), Relaxed);
+        }
+        s.at.store(((at + l.len()) % SCOPE) as u32, Relaxed);
+    }
+
     pub(crate) fn show(&self, v: [f32; 4]) {
         self.shows.iter().zip(v).for_each(|(s, v)| s.store(v.to_bits(), Relaxed));
     }
@@ -923,7 +961,7 @@ impl GraphState {
                 .iter()
                 .map(|n| ChainMeters {
                     input: NodeMeter::default(),
-                    devices: n.devices.iter().map(|d| (d.id, NodeMeter::default())).collect(),
+                    devices: n.devices.iter().map(|d| (d.id, d.meter())).collect(),
                     chains: chain::chain_meters(&n.devices),
                 })
                 .collect(),

@@ -617,9 +617,72 @@ pub fn native(key: &'static str) -> &'static str {
     key
 }
 
+/// The same where there is little room.
+pub fn native_short(key: &'static str) -> String {
+    let mut text = native(key).to_owned();
+    // The card of an equalizer tells which band it shows.
+    if let Some(band) = text.strip_suffix(" A").or(text.strip_suffix(" B"))
+        && let Some((n, rest)) = band.split_once(' ')
+        && n.parse::<u8>().is_ok()
+    {
+        text = rest.to_owned();
+    }
+    for (long, short) in [
+        ("Diffusion Scale", "Diff. Scale"),
+        ("Frequency", "Freq"),
+        ("Side-Chain Filter", "SC Type"),
+        ("Side-Chain", "SC"),
+        ("Envelope A", "Env A"),
+        ("Envelope R", "Env R"),
+        ("Low Shelf Decay", "Low Decay"),
+        ("High Shelf Decay", "High Decay"),
+        ("Low Shelf F", "Low F"),
+        ("High Shelf F", "High F"),
+        ("Low Cut F", "Lo Cut F"),
+        ("High Cut F", "Hi Cut F"),
+        ("Lookahead", "Look"),
+        ("Division", "Div"),
+        ("Amount", "Amt"),
+        ("Size Smoothing", "Smooth"),
+        ("Time Change", "Change"),
+        ("Stereo Link", "Link"),
+        ("LFO Stereo", "LFO St."),
+        ("Bass Frequency", "Bass Freq"),
+        ("LFO Shape", "Shape"),
+        ("Post Clip", "Post"),
+    ] {
+        text = text.replace(long, short);
+    }
+    text
+}
+
 /// One of the values those tables name.
 pub fn native_text(value: &str) -> String {
     value.to_owned()
+}
+
+pub const FILTER_CURVE: &str = "Filter Response";
+pub const COMPRESSOR_CURVE: &str = "Transfer Curve";
+pub const SATURATOR_CURVE: &str = "Saturation Curve";
+pub const GAIN_REDUCTION: &str = "Gain Reduction";
+pub const REDUCTION_SHORT: &str = "GR";
+pub const LEFT_RIGHT: [&str; 2] = ["L", "R"];
+pub const MID_SIDE: [&str; 2] = ["M", "S"];
+pub const EQ_BAND_TIP: &str = "Click to edit the band, click again to turn it on or off";
+pub const EQ_AUDITION: &str = "Audition Mode";
+pub const EQ_AUDITION_TIP: &str = "Hold a handle to hear its band alone";
+pub const EQ_EDIT_TIP: &str = "Channel whose curve is edited";
+
+pub fn eq_band(n: usize) -> String {
+    format!("Band {n}")
+}
+
+pub fn eq_handle(n: usize) -> String {
+    format!("Handle {n}")
+}
+
+pub fn eq_edit(channel: &str) -> String {
+    format!("Edit {channel}")
 }
 
 pub fn macro_number(n: usize) -> String {

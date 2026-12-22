@@ -8,6 +8,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::plugin::Settings;
 
+/// Ids of the parameters: their places in the tables.
+macro_rules! ids {
+    ($($m:ident: $($id:ident)*;)*) => {$(
+        pub mod $m {
+            ids!(@ 0usize; $($id)*);
+        }
+    )*};
+    (@ $n:expr; $id:ident $($rest:ident)*) => {
+        pub const $id: usize = $n;
+        ids!(@ $n + 1; $($rest)*);
+    };
+    (@ $n:expr;) => {
+        pub const COUNT: usize = $n;
+    };
+}
+
+mod effects;
+
+pub use effects::{DIVISIONS, QUARTERS, WAVES, compressor, delay, eq, filter, limiter, reverb, saturator, utility};
+
 /// Where a device goes in a chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -21,6 +41,13 @@ pub enum Role {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Model {
     Utility,
+    Eq,
+    Compressor,
+    Filter,
+    Delay,
+    Reverb,
+    Saturator,
+    Limiter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +90,8 @@ pub enum Scale {
     Level {
         max: f64,
     },
+    /// From 1 to infinity: the place is one minus the inverse.
+    Inverse,
     /// Whole numbers.
     Whole {
         min: f64,
@@ -82,11 +111,17 @@ pub struct Spec {
     pub unit: Unit,
     /// In the unit of the parameter.
     pub default: f64,
+    /// It changes the latency of the device: automation cannot move it.
+    pub fixed: bool,
 }
 
 impl Spec {
     const fn new(name: &'static str, scale: Scale, unit: Unit, default: f64) -> Spec {
-        Spec { name, scale, unit, default }
+        Spec { name, scale, unit, default, fixed: false }
+    }
+
+    const fn fixed(self) -> Spec {
+        Spec { fixed: true, ..self }
     }
 
     /// Jumps from one value to the next.
@@ -111,6 +146,8 @@ impl Spec {
             Scale::Linear { min, max } => min + (max - min) * v,
             Scale::Log { min, max } => min * (max / min).powf(v),
             Scale::Power { min, max, power } => min + (max - min) * v.powf(power),
+            Scale::Inverse if v > 0.999 => f64::INFINITY,
+            Scale::Inverse => 1.0 / (1.0 - v),
             Scale::Level { .. } if v <= 0.0 => f64::NEG_INFINITY,
             // A third of the way is spent below -18 dB or so.
             Scale::Level { max } => FLOOR_DB + (max - FLOOR_DB) * v.powf(0.5),
@@ -126,6 +163,7 @@ impl Spec {
             Scale::Linear { min, max } | Scale::Whole { min, max } => (x - min) / (max - min),
             Scale::Log { min, max } => (x.max(min) / min).ln() / (max / min).ln(),
             Scale::Power { min, max, power } => ((x - min) / (max - min)).max(0.0).powf(1.0 / power),
+            Scale::Inverse => 1.0 - 1.0 / x.max(1.0),
             Scale::Level { max } => ((x - FLOOR_DB) / (max - FLOOR_DB)).max(0.0).powi(2),
             Scale::Choice(all) => x / (all.len() - 1) as f64,
             Scale::Switch => x,
@@ -150,15 +188,15 @@ impl Spec {
             (Scale::Switch, _) => if x > 0.5 { "On" } else { "Off" }.to_owned(),
             (_, Unit::Db) if x == f64::NEG_INFINITY => "-inf dB".to_owned(),
             (_, Unit::Db) => format!("{:.1} dB", if x.abs() < 0.05 { 0.0 } else { x }),
-            (_, Unit::Hz) if x >= 1000.0 => format!("{} kHz", short(x / 1000.0)),
+            (_, Unit::Hz) if x >= 999.5 => format!("{} kHz", short(x / 1000.0)),
             (_, Unit::Hz) => format!("{} Hz", short(x)),
-            (_, Unit::Ms) if x >= 1000.0 => format!("{} s", short(x / 1000.0)),
+            (_, Unit::Ms) if x >= 999.5 => format!("{} s", short(x / 1000.0)),
             (_, Unit::Ms) => format!("{} ms", short(x)),
             (_, Unit::Percent) => format!("{x:.0} %"),
             (_, Unit::Semitones) => format!("{x:+.0} st"),
             (_, Unit::Cents) => format!("{x:+.0} ct"),
             (_, Unit::Degrees) => format!("{x:.0}°"),
-            (_, Unit::Ratio) if x >= 1000.0 => "inf : 1".to_owned(),
+            (_, Unit::Ratio) if x.is_infinite() => "inf : 1".to_owned(),
             (_, Unit::Ratio) => format!("{} : 1", short(x)),
             (_, Unit::Octaves) => format!("{} oct", short(x)),
             (_, Unit::Pan) if x.abs() < 0.5 => "C".to_owned(),
@@ -187,6 +225,9 @@ impl Spec {
         }
         if self.unit == Unit::Pan && t.starts_with('c') {
             return Some(self.place(0.0));
+        }
+        if t.starts_with("inf") {
+            return Some(1.0);
         }
         let end = t.find(|c: char| !(c.is_ascii_digit() || "+-., ".contains(c))).unwrap_or(t.len());
         let x: f64 = t[..end].trim().replace(',', ".").parse().ok()?;
@@ -217,59 +258,50 @@ const fn choice(name: &'static str, all: &'static [&'static str], default: usize
     Spec::new(name, Scale::Choice(all), Unit::None, default as f64)
 }
 
-/// Ids of the parameters: places in the tables below.
-pub mod utility {
-    pub const GAIN: usize = 0;
-    pub const BALANCE: usize = 1;
-    pub const MODE: usize = 2;
-    pub const WIDTH: usize = 3;
-    pub const MONO: usize = 4;
-    pub const BASS_MONO: usize = 5;
-    pub const BASS_FREQ: usize = 6;
-    pub const BASS_LISTEN: usize = 7;
-    pub const PHASE_L: usize = 8;
-    pub const PHASE_R: usize = 9;
-    pub const MUTE: usize = 10;
-    pub const DC: usize = 11;
-    pub const MID_SIDE: usize = 12;
-    pub const BY_MID_SIDE: usize = 13;
-}
-
-const UTILITY: &[Spec] = &[
-    Spec::new("Gain", Scale::Level { max: 35.0 }, Unit::Db, 0.0),
-    linear("Balance", -50.0, 50.0, Unit::Pan, 0.0),
-    choice("Channels", &["Left", "Right", "Stereo", "Swap"], 2),
-    linear("Width", 0.0, 400.0, Unit::Percent, 100.0),
-    switch("Mono", false),
-    switch("Bass Mono", false),
-    log("Bass Frequency", 50.0, 500.0, Unit::Hz, 120.0),
-    switch("Bass Audition", false),
-    switch("Phase L", false),
-    switch("Phase R", false),
-    switch("Mute", false),
-    switch("DC", false),
-    linear("M/S Balance", -100.0, 100.0, Unit::None, 0.0),
-    switch("M/S Mode", false),
-];
-
 impl Model {
-    pub const ALL: [Model; 1] = [Model::Utility];
+    pub const ALL: [Model; 8] = [
+        Model::Compressor,
+        Model::Delay,
+        Model::Eq,
+        Model::Filter,
+        Model::Limiter,
+        Model::Reverb,
+        Model::Saturator,
+        Model::Utility,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Model::Utility => "Utility",
+            Model::Eq => "8-Band EQ",
+            Model::Compressor => "Compressor",
+            Model::Filter => "Filter",
+            Model::Delay => "Delay",
+            Model::Reverb => "Reverb",
+            Model::Saturator => "Saturator",
+            Model::Limiter => "Limiter",
         }
     }
 
     pub fn role(self) -> Role {
-        match self {
-            Model::Utility => Role::Audio,
-        }
+        Role::Audio
+    }
+
+    /// Takes a side-chain.
+    pub fn side_input(self) -> bool {
+        matches!(self, Model::Compressor | Model::Filter)
     }
 
     pub fn specs(self) -> &'static [Spec] {
         match self {
-            Model::Utility => UTILITY,
+            Model::Utility => effects::UTILITY,
+            Model::Eq => effects::EQ,
+            Model::Compressor => effects::COMPRESSOR,
+            Model::Filter => effects::FILTER,
+            Model::Delay => effects::DELAY,
+            Model::Reverb => effects::REVERB,
+            Model::Saturator => effects::SATURATOR,
+            Model::Limiter => effects::LIMITER,
         }
     }
 
@@ -306,7 +338,17 @@ impl Native {
     /// Sets a parameter in its own unit.
     pub fn set(&mut self, param: usize, x: f64) {
         if let Some(s) = self.model.specs().get(param) {
-            self.now.values.insert(param as u32, s.place(x));
+            self.put(param as u32, s.place(x));
+        }
+    }
+
+    /// Moves a parameter to a place. Back where it starts, nothing is kept of it.
+    pub fn put(&mut self, param: u32, v: f64) {
+        let Some(s) = self.model.spec(param) else { return };
+        if v == s.start() {
+            self.now.values.remove(&param);
+        } else {
+            self.now.values.insert(param, v);
         }
     }
 
@@ -329,7 +371,7 @@ mod tests {
                 for k in 0..=20 {
                     let v = k as f64 / 20.0;
                     let x = s.plain(v);
-                    assert!((s.plain(s.place(x)) - x).abs() < 1e-6 || x == f64::NEG_INFINITY, "{} {v}", s.name);
+                    assert!((s.plain(s.place(x)) - x).abs() < 1e-6 || x.is_infinite(), "{} {v}", s.name);
                     let typed = s.parse(&s.text(v)).unwrap_or_else(|| panic!("{}: {}", s.name, s.text(v)));
                     assert_eq!(s.text(typed), s.text(v), "{}", s.name);
                 }
