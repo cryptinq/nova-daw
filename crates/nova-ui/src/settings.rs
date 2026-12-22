@@ -270,7 +270,32 @@ fn record_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     });
     ui.checkbox(&mut nova.recorder.starts_playback, s::START_WITH_RECORD);
     ui.checkbox(&mut nova.view.edge_fades, s::CLIP_EDGE_FADES);
+    ui.add_space(theme::GRID * 4.0);
+    ui.label(egui::RichText::new(s::WARP).font(theme::body(theme::SIZE_LARGE)).color(th.text));
     ui.add_space(theme::GRID * 2.0);
+    let import = &mut nova.view.import;
+    ui.horizontal(|ui| {
+        let label = ui.label(s::SHORT_SAMPLES).id;
+        let combo = egui::ComboBox::from_id_salt(s::SHORT_SAMPLES).selected_text(s::short_samples(import.short));
+        let combo = combo.show_ui(ui, |ui| {
+            for v in nova_engine::auto_warp::ShortSamples::ALL {
+                ui.selectable_value(&mut import.short, v, s::short_samples(v));
+            }
+        });
+        let _ = combo.response.labelled_by(label);
+    });
+    ui.checkbox(&mut import.long, s::LONG_SAMPLES);
+    ui.horizontal(|ui| {
+        let label = ui.label(s::DEFAULT_WARP_MODE).id;
+        let combo = egui::ComboBox::from_id_salt(s::DEFAULT_WARP_MODE).selected_text(s::warp_mode(import.mode));
+        let combo = combo.show_ui(ui, |ui| {
+            for v in nova_core::warp::WarpMode::ALL {
+                ui.selectable_value(&mut import.mode, v, s::warp_mode(v));
+            }
+        });
+        let _ = combo.response.labelled_by(label);
+    });
+    ui.add_space(theme::GRID * 4.0);
     ui.label(egui::RichText::new(s::RECORDED_IN).color(th.text2));
     let dir = crate::commands::recorded_dir(nova).display().to_string();
     ui.add(egui::Label::new(egui::RichText::new(dir).color(th.text2)).truncate());

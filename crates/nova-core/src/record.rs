@@ -44,13 +44,11 @@ pub fn write_audio(p: &mut Project, track: TrackId, sounds: &[Sound]) -> Vec<Pla
         c.len = s.range.len;
         let clip = Arc::make_mut(&mut c.clip);
         clip.content = ClipContent::Audio { asset: s.asset, offset: s.frame };
-        if !s.joints.is_empty() {
-            // It keeps its place in the bars, whatever the tempo is there now.
-            let ends = [(s.range.start, s.frame), (s.range.end(), s.end)];
-            let markers = ends.iter().take(1).chain(&s.joints).chain(&ends[1..]);
-            let markers = markers.map(|(t, frame)| WarpMarker { frame: *frame, at: *t - s.range.start });
-            clip.warp = WarpMap::new(markers.collect()).map(|map| Warp::new(map, WarpMode::Beats, Ticks::ZERO));
-        }
+        // It keeps its place in the bars, whatever the tempo becomes.
+        let ends = [(s.range.start, s.frame), (s.range.end(), s.end)];
+        let markers = ends.iter().take(1).chain(&s.joints).chain(&ends[1..]);
+        let markers = markers.map(|(t, frame)| WarpMarker { frame: *frame, at: *t - s.range.start });
+        clip.warp = WarpMap::new(markers.collect()).map(|map| Warp::new(map, WarpMode::Beats, Ticks::ZERO));
         out.push(edit::place(p, track, c.clone()));
         if let Some(lane) = comp::for_take(p, track, c.start) {
             edit::place(p, lane, c);

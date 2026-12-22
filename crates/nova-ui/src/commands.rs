@@ -495,12 +495,44 @@ pub enum SampleEdit {
 
 /// Warp switch of these clips. Their beats are taken to be the song's until they are corrected.
 pub fn set_warp(nova: &mut Nova, ids: &[PlacementId], on: bool) {
+    let mode = nova.view.import.mode;
     nova.history.edit(s::UNDO_WARP, |p| {
         for id in ids {
             let map = edit::song_map(p, *id).filter(|_| on);
-            edit::set_warp(p, *id, map, nova_core::warp::WarpMode::Beats);
+            edit::set_warp(p, *id, map, mode);
         }
     });
+}
+
+/// Tempo and bars where a clip starts.
+pub fn song_at(p: &Project, at: Ticks) -> nova_engine::auto_warp::Song {
+    nova_engine::auto_warp::Song { bpm: p.tempo.bpm_at(at), bar: p.meter.signature_at(at).bar_len().as_quarters() }
+}
+
+/// Warps imported clips as the settings say, once their file is analysed.
+pub fn warp_imports(nova: &mut Nova) {
+    if nova.view.to_warp.is_empty() || nova.history.in_gesture() {
+        return;
+    }
+    let how = nova.view.import;
+    let mut later = Vec::new();
+    for id in std::mem::take(&mut nova.view.to_warp) {
+        let p = nova.project();
+        // Undone since: nothing to do.
+        let Some((_, c)) = edit::find(p, id) else { continue };
+        let Some((aid, _)) = c.clip.audio() else { continue };
+        let (Some(asset), song) = (p.assets.get(&aid), song_at(p, c.start)) else { continue };
+        let Some(sounds) = nova.media.analysis(aid) else {
+            if nova.media.error(aid).is_none() {
+                later.push(id);
+            }
+            continue;
+        };
+        if let Some(warp) = (nova_engine::auto_warp::File { asset, sounds }).import(song, &how) {
+            nova.history.amend(|p| edit::warp_import(p, id, &warp));
+        }
+    }
+    nova.view.to_warp = later;
 }
 
 /// Reverses or crops the samples of whole clips (Clip View).
@@ -668,6 +700,7 @@ pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<TrackId>, 
                 }
             }
         });
+        nova.view.to_warp.extend(&placed);
         nova.arrange.selection = Selection::Clips(placed);
     }
     let first = first.and_then(|f| nova.project().lane(f)).map(|(t, _)| t.id);

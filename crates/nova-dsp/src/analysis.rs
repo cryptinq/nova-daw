@@ -3,6 +3,7 @@
 
 use realfft::RealFftPlanner;
 
+use crate::beats::{self, Accents};
 use crate::grains::Pitch;
 
 /// Everything known about a file, in its own frames.
@@ -11,14 +12,25 @@ pub struct Analysis {
     /// Where its sounds start, in order.
     pub transients: Vec<i64>,
     pub pitch: Pitch,
+    pub rises: Rises,
+    /// Tempo of a long file, in BPM; 0 when it has none.
+    pub tempo: f64,
 }
 
+/// Files longer than this are not taken for loops, in seconds.
+pub const LONG: f64 = 30.0;
+
 /// Changes with what is computed: older files are computed again.
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 
 impl Analysis {
     pub fn build(channels: &[Vec<f32>], rate: u32) -> Analysis {
-        Analysis { transients: transients(channels, rate), pitch: pitch(channels, rate) }
+        let x = mono(channels);
+        let rises = rises(&x, rate);
+        let long = x.len() as f64 > LONG * f64::from(rate);
+        let tempo = if long { beats::tempo(&Accents::new(&rises, rate), 0.0, f64::MAX) } else { None };
+        let transients = pick(&x, rate, &rises);
+        Analysis { transients, pitch: pitch(channels, rate), rises, tempo: tempo.unwrap_or(0.0) }
     }
 
     /// Form for the analysis cache, little-endian.
@@ -30,6 +42,13 @@ impl Analysis {
         out.extend_from_slice(&self.pitch.hop.to_le_bytes());
         out.extend_from_slice(&(self.pitch.periods.len() as u64).to_le_bytes());
         self.pitch.periods.iter().for_each(|p| out.extend_from_slice(&p.to_le_bytes()));
+        out.extend_from_slice(&self.tempo.to_le_bytes());
+        out.extend_from_slice(&(self.rises.hop as u64).to_le_bytes());
+        out.extend_from_slice(&(self.rises.all.len() as u64).to_le_bytes());
+        for (a, b) in self.rises.all.iter().zip(&self.rises.low) {
+            out.extend_from_slice(&a.to_le_bytes());
+            out.extend_from_slice(&b.to_le_bytes());
+        }
         out
     }
 
@@ -46,14 +65,21 @@ impl Analysis {
         let hop = f64::from_le_bytes(next()?);
         let n = u64::from_le_bytes(next()?).min(most);
         let periods = (0..n).map(|_| next().map(f64::from_le_bytes)).collect::<Option<Vec<_>>>()?;
-        Some(Analysis { transients, pitch: Pitch { hop, periods: periods.into() } })
+        let tempo = f64::from_le_bytes(next()?);
+        let mut rises = Rises { hop: u64::from_le_bytes(next()?) as usize, ..Default::default() };
+        for _ in 0..u64::from_le_bytes(next()?).min(most) {
+            let [a, b, c, d, e, f, g, h] = next()?;
+            rises.all.push(f32::from_le_bytes([a, b, c, d]));
+            rises.low.push(f32::from_le_bytes([e, f, g, h]));
+        }
+        Some(Analysis { transients, pitch: Pitch { hop, periods: periods.into() }, rises, tempo })
     }
 }
 
 /// Two sounds that start closer than this are one.
 const APART: f64 = 0.03;
 
-fn mono(channels: &[Vec<f32>]) -> Vec<f32> {
+pub fn mono(channels: &[Vec<f32>]) -> Vec<f32> {
     match channels {
         [] => Vec::new(),
         [one] => one.clone(),
@@ -62,11 +88,11 @@ fn mono(channels: &[Vec<f32>]) -> Vec<f32> {
 }
 
 /// How much the spectrum rises, and how often it is measured.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Rises {
     /// Frames between two values.
     pub hop: usize,
-    /// Over the whole spectrum, and under 200 Hz.
+    /// Over the whole spectrum, and under 120 Hz.
     pub all: Vec<f32>,
     pub low: Vec<f32>,
 }
@@ -85,7 +111,7 @@ pub fn rises(x: &[f32], rate: u32) -> Rises {
         (0..size).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / size as f32).cos()).collect();
     let (mut buf, mut bins, mut scratch) = (fft.make_input_vec(), fft.make_output_vec(), fft.make_scratch_vec());
     let bands = bins.len();
-    let low = (200.0 * size as f64 / f64::from(rate)).ceil() as usize + 1;
+    let low = (120.0 * size as f64 / f64::from(rate)).ceil() as usize + 1;
     // The last three spectra: a sound rises over two hops.
     let mut past = vec![vec![0.0f32; bands]; 3];
     let mut out = Rises { hop, ..Default::default() };

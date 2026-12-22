@@ -334,6 +334,64 @@ fn arrangement_harness_with(scale: f32, gpu: bool) -> Harness<'static, Nova> {
     h
 }
 
+/// Kick, snare and hats on the eighths, `lead` seconds of silence before.
+fn write_beat(name: &str, bpm: f64, bars: usize, lead: f64) -> std::path::PathBuf {
+    let rate = 48_000.0;
+    let eighth = rate * 30.0 / bpm;
+    let first = lead * rate;
+    let mut x = vec![0.0f32; (first + eighth * 8.0 * bars as f64).round() as usize];
+    let mut seed = 1u32;
+    for i in 0..bars * 8 {
+        let at = (first + i as f64 * eighth) as usize;
+        for (n, v) in x[at..].iter_mut().take(9_600).enumerate() {
+            let t = n as f64 / rate;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = f64::from(seed) / f64::from(u32::MAX) * 2.0 - 1.0;
+            *v += match i % 4 {
+                0 => (std::f64::consts::TAU * 55.0 * t).cos() * (-t * 20.0).exp() * 0.8,
+                2 => noise * (-t * 25.0).exp() * 0.5,
+                _ => noise * (-t * 80.0).exp() * 0.12,
+            } as f32;
+        }
+    }
+    let path = test_dir().join(name);
+    let data = nova_engine::audio_data::AudioData { rate: 48_000, frames: x.len(), channels: vec![x] };
+    nova_io::decode::write_wav(&path, &data).unwrap();
+    path
+}
+
+#[test]
+fn imported_files_are_warped_as_the_settings_say() {
+    use nova_engine::auto_warp::ShortSamples;
+    let mut nova = Nova::new(Project::default(), Box::new(StepPort::new()));
+    let short = write_beat("loop93.wav", 93.0, 2, 0.0);
+    let long = write_beat("song100.wav", 100.0, 16, 3.0);
+    let files = [short, long, test_files()[0].clone()];
+    nova_ui::commands::import_files(&mut nova, &files, None, Ticks::ZERO);
+    nova.media.sync(nova.history.project(), 48_000);
+    nova.media.wait();
+    nova_ui::commands::warp_imports(&mut nova);
+    let clip = |nova: &Nova, i: usize| nova.project().tracks[i].clips[0].clone();
+    let (a, b, c) = (clip(&nova, 0), clip(&nova, 1), clip(&nova, 2));
+    let w = a.clip.warp.as_ref().unwrap();
+    assert!(w.looped && a.len == Ticks::quarters(8), "{a:?}");
+    assert!((w.map.bpm(48_000) - 93.0).abs() < 0.01);
+    let w = b.clip.warp.as_ref().unwrap();
+    assert!(!w.looped && (w.map.bpm(48_000) - 100.0).abs() < 0.02, "{}", w.map.bpm(48_000));
+    // It starts one bar before the music, which is 3 seconds in the file.
+    assert!((w.map.frame_at(Ticks::ZERO) - 144_000.0).abs() < 240.0, "{:?}", w.map.markers());
+    assert!(c.clip.warp.is_none(), "a lone sound");
+    assert!(nova.history.undo() && nova.project().tracks.is_empty() && !nova.history.can_undo());
+
+    nova.view.import.short = ShortSamples::UnwarpedOneShot;
+    nova.view.import.long = false;
+    nova_ui::commands::import_files(&mut nova, &files, None, Ticks::ZERO);
+    nova.media.sync(nova.history.project(), 48_000);
+    nova.media.wait();
+    nova_ui::commands::warp_imports(&mut nova);
+    assert!((0..3).all(|i| clip(&nova, i).clip.warp.is_none()));
+}
+
 #[test]
 fn arrangement() {
     let mut results = egui_kittest::SnapshotResults::new();
@@ -1367,6 +1425,11 @@ fn midi_routing_and_settings() {
     assert_eq!(h.state().live.inputs.get("Pads"), Some(&false));
     assert_named(&h);
     h.snapshot("settings_midi");
+    h.state_mut().view.settings_tab = nova_ui::settings::Tab::Record;
+    // The folder shown must be the same everywhere.
+    h.state_mut().view.file = Some("/music/Song/Song.nova".into());
+    h.run_steps(3);
+    h.snapshot("settings_record");
     results.extend_harness(&mut h);
 }
 
@@ -2062,7 +2125,7 @@ fn audio_is_recorded_where_it_was_heard() {
     let p = n.project();
     let clips = &p.track(new).unwrap().clips;
     assert_eq!((clips.len(), clips[0].start), (1, Ticks::quarters(4)));
-    assert!(clips[0].len > Ticks::quarters(3) && clips[0].clip.warp.is_none());
+    assert!(clips[0].len > Ticks::quarters(3) && clips[0].clip.warp.is_some());
     let ClipContent::Audio { asset, offset } = clips[0].clip.content else { panic!("an audio clip") };
     let a = &p.assets[&asset];
     assert!(a.path.contains(&name) && std::path::Path::new(&a.path).exists());

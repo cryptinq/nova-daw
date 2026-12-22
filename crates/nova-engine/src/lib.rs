@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio_data;
+pub mod auto_warp;
 pub mod automation;
 pub mod capture;
 pub mod clip;

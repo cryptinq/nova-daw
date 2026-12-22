@@ -56,6 +56,14 @@ impl History {
         }
     }
 
+    /// Completes past changes with what has just been computed about them, such as the warp
+    /// markers of an imported file: there is nothing more to undo. `f` runs on every state.
+    pub fn amend(&mut self, f: impl Fn(&mut Project)) {
+        f(&mut self.project);
+        self.undo.iter_mut().chain(&mut self.redo).for_each(|s| f(&mut s.before));
+        self.revision += 1;
+    }
+
     pub fn begin_gesture(&mut self, label: &'static str) {
         self.gesture = Some((label, false));
     }
@@ -136,6 +144,21 @@ mod tests {
         h.undo();
         assert_eq!(h.project().tempo.bpm, 120.0);
         assert!(!h.can_undo());
+    }
+
+    #[test]
+    fn what_is_computed_later_is_in_every_state() {
+        let mut h = History::new(Project::default());
+        h.edit("Change Tempo", |p| p.tempo.bpm = 90.0);
+        h.edit("Change Tempo", |p| p.tempo.bpm = 100.0);
+        h.undo();
+        h.amend(|p| {
+            if p.tempo.bpm < 120.0 {
+                p.metronome.on = true;
+            }
+        });
+        assert!(h.project().metronome.on && h.redo() && h.project().metronome.on);
+        assert!(h.undo() && h.undo() && !h.project().metronome.on && !h.can_undo());
     }
 
     #[test]

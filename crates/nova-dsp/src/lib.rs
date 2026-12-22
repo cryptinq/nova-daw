@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 
 pub mod analysis;
+pub mod beats;
 pub mod denormals;
 pub mod grains;
 pub mod line;

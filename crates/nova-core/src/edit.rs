@@ -1047,6 +1047,32 @@ pub fn set_warp(p: &mut Project, id: PlacementId, map: Option<WarpMap>, mode: Wa
     });
 }
 
+/// Warps an imported clip that was not touched since: it plays its whole file, or loops it.
+/// Another clip after it stays.
+pub fn warp_import(p: &mut Project, id: PlacementId, warp: &Warp) {
+    let Some((lane, c)) = find(p, id) else { return };
+    let Some((asset, 0)) = c.clip.audio().filter(|_| c.clip.warp.is_none()) else { return };
+    let Some(a) = p.assets.get(&asset) else { return };
+    if source_region(p, c) != (0, a.frames) {
+        return;
+    }
+    let whole = if warp.looped { warp.brace.end() } else { warp.map.time_floor(a.frames as f64) };
+    let next = p.lane(lane).and_then(|(_, all)| all.iter().map(|o| o.start).filter(|s| *s > c.start).min());
+    let len = (whole - warp.start).min(next.map_or(whole - warp.start, |n| n - c.start));
+    if len <= Ticks::ZERO {
+        return;
+    }
+    let offset = warp.map.frame_at(warp.start).round() as i64;
+    if let Some(c) = clips_of(p, id) {
+        c.len = len;
+        let clip = Arc::make_mut(&mut c.clip);
+        clip.content = ClipContent::Audio { asset, offset };
+        clip.envelopes.start = warp.start;
+        clip.fades = clamp_fades(clip.fades, len);
+        clip.warp = Some(warp.clone());
+    }
+}
+
 /// The placement with this id, to change something that keeps the lane valid.
 fn clips_of(p: &mut Project, id: PlacementId) -> Option<&mut Placement> {
     let lane = find(p, id)?.0;

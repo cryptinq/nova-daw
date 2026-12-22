@@ -71,7 +71,7 @@ pub const DELETE_UNUSED_TAKES: &str = "Delete All Unused Take Lanes";
 pub const UNDO_RENAME_TAKE: &str = "Rename Take Lane";
 pub const UNDO_MOVE_TAKES: &str = "Move Take Lane";
 pub const UNDO_COMP: &str = "Comp Takes";
-pub const TAB_RECORD: &str = "Record";
+pub const TAB_RECORD: &str = "Record & Warp";
 pub const BIT_DEPTH: &str = "Bit Depth";
 pub const RECORDED_IN: &str = "Recordings go to";
 pub const RESAMPLING: &str = "Resampling";
@@ -712,6 +712,20 @@ pub fn warp_mode(m: nova_core::warp::WarpMode) -> &'static str {
         WarpMode::RePitch => "Re-Pitch",
         WarpMode::Complex => "Complex",
         WarpMode::ComplexPro => "Complex Pro",
+    }
+}
+
+pub const SHORT_SAMPLES: &str = "Loop/Warp Short Samples";
+pub const LONG_SAMPLES: &str = "Auto-Warp Long Samples";
+pub const DEFAULT_WARP_MODE: &str = "Default Warp Mode";
+
+pub fn short_samples(v: nova_engine::auto_warp::ShortSamples) -> &'static str {
+    use nova_engine::auto_warp::ShortSamples;
+    match v {
+        ShortSamples::Auto => "Auto",
+        ShortSamples::UnwarpedOneShot => "Unwarped One-Shot",
+        ShortSamples::WarpedOneShot => "Warped One-Shot",
+        ShortSamples::WarpedLoop => "Warped Loop",
     }
 }
 

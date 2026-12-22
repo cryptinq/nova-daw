@@ -133,6 +133,10 @@ pub struct ViewState {
     pub chase_notes: bool,
     /// "MIDI Envelope Auto-Reset".
     pub auto_reset: bool,
+    /// Warp of new files (settings).
+    pub import: nova_engine::auto_warp::Import,
+    /// Imported clips that wait for the analysis of their file.
+    pub to_warp: Vec<nova_core::arrangement::PlacementId>,
     /// Bit depth of the recorded files.
     pub bits: Bits,
     /// "Driver Error Compensation", in milliseconds.
@@ -156,6 +160,8 @@ impl Default for ViewState {
             compensation: true,
             chase_notes: true,
             auto_reset: true,
+            import: Default::default(),
+            to_warp: Vec::new(),
             bits: Bits::default(),
             driver_error: 0.0,
             focus: crate::keymap::Context::Arrangement,
@@ -273,6 +279,7 @@ impl Nova {
         let rate = self.rate();
         self.media.sync(self.history.project(), rate);
         self.media.poll();
+        crate::commands::warp_imports(self);
         let opts = self.render_options();
         let ports = self.audio.midi_names();
         if self.sent_revision == Some(self.history.revision())
