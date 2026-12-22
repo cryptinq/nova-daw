@@ -9,6 +9,7 @@ use nova_core::arrangement::{Placement, PlacementId, Track, TrackId, TrackKind};
 use nova_core::automation::ParamId;
 use nova_core::comp;
 use nova_core::edit::{self, Clipboard, Edge};
+use nova_core::links;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{PPQ, Ticks};
 
@@ -338,7 +339,7 @@ impl ArrangeState {
         false
     }
 
-    pub(crate) fn x_of(&self, rect: Rect, t: Ticks) -> f32 {
+    pub fn x_of(&self, rect: Rect, t: Ticks) -> f32 {
         rect.left() + ((t.0 as f64 / PPQ as f64 - self.scroll) * self.px_per_quarter as f64) as f32
     }
 
@@ -1242,6 +1243,7 @@ fn lane_input(
                     _ => vec![id],
                 };
                 let anchor = edit::find(&project, id).map_or(t, |(_, c)| c.start);
+                let ids = links::clips(&project, &ids);
                 nova.history.begin_gesture(if mods.command { s::UNDO_COPY_CLIPS } else { s::UNDO_MOVE_CLIPS });
                 Drag::Move { ids, base, grab_t: t, grab_lane: near, anchor, copy: mods.command }
             }
@@ -1292,14 +1294,17 @@ fn lane_input(
             }
             Some(Drag::Resize { id, edge, base, stretch }) => {
                 let t = nova.arrange.t_of(lanes, pos.x);
-                let to = nova.arrange.snap(&base, t, free, &magnets(&base, &[id]));
+                let ids = links::edges(&base, id, edge);
+                let to = nova.arrange.snap(&base, t, free, &magnets(&base, &ids));
                 let min_len = Ticks((PPQ as f64 * 2.0 / nova.arrange.px_per_quarter as f64) as i64).max(Ticks(1));
                 nova.history.edit(s::UNDO_RESIZE_CLIP, |p| {
                     *p = (*base).clone();
-                    if stretch {
-                        edit::stretch(p, id, edge, to, min_len);
-                    } else {
-                        edit::resize(p, id, edge, to, min_len);
+                    for id in ids {
+                        if stretch {
+                            edit::stretch(p, id, edge, to, min_len);
+                        } else {
+                            edit::resize(p, id, edge, to, min_len);
+                        }
                     }
                 });
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -1310,15 +1315,17 @@ fn lane_input(
                 let t = nova.arrange.t_of(lanes, pos.x);
                 nova.history.edit(s::UNDO_FADE, |p| {
                     *p = (*base).clone();
+                    let ids = links::fades(&base, id, fade_in);
+                    let mut fade = |len: Ticks, k: f32| ids.iter().for_each(|c| edit::set_fade(p, *c, fade_in, len, k));
                     if curve {
                         // Dragging the curve handle up raises the curve.
                         let k = (curve0 - (grab_y - pos.y) / 100.0).clamp(-1.0, 1.0);
                         let len = if fade_in { c.clip.fades.fade_in } else { c.clip.fades.fade_out };
-                        edit::set_fade(p, id, fade_in, len, k);
+                        fade(len, k);
                     } else if fade_in {
-                        edit::set_fade(p, id, true, (t - c.start).max(Ticks::ZERO), c.clip.fades.in_curve);
+                        fade((t - c.start).max(Ticks::ZERO), c.clip.fades.in_curve);
                     } else {
-                        edit::set_fade(p, id, false, (c.end() - t).max(Ticks::ZERO), c.clip.fades.out_curve);
+                        fade((c.end() - t).max(Ticks::ZERO), c.clip.fades.out_curve);
                     }
                 });
             }
@@ -1351,7 +1358,10 @@ fn lane_input(
                 let to = nova.arrange.snap(&base, nova.arrange.t_of(lanes, pos.x), free, &magnets(&base, &[]));
                 nova.history.edit(s::UNDO_COMP, |p| {
                     *p = (*base).clone();
-                    comp::move_split(p, track, lane, at, end, to);
+                    for l in links::lanes(&base, lane) {
+                        let track = base.lane(l).map_or(track, |(t, _)| t.id);
+                        comp::move_split(p, track, l, at, end, to);
+                    }
                 });
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
@@ -1359,7 +1369,9 @@ fn lane_input(
                 let to = nova.arrange.snap(&base, nova.arrange.t_of(lanes, pos.x), free, &[]);
                 nova.history.edit(s::UNDO_COMP, |p| {
                     *p = (*base).clone();
-                    comp::copy_to_main(p, lane, TickRange::new(from, to));
+                    for l in links::lanes(&base, lane) {
+                        comp::copy_to_main(p, l, TickRange::new(from, to));
+                    }
                 });
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
             }
@@ -1417,7 +1429,9 @@ fn lane_input(
         {
             let range = *range;
             nova.history.edit(s::UNDO_COMP, |p| {
-                comp::copy_to_main(p, row.lane, range);
+                for l in links::lanes(&project, row.lane) {
+                    comp::copy_to_main(p, l, range);
+                }
             });
             return;
         }
@@ -1759,7 +1773,7 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
     let painter = ui.painter_at(area);
     let pinned = matches!(t.kind, TrackKind::Return | TrackKind::Main);
     let selected = nova.arrange.selection.lanes(project).contains(&t.id);
-    painter.rect_filled(row, 0.0, if selected { th.raised } else { th.panel });
+    painter.rect_filled(row, 0.0, if selected || crate::links::is_lit(nova, t) { th.raised } else { th.panel });
     painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, th.line));
     let color = if t.kind == TrackKind::Main { th.text3 } else { theme::track_color(t.color) };
     let left = row.left() + project.depth(t.id) as f32 * INDENT;
@@ -1809,6 +1823,7 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
         TrackKind::Audio | TrackKind::Midi => 3.0,
         _ => 2.0,
     } + if t.lanes.is_empty() { 0.0 } else { 1.0 };
+    crate::links::sign(nova, &mut child, t);
     if t.frozen.is_some() {
         let glyph = egui::RichText::new(egui_phosphor::regular::SNOWFLAKE).font(theme::icons(12.0)).color(th.accent);
         let r = child.add(egui::Label::new(glyph).sense(Sense::hover()));
@@ -1903,9 +1918,11 @@ fn track_name(nova: &mut Nova, ui: &mut Ui, t: &Track) {
             }
         });
     });
-    if name.is_some_and(|r| r.clicked()) {
+    let Some(name) = name else { return };
+    if name.clicked() {
         select_track(nova, t.id, ui.input(|i| i.modifiers));
     }
+    track_menu(nova, &name, t);
 }
 
 /// A name that is edited in place: by a double-click, or "Rename". `Tab` goes to the next one.
@@ -2006,6 +2023,9 @@ pub fn track_menu(nova: &mut Nova, resp: &egui::Response, t: &Track) {
             crate::takes::track_items(nova, ui, t);
         }
         ui.separator();
+        if t.kind.has_clips() || t.kind == TrackKind::Group {
+            crate::links::items(nova, ui, t);
+        }
         crate::bounce::track_items(nova, ui, t);
         insert_menu(nova, ui);
     });

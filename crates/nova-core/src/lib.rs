@@ -13,6 +13,7 @@ pub mod groove;
 pub mod history;
 pub mod import;
 pub mod lead;
+pub mod links;
 pub mod midi;
 pub mod mixer;
 pub mod native;

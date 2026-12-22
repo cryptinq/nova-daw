@@ -4093,3 +4093,64 @@ fn grooves_come_from_the_browser_and_from_clips() {
     drop(h);
     results.unwrap();
 }
+
+#[test]
+fn linked_tracks_are_edited_together() {
+    use nova_core::arrangement::{TrackId, TrackKind};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = arrangement_harness(1.0);
+    let q = Ticks::quarters;
+    let mut ids: Vec<TrackId> = Vec::new();
+    h.state_mut().history.edit("setup", |p| {
+        let old: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
+        nova_core::edit::delete_tracks(p, &old);
+        for name in ["Kick", "Snare", "Bass"] {
+            let t = nova_core::edit::add_track(p, TrackKind::Midi, None);
+            nova_core::edit::track_mut(p, t).unwrap().name = name.into();
+            nova_core::edit::add_midi_clip(p, t, nova_core::project::TickRange { start: q(0), len: q(4) }).unwrap();
+            ids.push(t);
+        }
+    });
+    h.run_steps(3);
+    let clips = |h: &Harness<'static, Nova>| -> Vec<Vec<(i64, i64)>> {
+        let one = |c: &nova_core::arrangement::Placement| (c.start.0 / q(1).0, c.len.0 / q(1).0);
+        h.state().project().tracks.iter().map(|t| t.clips.iter().map(one).collect()).collect()
+    };
+    let menu = |h: &mut Harness<'static, Nova>, track: &str, item: &str| {
+        h.get_by_label(track).click_secondary();
+        h.run_steps(2);
+        click_on(h, item);
+    };
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(ids[..2].to_vec());
+    menu(&mut h, "Kick", "Link Tracks");
+    assert_named(&h);
+    let lane = nova_ui::arrange::lane_rect(h.state(), ids[0]).unwrap();
+    let x = |h: &Harness<'static, Nova>, n: i64| h.state().arrange.x_of(h.state().arrange.lanes(), q(n));
+    let at = |h: &Harness<'static, Nova>, n: i64, dx: f32| egui::pos2(x(h, n) + dx, lane.top() + 6.0);
+    // Moved by the title of one of them.
+    let (from, to) = (at(&h, 1, 0.0), at(&h, 5, 0.0));
+    drag_from(&mut h, from, to);
+    assert_eq!(clips(&h), [[(4, 4)], [(4, 4)], [(0, 4)]]);
+    // Made shorter by its edge.
+    let down = egui::vec2(0.0, 30.0);
+    let (from, to) = (at(&h, 8, -2.0) + down, at(&h, 6, 0.0) + down);
+    drag_from(&mut h, from, to);
+    assert_eq!(clips(&h), [[(4, 2)], [(4, 2)], [(0, 4)]]);
+    // Time selected on one is cut on both.
+    let body = |h: &Harness<'static, Nova>, n: i64| egui::pos2(x(h, n), lane.bottom() - 6.0);
+    let (from, to) = (body(&h, 5), body(&h, 6));
+    drag_from(&mut h, from, to);
+    type_key(&mut h, egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(clips(&h), [[(4, 1)], [(4, 1)], [(0, 4)]]);
+    h.get_by_label("Linked Tracks of Kick").hover();
+    h.run_steps(3);
+    results.add(h.try_snapshot("linked_tracks"));
+    click_on(&mut h, "Linked Tracks of Kick");
+    assert_eq!(h.state().arrange.selection.lanes(h.state().project()), ids[..2]);
+    nova_ui::strip::arm(h.state_mut(), &ids[1..2], true, false);
+    assert_eq!(h.state().project().tracks.iter().map(|t| t.mixer.arm).collect::<Vec<_>>(), [true, true, false]);
+    menu(&mut h, "Kick", "Unlink Track(s)");
+    assert!(!nova_core::links::any(h.state().project()));
+    drop(h);
+    results.unwrap();
+}

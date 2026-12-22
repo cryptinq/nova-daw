@@ -8,6 +8,7 @@ use egui_phosphor::regular as icon;
 use nova_core::arrangement::{Placement, Track, TrackId};
 use nova_core::comp::{self, Used};
 use nova_core::edit;
+use nova_core::links;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::Ticks;
 
@@ -109,7 +110,9 @@ pub(crate) fn header(nova: &mut Nova, ui: &mut Ui, t: &Track, k: usize, row: Rec
     }
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
         let r = name_field(nova, ui, id, &lane.name, |nova, name| {
-            nova.history.edit(s::UNDO_RENAME_TAKE, |p| comp::rename(p, id, name));
+            nova.history.edit(s::UNDO_RENAME_TAKE, |p| {
+                links::lanes(p, id).into_iter().for_each(|l| comp::rename(p, l, name.clone()));
+            });
         });
         if let Some(r) = r {
             if r.clicked() {
@@ -193,7 +196,10 @@ pub(crate) fn track_items(nova: &mut Nova, ui: &mut Ui, t: &Track) {
     let unused = comp::unused(nova.project(), t.id);
     for (label, lanes) in [(s::DELETE_TAKES, all), (s::DELETE_UNUSED_TAKES, unused)] {
         if ui.add_enabled(!lanes.is_empty(), egui::Button::new(label)).clicked() {
-            nova.history.edit(label, |p| comp::delete_lanes(p, &lanes));
+            nova.history.edit(label, |p| {
+                let lanes = links::all_lanes(p, &lanes);
+                comp::delete_lanes(p, &lanes);
+            });
             ui.close();
         }
     }
@@ -216,7 +222,9 @@ fn on_takes(nova: &Nova) -> Vec<TrackId> {
 
 /// One lane per track: the last one.
 fn audition(nova: &mut Nova, lanes: &[TrackId], on: bool) {
-    nova.history.edit(s::AUDITION_TAKE, |p| lanes.iter().for_each(|l| comp::audition(p, *l, on)));
+    nova.history.edit(s::AUDITION_TAKE, |p| {
+        links::all_lanes(p, lanes).into_iter().for_each(|l| comp::audition(p, l, on));
+    });
 }
 
 /// Commands that concern take lanes. `false`: not one of them.
@@ -224,6 +232,8 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
     let p = nova.project().clone();
     let takes = on_takes(nova);
     let tracks: Vec<TrackId> = nova.arrange.selection.tracks(&p);
+    let linked = |action| matches!(action, Action::InsertTakeLane | Action::Left | Action::ShowTakeLanes);
+    let tracks = if linked(action) { links::all_lanes(&p, &tracks) } else { tracks };
     let tracks: Vec<TrackId> = tracks.into_iter().filter(|t| p.track(*t).is_some_and(|t| t.kind.has_clips())).collect();
     let span = nova.arrange.selection.span(&p);
     let headers = matches!(nova.arrange.selection, Selection::Takes(_));
@@ -261,8 +271,8 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
         Action::CopyToMain => {
             if let Some((range, _)) = span {
                 nova.history.edit(s::COPY_TO_MAIN, |p| {
-                    takes.iter().for_each(|l| {
-                        comp::copy_to_main(p, *l, range);
+                    links::all_lanes(p, &takes).into_iter().for_each(|l| {
+                        comp::copy_to_main(p, l, range);
                     });
                 });
             }
@@ -291,7 +301,10 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
             nova.arrange.selection = Selection::Takes(new);
         }
         Action::Delete if headers => {
-            nova.history.edit(s::DELETE_TAKE, |p| comp::delete_lanes(p, &takes));
+            nova.history.edit(s::DELETE_TAKE, |p| {
+                let takes = links::all_lanes(p, &takes);
+                comp::delete_lanes(p, &takes);
+            });
             nova.arrange.selection = Selection::None;
         }
         _ => return false,

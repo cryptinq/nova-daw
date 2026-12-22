@@ -217,6 +217,9 @@ pub struct Track {
     pub suspended: BTreeSet<ParamId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Box<Freeze>>,
+    /// Tracks with the same one are linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u64>,
 }
 
 /// Clips beside those of the main lane. Its id is of the same kind as those of the tracks: what
@@ -281,6 +284,7 @@ impl Track {
             automation: BTreeMap::new(),
             suspended: BTreeSet::new(),
             frozen: None,
+            link: None,
         }
     }
 }

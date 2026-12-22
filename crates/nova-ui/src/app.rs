@@ -210,6 +210,7 @@ pub struct Nova {
     pub remote: crate::remote::RemoteUi,
     pub sync: crate::sync::SyncUi,
     pub grooves: crate::grooves::GroovesUi,
+    pub links: crate::links::LinksUi,
     pub recorder: crate::record::Recorder,
     pub mixer: crate::strip::MixerView,
     pub device_view: crate::device_view::DeviceViewState,
@@ -261,6 +262,7 @@ impl Nova {
             remote: Default::default(),
             sync: Default::default(),
             grooves: Default::default(),
+            links: Default::default(),
             recorder: Default::default(),
             mixer: Default::default(),
             device_view: Default::default(),
@@ -550,11 +552,13 @@ impl Nova {
         } else {
             Vec::new()
         };
+        crate::links::update(self);
         for a in actions {
             if a == Action::FullScreen {
                 self.full_screen(&ctx);
             } else {
                 self.act(a, now);
+                crate::links::follow(self);
             }
         }
         self.audio.collect();

@@ -409,6 +409,7 @@ pub fn solo(nova: &mut Nova, ids: &[TrackId], on: bool, more: bool) {
 }
 
 pub fn arm(nova: &mut Nova, ids: &[TrackId], on: bool, more: bool) {
+    let ids = &nova_core::links::all_lanes(nova.project(), ids)[..];
     let alone = nova.mixer.exclusive_arm && !more;
     nova.history.edit(s::ARM, |p| {
         set_flag(p, ids, on, alone, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind.has_clips() && t.frozen.is_none())

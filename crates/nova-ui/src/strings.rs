@@ -1788,6 +1788,11 @@ pub fn swing(grid: &str, percent: u8) -> String {
     format!("Swing {grid} {percent} %")
 }
 
+pub const LINKED_TRACKS: &str = "Linked Tracks";
+pub const LINKED_TRACKS_TIP: &str = "What is done to the clips of one is done to all. Click to select them";
+pub const LINK_TRACKS: &str = "Link Tracks";
+pub const LINK_TIP: &str = "With Ctrl, the selected tracks join those this one is linked to";
+pub const UNLINK_TRACKS: &str = "Unlink Track(s)";
 pub const INFO_VIEW: &str = "Info";
 pub const INFO_VIEW_TIP: &str = "Show what is under the mouse";
 pub const INFO_FIELD: &str =

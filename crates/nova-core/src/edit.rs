@@ -247,6 +247,7 @@ pub(crate) fn renew(p: &mut Project, copies: &mut [Track]) {
         t.parent = t.parent.map(renamed);
         t.mixer.solo = false;
         t.mixer.arm = false;
+        t.link = None;
         for l in &mut t.lanes {
             let new = TrackId(p.alloc_id());
             if t.audition == Some(l.id) {
@@ -580,6 +581,7 @@ pub fn delete_tracks(p: &mut Project, ids: &[TrackId]) {
     p.tracks.retain(|t| !dead.contains(&t.id));
     p.returns.retain(|t| !dead.contains(&t.id));
     clean_references(p);
+    crate::links::tidy(p);
 }
 
 /// The given tracks without those already inside another one of them, in project order.

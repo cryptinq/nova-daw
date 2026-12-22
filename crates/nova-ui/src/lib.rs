@@ -22,6 +22,7 @@ pub mod grid;
 pub mod grooves;
 pub mod info;
 pub mod keymap;
+pub mod links;
 pub mod live;
 pub mod load;
 pub mod media;
