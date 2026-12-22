@@ -1,2 +1,118 @@
 //! Project format, migrations, project folders, backups.
+//!
+//! A `.nova` file is JSON compressed with zstd. The JSON carries `schema_version`; older
+//! versions are migrated on load.
 #![forbid(unsafe_code)]
+
+use std::io::Write;
+use std::path::Path;
+
+use nova_core::project::Project;
+use serde::{Deserialize, Serialize};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const EXTENSION: &str = "nova";
+
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    Format(String),
+    /// Written by a newer Nova.
+    TooNew(u32),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "{e}"),
+            Error::Format(e) => write!(f, "not a valid project: {e}"),
+            Error::TooNew(v) => write!(f, "project format {v} is newer than this version of Nova ({SCHEMA_VERSION})"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope<P> {
+    schema_version: u32,
+    project: P,
+}
+
+/// Serializes to the on-disk bytes. Deterministic: the same project gives the same bytes.
+pub fn to_bytes(project: &Project) -> Result<Vec<u8>, Error> {
+    let json = serde_json::to_vec(&Envelope { schema_version: SCHEMA_VERSION, project })
+        .map_err(|e| Error::Format(e.to_string()))?;
+    zstd::encode_all(&json[..], 3).map_err(Error::Io)
+}
+
+pub fn from_bytes(bytes: &[u8]) -> Result<Project, Error> {
+    let json = zstd::decode_all(bytes).map_err(|e| Error::Format(e.to_string()))?;
+    let value: serde_json::Value = serde_json::from_slice(&json).map_err(|e| Error::Format(e.to_string()))?;
+    let version =
+        value.get("schema_version").and_then(|v| v.as_u64()).ok_or(Error::Format("no schema_version".into()))? as u32;
+    if version > SCHEMA_VERSION {
+        return Err(Error::TooNew(version));
+    }
+    // Migrations from older versions go here, one step at a time.
+    let env: Envelope<Project> = serde_json::from_value(value).map_err(|e| Error::Format(e.to_string()))?;
+    Ok(env.project)
+}
+
+/// Writes atomically: a temporary file next to the target, then a rename.
+pub fn save(project: &Project, path: &Path) -> Result<(), Error> {
+    let bytes = to_bytes(project)?;
+    let tmp = path.with_extension("nova.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn load(path: &Path) -> Result<Project, Error> {
+    from_bytes(&std::fs::read(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nova_core::time::{Signature, SignatureChange, TempoPoint, Ticks};
+
+    fn sample() -> Project {
+        let mut p = Project::default();
+        p.tempo.points =
+            vec![TempoPoint { at: Ticks::ZERO, bpm: 128.5 }, TempoPoint { at: Ticks::quarters(8), bpm: 90.0 }];
+        p.meter.changes.push(SignatureChange { at: Ticks::quarters(16), signature: Signature::new(7, 8).unwrap() });
+        p.metronome.on = true;
+        p
+    }
+
+    #[test]
+    fn save_load_save_is_byte_identical() {
+        let dir = std::env::temp_dir().join(format!("nova-project-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.nova"), dir.join("b.nova"));
+        save(&sample(), &a).unwrap();
+        let loaded = load(&a).unwrap();
+        assert_eq!(loaded, sample());
+        save(&loaded, &b).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_newer_formats() {
+        let json = br#"{"schema_version": 99, "project": {}}"#;
+        let bytes = zstd::encode_all(&json[..], 3).unwrap();
+        assert!(matches!(from_bytes(&bytes), Err(Error::TooNew(99))));
+    }
+}
