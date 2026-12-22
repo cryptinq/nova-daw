@@ -23,6 +23,7 @@ pub mod note_editor;
 pub mod note_tools;
 pub mod plugins;
 pub mod record;
+pub mod sample_editor;
 pub mod settings;
 pub mod strings;
 pub mod strip;

@@ -91,12 +91,17 @@ fn warp_row(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids:
             .chars(6)
             .show(ui);
         follow(nova, &out, s::UNDO_CLIP_BPM, set);
+        if out.value.is_some() {
+            // The same sound stays in view.
+            nova.clip_view.shown = None;
+        }
         let _ = out.response.on_hover_text(s::CLIP_BPM);
         for (text, name, k) in [("÷2", s::HALVE_BPM, 0.5), ("×2", s::DOUBLE_BPM, 2.0)] {
             let r = ui.add(Button::new(text).min_size(vec2(0.0, theme::CONTROL_HEIGHT)));
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
             if r.on_hover_text(name).clicked() {
                 nova.history.edit(s::UNDO_CLIP_BPM, |p| set(p, bpm * k));
+                nova.clip_view.shown = None;
             }
         }
     });

@@ -178,12 +178,25 @@ impl Sample<'_> {
         self.c.start - self.c.clip.envelopes.start
     }
 
+    /// Time of a warped clip where its envelopes are at zero.
+    fn zero(&self) -> Option<Ticks> {
+        self.c.clip.warp.as_ref().map(|w| w.start - self.c.clip.envelopes.start)
+    }
+
     pub fn x_of(&self, r: Rect, t: Ticks) -> f32 {
-        self.v.x_of(r, edit::frame_at(self.p, self.c, t + self.shift()))
+        let ax = crate::sample_editor::Axis::new(self.v, self.c, r);
+        match self.zero() {
+            Some(zero) => ax.x_of(t + zero),
+            None => ax.x_of_frame(edit::frame_at(self.p, self.c, t + self.shift())),
+        }
     }
 
     pub fn t_of(&self, r: Rect, x: f32) -> Ticks {
-        edit::tick_of_frame(self.p, self.c, self.v.frame_of(r, x)) - self.shift()
+        let ax = crate::sample_editor::Axis::new(self.v, self.c, r);
+        match self.zero() {
+            Some(zero) => ax.t_at(x) - zero,
+            None => edit::tick_of_frame(self.p, self.c, ax.frame_at(x)) - self.shift(),
+        }
     }
 }
 
@@ -208,8 +221,9 @@ pub fn snap(nova: &Nova, id: PlacementId) -> Snap {
     match edit::find(p, id) {
         Some((_, c)) if c.clip.midi().is_none() => {
             let q = Ticks::quarters(1);
-            let frames = edit::frame_at(p, c, c.start + q) - edit::frame_at(p, c, c.start);
-            let px = (frames / nova.clip_view.frames_per_px()) as f32;
+            let frames = || edit::frame_at(p, c, c.start + q) - edit::frame_at(p, c, c.start);
+            let units = if c.clip.warp.is_some() { q.0 as f64 } else { frames() };
+            let px = (units / nova.clip_view.units_per_px()) as f32;
             Snap { grid, px, meter: clip_view::clip_meter(p, c), origin: Ticks::ZERO, first }
         }
         _ => {

@@ -95,6 +95,8 @@ pub enum Action {
     FocusMode,
     Quantize,
     QuantizeSettings,
+    InsertTransient,
+    DeleteTransient,
     // Take lanes.
     ShowTakeLanes,
     InsertTakeLane,
@@ -311,6 +313,8 @@ pub fn default_table() -> Vec<Binding> {
         clip(Action::DuplicateTime, CMD_SHIFT, Key::D),
         clip(Action::DeleteTime, CMD_SHIFT, Key::Delete),
         clip(Action::InsertSilence, CMD, Key::I),
+        clip(Action::InsertTransient, CMD_SHIFT, Key::I),
+        clip(Action::DeleteTransient, CMD_SHIFT, Key::Backspace),
         clip(Action::LoopSelection, CMD, Key::L),
         clip(Action::ZoomIn, NONE, Key::Plus),
         clip(Action::ZoomIn, NONE, Key::Equals),

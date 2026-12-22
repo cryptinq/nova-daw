@@ -1,7 +1,7 @@
 //! The Clip View (`docs/spec/04-audio-warp.md` §2 and §3): properties of the selected clips on
 //! the left, the sample of the first one on the right.
 
-use egui::{Align2, Color32, CursorIcon, Rect, Role, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
+use egui::{Align2, CursorIcon, Rect, Role, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 use egui_phosphor::regular as icon;
 use nova_core::arrangement::{COLORS, Placement, PlacementId};
 use nova_core::edit::{self, Edge};
@@ -13,6 +13,7 @@ use crate::app::Nova;
 use crate::arrange::Selection;
 use crate::commands::{self, SampleEdit};
 use crate::keymap::{Action, Context};
+use crate::sample_editor::Drag;
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets::{NumField, small_toggle, toggle};
@@ -23,31 +24,32 @@ pub const MAX_HEIGHT: f32 = 140.0 * theme::GRID;
 const PANEL_WIDTH: f32 = 68.0 * theme::GRID;
 const SOUND_WIDTH: f32 = 62.0 * theme::GRID;
 pub(crate) const LABEL_WIDTH: f32 = 10.0 * theme::GRID;
-const RULER_HEIGHT: f32 = 5.0 * theme::GRID;
-const EDGE_GRAB: f32 = 1.5 * theme::GRID;
-const FLAG: f32 = 2.0 * theme::GRID;
 /// Closest zoom: this many points per file frame.
 const MAX_PX_PER_FRAME: f64 = 8.0;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Drag {
-    Marker(PlacementId, Edge),
-    Ruler { grab_y: f32, zoom0: f64, anchor: f64 },
-}
 
 /// View state of the Clip View: not part of the document, not undoable.
 #[derive(Debug, Clone)]
 pub struct ClipViewState {
     pub open: bool,
     pub height: f32,
-    /// File frames per point.
-    frames_per_px: f64,
-    /// File frame at the left edge.
+    /// Units per point: file frames, or ticks of a warped clip (see `sample_editor::Axis`).
+    per_px: f64,
+    /// Unit at the left edge.
     scroll: f64,
-    /// What the editor was last fitted to; a new clip or time selection fits again.
-    shown: Option<(PlacementId, Option<TickRange>)>,
+    /// What the editor was last fitted to; a new clip, a new time selection or another unit
+    /// fits again.
+    pub(crate) shown: Option<(PlacementId, Option<TickRange>, bool)>,
     zoom_back: Vec<(f64, f64)>,
-    drag: Option<Drag>,
+    pub(crate) drag: Option<Drag>,
+    /// Insert marker and time selection of a warped clip, in its own time.
+    pub cursor: Ticks,
+    pub range: Option<TickRange>,
+    /// Frames of the selected warp markers.
+    pub picks: Vec<i64>,
+    /// Frame of the last right click.
+    pub(crate) spot: i64,
+    /// Where the waveform was last drawn.
+    pub wave: Rect,
     /// Name being typed.
     name: Option<String>,
     width: f32,
@@ -58,11 +60,16 @@ impl Default for ClipViewState {
         ClipViewState {
             open: false,
             height: DEFAULT_HEIGHT,
-            frames_per_px: 100.0,
+            per_px: 100.0,
             scroll: 0.0,
             shown: None,
             zoom_back: Vec::new(),
             drag: None,
+            cursor: Ticks::ZERO,
+            range: None,
+            picks: Vec::new(),
+            spot: 0,
+            wave: Rect::NOTHING,
             name: None,
             width: 800.0,
         }
@@ -70,30 +77,48 @@ impl Default for ClipViewState {
 }
 
 impl ClipViewState {
-    pub(crate) fn frames_per_px(&self) -> f64 {
-        self.frames_per_px
+    pub(crate) fn units_per_px(&self) -> f64 {
+        self.per_px
     }
 
-    pub(crate) fn x_of(&self, r: Rect, frame: f64) -> f32 {
-        r.left() + ((frame - self.scroll) / self.frames_per_px) as f32
+    pub(crate) fn unit_of(&self, r: Rect, x: f32) -> f64 {
+        self.scroll + (x - r.left()) as f64 * self.per_px
     }
 
-    pub(crate) fn frame_of(&self, r: Rect, x: f32) -> f64 {
-        self.scroll + (x - r.left()) as f64 * self.frames_per_px
+    /// Where the waveform shows this time of a warped clip.
+    pub fn x_of_time(&self, t: Ticks) -> f32 {
+        self.wave.left() + ((t.0 as f64 - self.scroll) / self.per_px) as f32
     }
 
-    fn fit(&mut self, a: f64, b: f64) {
+    fn fit(&mut self, (a, b): (f64, f64)) {
         let len = (b - a).max(16.0);
-        self.frames_per_px = len / (self.width.max(100.0) as f64 * 0.95);
+        self.per_px = len / (self.width.max(100.0) as f64 * 0.95);
         self.scroll = a - len * 0.025;
     }
 
-    fn zoom_at(&mut self, r: Rect, x: f32, factor: f64, file_frames: f64) {
-        let at = self.frame_of(r, x);
+    /// Zoom around `x` from `zoom0`. `ext`: both ends of the file, and units in a frame.
+    pub(crate) fn zoom_from(&mut self, zoom0: f64, r: Rect, x: f32, factor: f64, ext: (f64, f64, f64)) {
+        let at = self.unit_of(r, x);
         // From a few points per frame out to twice the file.
-        let widest = (2.0 * file_frames / r.width().max(1.0) as f64).max(1.0 / MAX_PX_PER_FRAME);
-        self.frames_per_px = (self.frames_per_px / factor).clamp(1.0 / MAX_PX_PER_FRAME, widest);
-        self.scroll = at - (x - r.left()) as f64 * self.frames_per_px;
+        let finest = ext.2 / MAX_PX_PER_FRAME;
+        let widest = (2.0 * (ext.1 - ext.0) / r.width().max(1.0) as f64).max(finest);
+        self.per_px = (zoom0 / factor).clamp(finest, widest);
+        self.hold(r, x, at);
+    }
+
+    /// Scrolls so that `unit` is at `x`.
+    pub(crate) fn hold(&mut self, r: Rect, x: f32, unit: f64) {
+        self.scroll = unit - (x - r.left()) as f64 * self.per_px;
+    }
+
+    pub(crate) fn scroll_by(&mut self, px: f32) {
+        self.scroll -= px as f64 * self.per_px;
+    }
+
+    /// Some of the file always stays in view.
+    pub(crate) fn keep_in(&mut self, r: Rect, (a, b): (f64, f64)) {
+        let page = r.width() as f64 * self.per_px;
+        self.scroll = self.scroll.clamp(a - page * 0.9, (b - page * 0.1).max(a));
     }
 }
 
@@ -121,21 +146,26 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
     let p = nova.project().clone();
     let ids = commands::clips_in_selection(nova);
     let first = ids.first().and_then(|id| edit::find(&p, *id)).map(|(_, c)| c.clone());
+    if crate::sample_editor::run(nova, action) {
+        return true;
+    }
     match action {
         Action::Crop => report(nova, |n| commands::edit_samples(n, &ids, SampleEdit::Crop)),
         Action::Reverse => report(nova, |n| commands::edit_samples(n, &ids, SampleEdit::Reverse)),
         Action::ZoomToSelection => {
             if let Some(c) = first {
-                let (a, b) = shown_region(&p, &c, select_range(nova));
+                let own = nova.clip_view.range.filter(|_| c.clip.warp.is_some());
+                let to = own.map(|r| (r.start.0 as f64, r.end().0 as f64));
+                let to = to.unwrap_or_else(|| shown_region(&p, &c, select_range(nova)));
                 let v = &mut nova.clip_view;
-                v.zoom_back.push((v.frames_per_px, v.scroll));
-                v.fit(a, b);
+                v.zoom_back.push((v.per_px, v.scroll));
+                v.fit(to);
             }
         }
         Action::ZoomBack => {
             let v = &mut nova.clip_view;
             if let Some((z, s)) = v.zoom_back.pop() {
-                v.frames_per_px = z;
+                v.per_px = z;
                 v.scroll = s;
             }
         }
@@ -150,8 +180,16 @@ pub(crate) fn report(nova: &mut Nova, f: impl FnOnce(&mut Nova) -> Result<(), St
     }
 }
 
-/// File frames to fit: the time selection inside the clip, or the whole clip.
+/// What to fit, in units of the editor: the time selection inside the clip, or the whole clip.
 fn shown_region(p: &Project, c: &Placement, range: Option<TickRange>) -> (f64, f64) {
+    if let Some(w) = &c.clip.warp {
+        let all = edit::source_region(p, c);
+        let all = (w.map.time(all.0 as f64), w.map.time(all.1 as f64));
+        let Some(r) = range else { return all };
+        let at = |t: Ticks| w.window().at(t.clamp(c.start, c.end()) - c.start).0 as f64;
+        let (a, b) = (at(r.start), at(r.end()));
+        return if a < b { (a, b) } else { all };
+    }
     let (mut a, mut b) = edit::source_region(p, c);
     if let Some(r) = range {
         a = frame_at_tick(p, c, r.start.max(c.start)).unwrap_or(a);
@@ -234,13 +272,19 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
 
     nova.clip_view.width = editor.width();
     let range = select_range(nova);
-    if nova.clip_view.drag.is_none() && nova.clip_view.shown != Some((first.id, range)) {
-        let (a, b) = shown_region(&p, &first, range);
-        nova.clip_view.fit(a, b);
-        nova.clip_view.zoom_back.clear();
-        nova.clip_view.shown = Some((first.id, range));
+    let key = Some((first.id, range, first.clip.warp.is_some()));
+    let v = &mut nova.clip_view;
+    if v.drag.is_none() && v.shown != key {
+        v.fit(shown_region(&p, &first, range));
+        v.zoom_back.clear();
+        if v.shown.map(|x| x.0) != Some(first.id) {
+            v.range = None;
+            v.picks.clear();
+            v.cursor = first.clip.warp.as_ref().map_or(Ticks::ZERO, |w| w.start);
+        }
+        v.shown = key;
     }
-    sample_editor(nova, ui, editor, &p, &first);
+    crate::sample_editor::show(nova, ui, editor, &p, &first);
 }
 
 fn properties(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement]) {
@@ -497,230 +541,4 @@ pub(crate) fn window_rows(
             change(nova, (out.began, out.ended), new);
         }
     });
-}
-
-fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placement) {
-    let th = Theme::current(ui.ctx());
-    let ruler = Rect::from_min_max(r.min, pos2(r.right(), r.top() + RULER_HEIGHT));
-    let wave = Rect::from_min_max(pos2(r.left(), ruler.bottom()), r.max);
-    let painter = ui.painter_at(r);
-    painter.rect_filled(ruler, 0.0, th.raised);
-    painter.rect_filled(wave, 0.0, th.lane);
-    let Some((asset, _)) = c.clip.audio() else { return };
-    let Some(info) = p.assets.get(&asset) else { return };
-    let file_frames = info.frames as f64;
-    let rate = info.rate as f64;
-
-    ruler_input(nova, ui, ruler, p, c, file_frames);
-    let region = edit::source_region(p, c);
-    let enveloped = crate::clip_envelope::shown(nova).is_some();
-    let resp = wave_input(nova, ui, wave, c, region, file_frames, !enveloped);
-    if enveloped {
-        crate::clip_envelope::edit(nova, ui, &resp, wave);
-    }
-    // The region after this frame's input.
-    let now = nova.project().clone();
-    let Some((_, c)) = edit::find(&now, c.id) else { return };
-    let region = edit::source_region(&now, c);
-    let v = &nova.clip_view;
-
-    for (frame, label) in ruler_lines(&now, c, v, r, rate, file_frames) {
-        let x = v.x_of(r, frame);
-        painter.line_segment([pos2(x, ruler.top()), pos2(x, ruler.bottom())], Stroke::new(1.0, th.text3));
-        painter.line_segment([pos2(x, wave.top()), pos2(x, wave.bottom())], Stroke::new(1.0, th.line));
-        let at = pos2(x + theme::GRID, ruler.center().y);
-        painter.text(at, Align2::LEFT_CENTER, label, theme::mono(theme::SIZE_SMALL), th.text2);
-    }
-
-    // The whole file; what the clip does not play is dimmed.
-    let (_, _, wave_color) = crate::arrange::clip_colors(&th, c.clip.color, c.clip.active, false);
-    let file = Rect::from_min_max(pos2(v.x_of(r, 0.0), wave.top()), pos2(v.x_of(r, file_frames), wave.bottom()));
-    let vis = file.intersect(wave);
-    match nova.media.peaks(asset) {
-        Some(peaks) if vis.width() > 0.0 => crate::arrange::cpu_waveform(
-            &painter.with_clip_rect(vis),
-            peaks,
-            file,
-            file,
-            vis,
-            0.0,
-            v.frames_per_px,
-            c.clip.gain(),
-            wave_color,
-            theme::mix(wave_color, Color32::WHITE, 0.25),
-        ),
-        Some(_) => {}
-        None => {
-            let msg = nova.media.error(asset).unwrap_or(s::ANALYZING);
-            painter.text(wave.center(), Align2::CENTER_CENTER, msg, theme::body(theme::SIZE_BODY), th.text2);
-        }
-    }
-    let (x0, x1) = (v.x_of(r, region.0 as f64), v.x_of(r, region.1 as f64));
-    let dim = th.lane.gamma_multiply(0.7);
-    painter.rect_filled(Rect::from_min_max(wave.min, pos2(x0.max(wave.left()), wave.bottom())), 0.0, dim);
-    painter.rect_filled(Rect::from_min_max(pos2(x1.min(wave.right()), wave.top()), wave.max), 0.0, dim);
-    for (x, dir) in [(x0, 1.0f32), (x1, -1.0)] {
-        painter.line_segment([pos2(x, wave.top()), pos2(x, wave.bottom())], Stroke::new(1.0, th.accent));
-        let flag = vec![pos2(x, wave.top()), pos2(x + dir * FLAG, wave.top() + FLAG / 2.0), pos2(x, wave.top() + FLAG)];
-        painter.add(egui::Shape::convex_polygon(flag, th.accent, Stroke::NONE));
-    }
-    crate::clip_envelope::draw(nova, ui, wave);
-    if nova.status.playing
-        && let Some(f) = frame_at_tick(&now, c, nova.status.position)
-    {
-        let x = v.x_of(r, f as f64);
-        painter.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, th.play));
-    }
-}
-
-/// Ruler lines (file frame and label): minutes and seconds of the file, or bars and beats of
-/// the clip when it is warped.
-fn ruler_lines(
-    p: &Project,
-    c: &Placement,
-    v: &ClipViewState,
-    r: Rect,
-    rate: f64,
-    file_frames: f64,
-) -> Vec<(f64, String)> {
-    let min_px = 20.0 * theme::GRID as f64;
-    let (first, last) = (v.scroll.max(0.0), v.frame_of(r, r.right()).min(file_frames));
-    let mut out = Vec::new();
-    if let Some(w) = &c.clip.warp {
-        let meter = clip_meter(p, c);
-        let sig = meter.signature_at(Ticks::ZERO);
-        let bar = sig.bar_len();
-        let frames_per_tick = file_frames / (w.map.time_at(file_frames) - w.map.time_at(0.0)).0.max(1) as f64;
-        let step = [Ticks::beat(16), Ticks::beat(sig.denominator), bar]
-            .into_iter()
-            .chain((1..12).map(|k| Ticks(bar.0 << k)))
-            .find(|t| t.0 as f64 * frames_per_tick / v.frames_per_px >= min_px)
-            .unwrap_or(Ticks(bar.0 << 12));
-        let end = w.map.time_at(last);
-        let mut t = Ticks(w.map.time_at(first).0.div_euclid(step.0) * step.0);
-        while t <= end {
-            let bb = meter.to_bar_beat(t);
-            let label = match step {
-                x if x >= bar => bb.bar.to_string(),
-                x if x == Ticks::beat(16) => bb.to_string(),
-                _ => format!("{}.{}", bb.bar, bb.beat),
-            };
-            out.push((w.map.frame_at(t), label));
-            t = t + step;
-        }
-        return out;
-    }
-    let px_per_sec = rate / v.frames_per_px;
-    let step = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0]
-        .into_iter()
-        .find(|x| x * px_per_sec >= min_px)
-        .unwrap_or(600.0);
-    let mut k = (first / rate / step).ceil();
-    while k * step <= last / rate {
-        let sec = k * step;
-        let m = (sec / 60.0).floor();
-        let rest = sec - m * 60.0;
-        let label = match step {
-            x if x >= 1.0 => format!("{m}:{rest:02.0}"),
-            x if x >= 0.001 => format!("{m}:{rest:06.3}"),
-            _ => format!("{m}:{rest:07.4}"),
-        };
-        out.push((sec * rate, label));
-        k += 1.0;
-    }
-    out
-}
-
-/// Ruler: vertical drag zooms, horizontal drag scrolls, a click plays from there.
-fn ruler_input(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placement, file_frames: f64) {
-    let resp = ui.interact(r, ui.scope_id().with("clip-ruler"), Sense::click_and_drag());
-    let resp = resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
-    let Some(pos) = resp.interact_pointer_pos() else { return };
-    if resp.drag_started() {
-        let v = &mut nova.clip_view;
-        v.drag = Some(Drag::Ruler { grab_y: pos.y, zoom0: v.frames_per_px, anchor: v.frame_of(r, pos.x) });
-    }
-    if resp.dragged()
-        && let Some(Drag::Ruler { grab_y, zoom0, anchor }) = nova.clip_view.drag
-    {
-        let v = &mut nova.clip_view;
-        v.frames_per_px = zoom0;
-        v.zoom_at(r, pos.x, 1.01f64.powf((pos.y - grab_y) as f64), file_frames);
-        v.scroll = anchor - (pos.x - r.left()) as f64 * v.frames_per_px;
-    }
-    if resp.drag_stopped() {
-        nova.clip_view.drag = None;
-    }
-    if resp.clicked() {
-        let t = edit::tick_of_frame(p, c, nova.clip_view.frame_of(r, pos.x));
-        if t >= c.start && t < c.end() {
-            nova.audio.send(nova_engine::realtime::Command::Play(t));
-        }
-    }
-}
-
-/// Waveform: the Start and End `markers` drag, wheel and pinch scroll and zoom.
-fn wave_input(
-    nova: &mut Nova,
-    ui: &mut Ui,
-    r: Rect,
-    c: &Placement,
-    region: (i64, i64),
-    file_frames: f64,
-    markers: bool,
-) -> egui::Response {
-    let resp = ui.interact(r, ui.scope_id().with("clip-wave"), Sense::click_and_drag());
-    let v = &nova.clip_view;
-    let (x0, x1) = (v.x_of(r, region.0 as f64), v.x_of(r, region.1 as f64));
-    let hit = |x: f32| {
-        // On a clip narrower than the grab zones, the side of the pointer decides.
-        let (d0, d1) = ((x - x0).abs(), (x - x1).abs());
-        if !markers || d0.min(d1) > EDGE_GRAB {
-            None
-        } else if d0 < d1 || (d0 == d1 && x < x0) {
-            Some(Edge::Start)
-        } else {
-            Some(Edge::End)
-        }
-    };
-    if resp.hover_pos().is_some_and(|pos| hit(pos.x).is_some()) || matches!(v.drag, Some(Drag::Marker(..))) {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-    }
-    if let Some(pos) = resp.interact_pointer_pos() {
-        if resp.drag_started_by(egui::PointerButton::Primary)
-            && let Some(edge) = hit(pos.x - resp.drag_delta().x)
-        {
-            nova.history.begin_gesture(s::UNDO_CLIP_REGION);
-            nova.clip_view.drag = Some(Drag::Marker(c.id, edge));
-        }
-        if resp.dragged()
-            && let Some(Drag::Marker(id, edge)) = nova.clip_view.drag
-        {
-            let to = nova.clip_view.frame_of(r, pos.x).round() as i64;
-            nova.history.edit(s::UNDO_CLIP_REGION, |p| edit::set_source_edge(p, id, edge, to));
-        }
-    }
-    if resp.drag_stopped() {
-        if matches!(nova.clip_view.drag, Some(Drag::Marker(..))) {
-            nova.history.end_gesture();
-        }
-        nova.clip_view.drag = None;
-    }
-    if resp.hovered() {
-        let (scroll, zoom, pos) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
-        let v = &mut nova.clip_view;
-        if zoom != 1.0
-            && let Some(pos) = pos
-        {
-            v.zoom_at(r, pos.x, zoom as f64, file_frames);
-        } else {
-            let d = if scroll.x != 0.0 { scroll.x } else { scroll.y };
-            v.scroll -= d as f64 * v.frames_per_px;
-        }
-    }
-    // Some of the file always stays in view.
-    let v = &mut nova.clip_view;
-    let page = r.width() as f64 * v.frames_per_px;
-    v.scroll = v.scroll.clamp(-page * 0.9, (file_frames - page * 0.1).max(0.0));
-    resp
 }

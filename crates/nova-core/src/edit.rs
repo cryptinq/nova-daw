@@ -14,7 +14,7 @@ use crate::mixer::{Input, MAX_RETURNS, MidiSource, MidiTarget, Output, Tap, clea
 use crate::notes::{Midi, Window};
 use crate::project::{Locator, Project, TickRange};
 use crate::time::{Meter, PPQ, Signature, SignatureChange, Ticks};
-use crate::warp::{Warp, WarpMap, WarpMode};
+use crate::warp::{Warp, WarpMap, WarpMarker, WarpMode};
 
 /// Source frames played between `a` and `b` by an unwarped clip of `asset`, `speed` times as
 /// fast as the file.
@@ -1090,6 +1090,75 @@ pub fn set_map(p: &mut Project, id: PlacementId, map: WarpMap) {
     }
 }
 
+/// Other markers for a warped clip, which keeps its place and its length: what it plays there
+/// changes. It never goes past its file.
+pub fn set_markers(p: &mut Project, id: PlacementId, map: WarpMap) {
+    let Some((_, c)) = find(p, id) else { return };
+    let Some(a) = c.clip.audio().and_then(|(a, _)| p.assets.get(&a)) else { return };
+    let (first, last) = (map.time_ceil(0.0), map.time_floor(a.frames as f64));
+    let Some(c) = clips_of(p, id) else { return };
+    let clip = Arc::make_mut(&mut c.clip);
+    let Some(w) = &mut clip.warp else { return };
+    // A tick is rounding.
+    let late = if first - w.start > Ticks(1) { first - w.start } else { Ticks::ZERO };
+    let end = if w.looped { w.start + c.len } else { (w.start + c.len).min(last) };
+    if !w.looped && end - w.start - late <= Ticks::ZERO {
+        return;
+    }
+    w.map = map;
+    if !w.looped && late > Ticks::ZERO {
+        w.start = w.start + late;
+        clip.envelopes.advance(late, late);
+        c.start = c.start + late;
+    }
+    let w = clip.warp.as_ref().map(|w| (w.map.frame_at(w.start), w.start));
+    if let (Some((frame, start)), ClipContent::Audio { offset, .. }) = (w, &mut clip.content) {
+        *offset = frame.round() as i64;
+        c.len = end - start;
+    }
+    clip.fades = clamp_fades(clip.fades, c.len);
+}
+
+/// Time zero of a warped clip goes to this frame. Nothing moves in the song.
+pub fn set_zero(p: &mut Project, id: PlacementId, frame: f64) {
+    if let Some(c) = clips_of(p, id)
+        && let Some(w) = &mut Arc::make_mut(&mut c.clip).warp
+    {
+        let by = Ticks::ZERO - w.map.time_at(frame);
+        w.map = w.map.shifted(by);
+        w.start = w.start + by;
+        w.brace.start = w.brace.start + by;
+    }
+}
+
+/// Makes a warped clip loop the frames `a` to `b` as `len`, once. Another clip after it stays.
+pub fn loop_frames(p: &mut Project, id: PlacementId, (a, b): (i64, i64), len: Ticks) {
+    let ends = vec![WarpMarker { frame: a, at: Ticks::ZERO }, WarpMarker { frame: b, at: len }];
+    let Some(map) = WarpMap::new(ends) else { return };
+    let Some((lane, c)) = find(p, id) else { return };
+    let next = p.lane(lane).and_then(|(_, all)| all.iter().map(|o| o.start).filter(|s| *s > c.start).min());
+    let room = next.map_or(len, |n| n - c.start);
+    let Some(c) = clips_of(p, id) else { return };
+    let clip = Arc::make_mut(&mut c.clip);
+    let Some(w) = &mut clip.warp else { return };
+    (w.map, w.start, w.looped) = (map, Ticks::ZERO, true);
+    w.brace = TickRange { start: Ticks::ZERO, len };
+    if let ClipContent::Audio { offset, .. } = &mut clip.content {
+        *offset = a;
+    }
+    c.len = len.min(room);
+    clip.fades = clamp_fades(clip.fades, c.len);
+}
+
+/// Changes the list of sounds of a warped clip.
+pub fn edit_transients(p: &mut Project, id: PlacementId, f: impl FnOnce(&mut crate::warp::TransientEdits)) {
+    if let Some(c) = clips_of(p, id)
+        && let Some(w) = &mut Arc::make_mut(&mut c.clip).warp
+    {
+        f(&mut w.transients);
+    }
+}
+
 /// Tempo of a warped clip's file. The clip gets longer or shorter in beats.
 pub fn set_clip_bpm(p: &mut Project, id: PlacementId, bpm: f64) {
     let Some((_, c)) = find(p, id) else { return };
@@ -1776,6 +1845,14 @@ mod tests {
         Loop(usize, bool),
         Brace(usize, i64, i64),
         Pitch(usize, i8),
+        Marker(usize, i64, i64),
+        Unmark(usize, usize),
+        LoopFrames(usize, i64, i64),
+    }
+
+    fn warp_of(p: &Project, id: PlacementId) -> Option<(i64, Warp)> {
+        let c = find(p, id)?.1;
+        Some((p.assets.get(&c.clip.audio()?.0)?.frames, c.clip.warp.clone()?))
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -1801,6 +1878,9 @@ mod tests {
             (0usize..6).prop_map(Op::DuplicateTrack),
             (0usize..8, any::<bool>()).prop_map(|(c, on)| Op::Warp(c, on)),
             (0usize..8, 40i64..240).prop_map(|(c, b)| Op::Bpm(c, b)),
+            (0usize..8, 0i64..100, -12i64..12).prop_map(|(c, f, d)| Op::Marker(c, f, d)),
+            (0usize..8, 0usize..4).prop_map(|(c, i)| Op::Unmark(c, i)),
+            (0usize..8, 0i64..80, 1i64..20).prop_map(|(c, a, n)| Op::LoopFrames(c, a, n)),
             (0usize..8, -100_000i64..100_000).prop_map(|(c, f)| Op::Slide(c, f)),
             (0usize..8, any::<bool>(), 0i64..64).prop_map(|(c, e, t)| Op::Stretch(c, e, t)),
             (0usize..8, any::<bool>()).prop_map(|(c, on)| Op::Loop(c, on)),
@@ -1889,6 +1969,35 @@ mod tests {
             Op::Pitch(c, semitones) => {
                 if let Some(id) = nth_clip(p, c) {
                     set_pitch(p, id, Pitch { semitones, cents: 0 });
+                }
+            }
+            Op::Marker(c, f, d) => {
+                if let Some(id) = nth_clip(p, c)
+                    && let Some((frames, w)) = warp_of(p, id)
+                {
+                    let f = frames * f / 100;
+                    let map = w.map.with_marker(f).unwrap_or(w.map);
+                    set_markers(p, id, map.moved(&[f], Ticks(Ticks::beat(16).0 * d)));
+                    if d == 0 {
+                        set_zero(p, id, f as f64);
+                    }
+                }
+            }
+            Op::Unmark(c, i) => {
+                if let Some(id) = nth_clip(p, c)
+                    && let Some((_, w)) = warp_of(p, id)
+                    && let Some(m) = w.map.markers().get(i)
+                    && let Some(map) = w.map.without(&[m.frame])
+                {
+                    set_markers(p, id, map);
+                }
+            }
+            Op::LoopFrames(c, a, n) => {
+                if let Some(id) = nth_clip(p, c)
+                    && let Some((frames, _)) = warp_of(p, id)
+                {
+                    let at = |k: i64| frames * k / 100;
+                    loop_frames(p, id, (at(a), at(a + n)), q(n));
                 }
             }
             Op::Slide(c, f) => {

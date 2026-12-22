@@ -560,6 +560,109 @@ fn warped_clip_view() {
 }
 
 #[test]
+fn warp_markers_are_edited_in_the_sample_editor() {
+    use egui::{Key, Modifiers, PointerButton};
+    let mut h = clip_view_harness(1.0);
+    h.get_by_label("Warp").click();
+    h.run_steps(3);
+    // The part shown is the second half of the file: noise from 2 to 2.5 quarters and from 3
+    // to 3.5, 12 000 frames to the half quarter.
+    let at = |h: &Harness<'static, Nova>, quarters: f64, upper: bool| {
+        let v = &h.state().clip_view;
+        let y = if upper { v.wave.top() + 5.0 } else { v.wave.bottom() - 10.0 };
+        egui::pos2(v.x_of_time(Ticks::from_quarters(quarters)), y)
+    };
+    let markers = |h: &Harness<'static, Nova>| -> Vec<(i64, f64)> {
+        let w = h.state().project().tracks[1].clips[1].clip.warp.clone().unwrap();
+        w.map.markers().iter().map(|m| (m.frame, m.at.as_quarters())).collect()
+    };
+    let press = |h: &mut Harness<'static, Nova>, pos, pressed, modifiers| {
+        h.event_modifiers(egui::Event::PointerMoved(pos), modifiers);
+        let button = PointerButton::Primary;
+        h.event_modifiers(egui::Event::PointerButton { pos, button, pressed, modifiers }, modifiers);
+        h.run_steps(1);
+    };
+    // Without a move in between: held too long, a press is a drag.
+    let click = |h: &mut Harness<'static, Nova>, pos, m| {
+        for pressed in [true, false] {
+            let button = PointerButton::Primary;
+            h.event_modifiers(egui::Event::PointerButton { pos, button, pressed, modifiers: m }, m);
+        }
+        h.run_steps(2);
+    };
+    let drag = |h: &mut Harness<'static, Nova>, a: egui::Pos2, b: egui::Pos2, m: Modifiers| {
+        press(h, a, true, m);
+        for k in 1..=4 {
+            h.event_modifiers(egui::Event::PointerMoved(a + (b - a) * (k as f32 / 4.0)), m);
+            h.run_steps(1);
+        }
+        press(h, b, false, m);
+        h.run_steps(30);
+    };
+    let none = Modifiers::NONE;
+    let start = markers(&h);
+    assert_eq!(start, [(0, 0.0), (96_000, 4.0)]);
+    // On a transient, a double-click makes the marker that was proposed.
+    let near = at(&h, 3.0, true) + egui::vec2(2.0, 0.0);
+    h.run_steps(30);
+    double_click(&mut h, near);
+    h.run_steps(30);
+    assert_eq!(markers(&h), [(0, 0.0), (72_000, 3.0), (96_000, 4.0)]);
+    // Dragged a sixteenth later, on the grid; the rest of the clip stays.
+    let (a, b) = (at(&h, 3.0, true), at(&h, 3.27, true));
+    drag(&mut h, a, b, none);
+    assert_eq!(markers(&h), [(0, 0.0), (72_000, 3.25), (96_000, 4.0)]);
+    // With Shift, the sound under it moves.
+    let (a, b) = (at(&h, 3.25, true), at(&h, 3.35, true));
+    drag(&mut h, a, b, Modifiers::SHIFT);
+    let slid = markers(&h)[1];
+    assert!(slid.0 < 72_000 && slid.0 > 68_000 && slid.1 == 3.25, "{slid:?}");
+    h.state_mut().history.undo();
+    // Several move together with the arrows.
+    let (first, second) = (at(&h, 3.25, true), at(&h, 4.0, true));
+    click(&mut h, first, none);
+    h.run_steps(30);
+    click(&mut h, second, Modifiers::COMMAND);
+    h.run_steps(2);
+    assert_eq!(h.state().clip_view.picks, [72_000, 96_000]);
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    let moved = markers(&h);
+    let step = moved[1].1 - 3.25;
+    assert!(step > 0.0 && moved[2].1 == 4.0 + step, "{moved:?}");
+    h.snapshot("sample_editor_markers");
+    h.state_mut().history.undo();
+    h.run_steps(2);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    // Every sound of a selection.
+    let (a, b) = (at(&h, 2.05, false), at(&h, 3.9, false));
+    drag(&mut h, a, b, none);
+    assert!(h.state().clip_view.range.is_some());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::I);
+    h.run_steps(2);
+    assert!(markers(&h).len() > 3, "{:?}", markers(&h));
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    // The one that was there and among them went too.
+    assert_eq!(markers(&h), start);
+    // The menu, on the last sound.
+    let pos = at(&h, 3.0, true);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(pos));
+        h.event(egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: none });
+        h.run_steps(2);
+    }
+    h.run_steps(5);
+    h.snapshot("sample_editor_menu");
+    h.get_by_label("Set 1.1.1 Here").click();
+    h.run_steps(3);
+    assert_eq!(markers(&h), [(0, -3.0), (96_000, 1.0)]);
+    let c = h.state().project().tracks[1].clips[1].clone();
+    assert_eq!(nova_core::edit::frame_at(h.state().project(), &c, c.start), 48_000.0);
+}
+
+#[test]
 fn a_warped_clip_loops_in_any_mode() {
     let mut h = clip_view_harness(1.0);
     h.get_by_label("Warp").click();

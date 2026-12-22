@@ -17,6 +17,10 @@ pub struct WarpMarker {
     pub at: Ticks,
 }
 
+/// Markers are not moved closer than this.
+const MIN_APART: Ticks = Ticks(PPQ / 64);
+const MIN_FRAMES: i64 = 16;
+
 /// At least two markers, strictly increasing in frame and time. Linear between markers; the
 /// first and last segments go on beyond them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +60,7 @@ impl WarpMap {
     }
 
     /// Clip time of a frame, in fractional ticks.
-    fn time(&self, frame: f64) -> f64 {
+    pub fn time(&self, frame: f64) -> f64 {
         let (a, b) = self.segment(|m| m.frame as f64 <= frame);
         a.at.0 as f64 + (frame - a.frame as f64) * (b.at - a.at).0 as f64 / (b.frame - a.frame) as f64
     }
@@ -90,6 +94,56 @@ impl WarpMap {
             at: first + Ticks(((m.at - first).0 as f64 * k).round() as i64),
         };
         WarpMap::new(self.markers.iter().map(scale).collect()).unwrap_or_else(|| self.clone())
+    }
+
+    /// With a marker on a frame, which keeps its time. `None` when there is one there already.
+    pub fn with_marker(&self, frame: i64) -> Option<WarpMap> {
+        let at = self.time_at(frame as f64);
+        let i = self.markers.partition_point(|m| m.frame < frame);
+        let mut markers = self.markers.clone();
+        markers.insert(i, WarpMarker { frame, at });
+        WarpMap::new(markers)
+    }
+
+    /// Without the markers on these frames. `None` when fewer than two would stay.
+    pub fn without(&self, frames: &[i64]) -> Option<WarpMap> {
+        WarpMap::new(self.markers.iter().copied().filter(|m| !frames.contains(&m.frame)).collect())
+    }
+
+    /// Bounds of a move of some markers together, `room` away from those that stay.
+    fn bounds(&self, frames: &[i64], place: impl Fn(&WarpMarker) -> i64, room: i64) -> (i64, i64) {
+        let (mut lo, mut hi) = (i64::MIN / 4, i64::MAX / 4);
+        for w in self.markers.windows(2) {
+            let gap = (place(&w[1]) - place(&w[0]) - room).max(0);
+            match (frames.contains(&w[0].frame), frames.contains(&w[1].frame)) {
+                (false, true) => lo = lo.max(-gap),
+                (true, false) => hi = hi.min(gap),
+                _ => {}
+            }
+        }
+        (lo, hi)
+    }
+
+    /// The markers on these frames played `by` later, as far as their neighbours let them.
+    pub fn moved(&self, frames: &[i64], by: Ticks) -> WarpMap {
+        let (lo, hi) = self.bounds(frames, |m| m.at.0, MIN_APART.0);
+        let by = Ticks(by.0.clamp(lo, hi));
+        let one = |m: &WarpMarker| if frames.contains(&m.frame) { WarpMarker { at: m.at + by, ..*m } } else { *m };
+        WarpMap { markers: self.markers.iter().map(one).collect() }
+    }
+
+    /// The markers on these frames hold what is `by` frames later in the file instead.
+    pub fn slid(&self, frames: &[i64], by: i64) -> WarpMap {
+        let (lo, hi) = self.bounds(frames, |m| m.frame, MIN_FRAMES);
+        let by = by.clamp(lo, hi);
+        let one =
+            |m: &WarpMarker| if frames.contains(&m.frame) { WarpMarker { frame: m.frame + by, ..*m } } else { *m };
+        WarpMap { markers: self.markers.iter().map(one).collect() }
+    }
+
+    /// The same map with every time `by` later.
+    pub fn shifted(&self, by: Ticks) -> WarpMap {
+        WarpMap { markers: self.markers.iter().map(|m| WarpMarker { at: m.at + by, ..*m }).collect() }
     }
 
     /// The map for a file that starts `frames` later.
@@ -304,6 +358,27 @@ mod tests {
 
     fn m(frame: i64, q: i64) -> WarpMarker {
         WarpMarker { frame, at: Ticks::quarters(q) }
+    }
+
+    #[test]
+    fn markers_are_added_moved_and_removed() {
+        let w = WarpMap::new(vec![m(0, 0), m(96_000, 4)]).unwrap();
+        // A new one changes nothing, inside or beyond the others.
+        let w = w.with_marker(48_000).unwrap().with_marker(120_000).unwrap();
+        assert_eq!(w.markers(), [m(0, 0), m(48_000, 2), m(96_000, 4), m(120_000, 5)]);
+        assert!(w.with_marker(48_000).is_none());
+        // Between its neighbours, never past them.
+        let late = w.moved(&[48_000], Ticks::quarters(1));
+        assert_eq!((late.frame_at(Ticks::quarters(3)), late.frame_at(Ticks::quarters(4))), (48_000.0, 96_000.0));
+        assert_eq!(w.moved(&[48_000], Ticks::quarters(9)).markers()[1].at, Ticks::quarters(4) - MIN_APART);
+        // Together, the last one free.
+        let both = w.moved(&[96_000, 120_000], Ticks::quarters(3));
+        assert_eq!(both.markers()[2..], [m(96_000, 7), m(120_000, 8)]);
+        assert_eq!(w.slid(&[48_000], -8_000).markers()[1], m(40_000, 2));
+        assert_eq!(w.slid(&[48_000], -80_000).markers()[1], m(MIN_FRAMES, 2));
+        assert_eq!(w.without(&[48_000, 120_000]).unwrap().markers(), [m(0, 0), m(96_000, 4)]);
+        assert!(w.without(&[48_000, 120_000, 0]).is_none());
+        assert_eq!(w.shifted(Ticks::quarters(2)).frame_at(Ticks::quarters(4)), 48_000.0);
     }
 
     #[test]

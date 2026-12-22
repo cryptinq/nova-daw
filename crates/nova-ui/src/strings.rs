@@ -729,6 +729,31 @@ pub fn short_samples(v: nova_engine::auto_warp::ShortSamples) -> &'static str {
     }
 }
 
+pub const SAMPLE_EDITOR: &str = "Sample Editor";
+pub const UNDO_WARP_MARKERS: &str = "Edit Warp Markers";
+pub const UNDO_TRANSIENTS: &str = "Edit Transients";
+pub const INSERT_WARP_MARKER: &str = "Insert Warp Marker";
+pub const DELETE_WARP_MARKER: &str = "Delete Warp Marker";
+pub const INSERT_TRANSIENT: &str = "Insert Transient";
+pub const DELETE_TRANSIENT: &str = "Delete Transient";
+pub const RESET_TRANSIENTS: &str = "Reset Transients";
+pub const SET_ZERO_HERE: &str = "Set 1.1.1 Here";
+pub const WARP_FROM_HERE: &str = "Warp From Here";
+pub const WARP_FROM_HERE_STRAIGHT: &str = "Warp From Here (Straight)";
+pub const NO_BEATS: &str = "No beat was found from here";
+
+pub fn warp_from_here_at(bpm: f64) -> String {
+    format!("Warp From Here (Start At {bpm:.2} BPM)")
+}
+
+pub fn warp_bpm_from_here(bpm: f64) -> String {
+    format!("Warp {bpm:.2} BPM From Here")
+}
+
+pub fn warp_as_loop(selection: bool, bars: u32) -> String {
+    format!("Warp {} as {bars}-Bar Loop", if selection { "Selection" } else { "Sample" })
+}
+
 pub const PRESERVE: &str = "Preserve";
 pub const PRESERVE_TIP: &str = "Preserve: where the sound is cut";
 

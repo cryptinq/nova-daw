@@ -468,7 +468,7 @@ pub struct Snap {
 }
 
 impl Snap {
-    fn snap(&self, t: Ticks, free: bool) -> Ticks {
+    pub fn snap(&self, t: Ticks, free: bool) -> Ticks {
         let to = if self.grid.snap == free { t } else { self.near(t) };
         to.max(self.first)
     }
@@ -478,7 +478,7 @@ impl Snap {
     }
 
     /// The next line.
-    fn next(&self, t: Ticks, forward: bool) -> Ticks {
+    pub fn next(&self, t: Ticks, forward: bool) -> Ticks {
         self.grid.step_from(&self.meter, self.px, t + self.origin, forward) - self.origin
     }
 
