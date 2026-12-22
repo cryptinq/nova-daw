@@ -12,14 +12,14 @@ Ce jeu de versions se résout et compile d'un bloc avec Rust 1.97 sous Ubuntu 24
 | MIDI | `midir` 0.11, `midly` 0.5 | Ports et fichiers `.mid` |
 | Décodage | `symphonia` 0.6 | `mp3`, `aac`, `isomp4`, `alac` et `aiff` ne sont pas dans les options par défaut |
 | WAV, conversion, FFT | `hound` 3.5, `rubato` 5, `realfft` 3.5 | |
-| Warp Complex | `signalsmith-stretch` 0.1 | MIT. Pas de Rubber Band : GPL ou licence commerciale |
+| Warp Complex | `signalsmith-stretch` 0.1, copié dans `vendor/` | MIT. Pas de Rubber Band : GPL ou licence commerciale |
 | VST3 | `vst3-host` 0.12, `default-features = false`, option `process-isolation` | MIT, aucun SDK à installer |
 | VST2 | `vst` 0.4, copiée dans le dépôt et corrigée | Option de compilation `vst2` |
 | Temps réel | `rtrb` 0.4, `arc-swap` 1.9, `basedrop` 0.1, `triple_buffer` 9, `assert_no_alloc` 1.1, `no_denormals` 0.3, `audio_thread_priority` 0.38 | |
 | Données | `serde`, `serde_json`, `zstd`, `rusqlite` 0.44 (`bundled`), `notify` 9, `rfd` 0.18, `directories` 6 | |
 | Mesure et tests | `ebur128` 0.1, `proptest`, `criterion`, `cargo-deny` | |
 
-Paquets Ubuntu : `libasound2-dev libclang-dev libxkbcommon-dev libwayland-dev libxcb1-dev libdbus-1-dev libjack-jackd2-dev libpipewire-0.3-dev`.
+Paquets Ubuntu : `libasound2-dev libxkbcommon-dev libwayland-dev libxcb1-dev libdbus-1-dev libjack-jackd2-dev libpipewire-0.3-dev`.
 
 egui est retenu parce qu'un DAW est surtout fait de canevas sur mesure avec des gestes complexes, que le mode immédiat rend simples, et parce que ses captures sans écran te permettent de contrôler ton propre travail.
 

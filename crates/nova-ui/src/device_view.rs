@@ -291,7 +291,7 @@ fn read_meters(nova: &mut Nova, track: TrackId, dt: f32) {
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
-    if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
+    if crate::widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Device;
     }
     ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));

@@ -498,6 +498,18 @@ fn quantize(nova: &mut Nova, clips: &[Shown], m: &Meter) {
     tool(nova, s::UNDO_QUANTIZE_NOTES, clips, |m, ids, _| m.quantize(ids, step, starts, ends, amount));
 }
 
+/// What the Quantize panel says for audio: the length of a step, `None` for the grid of the
+/// editor, and the amount.
+pub fn audio_quantization(nova: &Nova, bar: Ticks) -> (Option<Ticks>, f64) {
+    let t = &nova.notes.tools;
+    let step = match LENGTHS[t.quantize].1 {
+        0 => None,
+        -1 => Some(bar),
+        n => Some(Ticks(n)),
+    };
+    (step, t.amount / 100.0)
+}
+
 // ---- Panels ----
 
 pub fn tabs(nova: &mut Nova, ui: &mut Ui) {
@@ -594,21 +606,15 @@ pub fn panel(nova: &mut Nova, ui: &mut Ui, clips: &[Shown]) {
             Tab::Clip | Tab::Envelopes => {}
             Tab::Notes => pitch_and_time(nova, ui, clips, &m),
             Tab::Quantize => {
+                quantize_to(nova, ui);
                 let mut t = nova.notes.tools.clone();
-                ui.horizontal(|ui| {
-                    label(ui, s::QUANTIZE_TO);
-                    length_menu(ui, s::QUANTIZE_TO, &mut t.quantize);
-                });
                 ui.horizontal(|ui| {
                     label(ui, s::ADJUST);
                     ui.checkbox(&mut t.starts, s::NOTE_START);
                     ui.checkbox(&mut t.ends, s::NOTE_END);
                 });
-                ui.horizontal(|ui| {
-                    label(ui, s::AMOUNT);
-                    setting(ui, s::QUANTIZE_AMOUNT, &mut t.amount, (0.0, 100.0), " %");
-                });
                 nova.notes.tools = t;
+                quantize_amount(nova, ui);
                 if button(ui, s::QUANTIZE) {
                     quantize(nova, clips, &m);
                 }
@@ -616,6 +622,30 @@ pub fn panel(nova: &mut Nova, ui: &mut Ui, clips: &[Shown]) {
             Tab::Find => find(nova, ui, clips),
         }
     });
+}
+
+fn quantize_to(nova: &mut Nova, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        label(ui, s::QUANTIZE_TO);
+        length_menu(ui, s::QUANTIZE_TO, &mut nova.notes.tools.quantize);
+    });
+}
+
+fn quantize_amount(nova: &mut Nova, ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        label(ui, s::AMOUNT);
+        setting(ui, s::QUANTIZE_AMOUNT, &mut nova.notes.tools.amount, (0.0, 100.0), " %");
+    });
+}
+
+/// The Quantize panel of audio clips.
+pub fn audio_quantize(nova: &mut Nova, ui: &mut Ui) {
+    ui.spacing_mut().item_spacing = vec2(theme::GRID, theme::GRID);
+    quantize_to(nova, ui);
+    quantize_amount(nova, ui);
+    if button(ui, s::QUANTIZE) {
+        crate::sample_editor::run(nova, Action::Quantize);
+    }
 }
 
 fn pitch_and_time(nova: &mut Nova, ui: &mut Ui, clips: &[Shown], m: &Meter) {

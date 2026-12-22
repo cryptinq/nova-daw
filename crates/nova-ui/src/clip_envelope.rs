@@ -3,14 +3,16 @@
 //! in [`crate::automation_lane`].
 
 use egui::{Painter, Rect, Response, Stroke, Ui, pos2, vec2};
+use nova_core::arrangement::MAX_TRANSPOSE;
 use nova_core::arrangement::{Placement, PlacementId, TrackId};
 use nova_core::automation::ParamId;
-use nova_core::clip_envelope::{ClipParam, Effect, MAX_CONTROLLER, clip_window};
+use nova_core::clip_envelope::{ClipParam, Effect, MAX_CONTROLLER, MAX_SAMPLE_OFFSET, clip_window};
 use nova_core::edit;
 use nova_core::mixer::Pan;
 use nova_core::notes::Window;
 use nova_core::project::{Project, TickRange};
 use nova_core::time::Ticks;
+use nova_core::warp::WarpMode;
 
 use crate::app::Nova;
 use crate::automation::{self, Group};
@@ -22,11 +24,25 @@ use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets;
 
+/// Tabs of audio clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioTab {
+    #[default]
+    Clip,
+    Envelopes,
+    Quantize,
+}
+
+impl AudioTab {
+    pub const ALL: [(AudioTab, &'static str); 3] =
+        [(AudioTab::Clip, s::TAB_CLIP), (AudioTab::Envelopes, s::TAB_ENVELOPES), (AudioTab::Quantize, s::TAB_QUANTIZE)];
+}
+
 /// State of the tab: not part of the document.
 #[derive(Debug, Clone, Default)]
 pub struct ClipEnvelopeUi {
-    /// The tab is shown for audio clips; MIDI clips have [`Tab`].
-    pub audio: bool,
+    /// Shown for audio clips; MIDI clips have [`Tab`].
+    pub audio: AudioTab,
     /// Last choice for audio clips and for MIDI clips.
     chosen: [Option<ClipParam>; 2],
     /// "Only Show Adjusted Envelopes".
@@ -43,13 +59,13 @@ struct Entry {
     params: Vec<ClipParam>,
 }
 
-fn entries(nova: &Nova, p: &Project, track: TrackId, midi: bool) -> Vec<Entry> {
-    let mut out = if midi {
+fn entries(nova: &Nova, p: &Project, track: TrackId, c: &Placement) -> Vec<Entry> {
+    let mut out = if c.clip.midi().is_some() {
         let all =
             [ClipParam::Bend, ClipParam::Pressure].into_iter().chain((0..=MAX_CONTROLLER).map(ClipParam::Control));
         vec![Entry { name: s::MIDI_CTRL.to_owned(), params: all.collect() }]
     } else {
-        vec![Entry { name: s::TAB_CLIP.to_owned(), params: vec![ClipParam::Gain] }]
+        vec![Entry { name: s::TAB_CLIP.to_owned(), params: of_clip(c.clip.warp.as_ref().map(|w| w.mode)) }]
     };
     let Some(t) = p.track(track) else { return out };
     let mut groups: Vec<Group> = automation::groups(nova, p, t);
@@ -63,9 +79,23 @@ fn entries(nova: &Nova, p: &Project, track: TrackId, midi: bool) -> Vec<Entry> {
     out
 }
 
+/// The controls of an audio clip itself: those its warp mode has.
+fn of_clip(warp: Option<WarpMode>) -> Vec<ClipParam> {
+    let mut all = vec![ClipParam::Gain];
+    if warp != Some(WarpMode::RePitch) {
+        all.push(ClipParam::Transpose);
+    }
+    if warp == Some(WarpMode::Beats) {
+        all.push(ClipParam::SampleOffset);
+    }
+    all
+}
+
 fn name(nova: &Nova, p: &Project, id: ClipParam) -> String {
     match id {
         ClipParam::Gain => s::CLIP_GAIN_ENVELOPE.to_owned(),
+        ClipParam::Transpose => s::TRANSPOSITION.to_owned(),
+        ClipParam::SampleOffset => s::SAMPLE_OFFSET.to_owned(),
         ClipParam::Bend => s::PITCH_BEND.to_owned(),
         ClipParam::Pressure => s::CHANNEL_PRESSURE.to_owned(),
         ClipParam::Control(n) => s::controller(n),
@@ -79,6 +109,8 @@ fn scale(id: ClipParam) -> (f64, f64, &'static str) {
         ClipParam::Control(_) | ClipParam::Pressure => (0.0, 127.0, ""),
         ClipParam::Bend => (-8_192.0, 8_191.0, ""),
         ClipParam::Gain => (0.0, 100.0, " %"),
+        ClipParam::Transpose => (-f64::from(MAX_TRANSPOSE), f64::from(MAX_TRANSPOSE), " st"),
+        ClipParam::SampleOffset => (-MAX_SAMPLE_OFFSET, MAX_SAMPLE_OFFSET, "/16"),
         ClipParam::Track(id) => match id.modulation() {
             Some(Effect::Share) | None => (0.0, 100.0, " %"),
             Some(_) => (-100.0, 100.0, " %"),
@@ -117,11 +149,12 @@ pub fn shown(nova: &Nova) -> Option<(PlacementId, ClipParam)> {
     }
     let c = clip(nova)?;
     let midi = c.clip.midi().is_some();
-    if !(if midi { nova.notes.tools.tab == Tab::Envelopes } else { nova.automation.clip.audio }) {
+    if !(if midi { nova.notes.tools.tab == Tab::Envelopes } else { nova.automation.clip.audio == AudioTab::Envelopes })
+    {
         return None;
     }
     let (track, _) = edit::find_on_track(nova.project(), c.id)?;
-    let all = entries(nova, nova.project(), track, midi);
+    let all = entries(nova, nova.project(), track, c);
     let there = |id: &ClipParam| all.iter().any(|e| e.params.contains(id));
     let first = all.first().and_then(|e| e.params.first().copied());
     let id = nova.automation.clip.chosen[usize::from(midi)].filter(there).or(first)?;
@@ -290,7 +323,7 @@ pub fn panel(nova: &mut Nova, ui: &mut Ui) {
     let Some((track, c)) = edit::find_on_track(&p, id) else { return };
     let th = Theme::current(ui.ctx());
     let midi = c.clip.midi().is_some();
-    let all = entries(nova, &p, track, midi);
+    let all = entries(nova, &p, track, c);
     let adjusted = |id: &ClipParam| c.clip.envelopes.get(*id).is_some();
     let only = nova.automation.clip.only;
     let here = |e: &Entry| e.params.contains(&param);

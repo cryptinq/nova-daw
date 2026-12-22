@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libclang-dev libxkbcommon-dev libwayland-dev libxcb1-dev \
+            libasound2-dev libxkbcommon-dev libwayland-dev libxcb1-dev \
             libdbus-1-dev libjack-jackd2-dev libpipewire-0.3-dev mesa-vulkan-drivers
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
@@ -52,7 +52,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             dragonfly-reverb-vst3 dpf-plugins-vst3 zam-plugins dpf-plugins-vst zynaddsubfx-vst \
-            libx11-dev libxcb1-dev libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev libclang-dev \
+            libx11-dev libxcb1-dev libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev \
             xvfb libgl1-mesa-dri
           sudo apt-get install -y --no-install-recommends lsp-plugins-vst3 \
             || sudo apt-get install -y --no-install-recommends -t noble-backports lsp-plugins-vst3

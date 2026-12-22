@@ -19,6 +19,10 @@ use crate::time::{PPQ, Ticks};
 pub enum ClipParam {
     /// Of an audio clip, before the devices.
     Gain,
+    /// Added to the transposition of an audio clip: 0 to 1 is −48 to +48 semitones.
+    Transpose,
+    /// Warped clips in Beats mode: 0 to 1 moves what is played by −8 to +8 sixteenths.
+    SampleOffset,
     /// MIDI clips: a controller, up to [`MAX_CONTROLLER`].
     Control(u8),
     Bend,
@@ -30,6 +34,9 @@ pub enum ClipParam {
 /// Those above are commands to the instrument, not controllers.
 pub const MAX_CONTROLLER: u8 = 119;
 const BEND_MAX: f64 = 16_383.0;
+
+/// Reach of [`ClipParam::SampleOffset`], in sixteenths.
+pub const MAX_SAMPLE_OFFSET: f64 = 8.0;
 
 /// How a modulation acts on the control it is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +80,7 @@ impl ClipParam {
         let seven = |v: u8| f64::from(v) / 127.0;
         match self {
             ClipParam::Gain => 1.0,
+            ClipParam::Transpose | ClipParam::SampleOffset => 0.5,
             ClipParam::Control(7) => seven(100),
             ClipParam::Control(8 | 10) => seven(64),
             ClipParam::Control(11) => 1.0,

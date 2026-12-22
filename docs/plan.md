@@ -12,7 +12,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 5 | MIDI | fait |
 | 6 | Automation | fait |
 | 7 | Enregistrement et comping | fait |
-| 8 | Warp | à faire |
+| 8 | Warp | fait |
 | 9 | Devices natifs et racks | à faire |
 | 10 | Navigateur, projets, export | à faire |
 | 11 | Finitions et distribution | à faire |
@@ -205,6 +205,13 @@ Critères, avec une boucle à 120 BPM jouée à 90 BPM sauf pour le dernier :
 - Complex : hauteur exacte à 1 cent près sans transposition, à 10 cents près avec.
 - Après une automation de tempo, le clip est encore calé à 1 ms près.
 - Auto-warp sur 50 boucles synthétiques de 70 à 170 BPM : tempo trouvé à 0,1 BPM près dans 90 % des cas.
+
+État au 22/12/2026 (décision `0020`) :
+
+- Beats : `beats_puts_every_transient_in_its_place`. Re-Pitch : `re_pitch_from_120_to_90_drops_498_cents`. Complex : `stretched_modes_keep_the_pitch_and_transpose_it`. Automation de tempo : `transients_stay_in_place_on_a_tempo_ramp` (1 ms en Beats et Re-Pitch, 25 ms dans les modes à grains et spectraux). Auto-warp : `tempo_of_fifty_loops`.
+- À la vitesse du fichier, chaque mode le rend au bit près : `every_mode_gives_the_file_back_at_its_own_tempo`, `a_clip_that_leads_plays_its_file_as_it_is`.
+- Interface : `warp_markers_are_edited_in_the_sample_editor`, `a_warped_clip_loops_in_any_mode`, `audio_is_quantized_and_leads_the_tempo`, `imported_files_are_warped_as_the_settings_say`.
+- Reporté, absent de l'interface : réglages par défaut d'un fichier (« Save Default Clip », phase 10) ; réglages de warp gardés d'une session à l'autre (phase 11) ; désactivation de Lead sous synchronisation externe (phase 11). Un clip coupé avant la fin de l'analyse de son fichier n'est pas warpé.
 
 ## Phase 9 : devices natifs et racks
 

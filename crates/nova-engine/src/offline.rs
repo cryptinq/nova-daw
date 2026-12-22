@@ -103,6 +103,7 @@ mod tests {
     fn ramp_click_lands_at_sample_532337() {
         let mut p = click_project();
         p.tempo = TempoMap {
+            led: Vec::new(),
             bpm: 120.0,
             suspended: false,
             points: vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: Ticks::quarters(16), bpm: 60.0 }],
@@ -1588,6 +1589,62 @@ mod tests {
         };
         assert!(sides(0.0).0.abs() < 1e-6 && sides(0.0).1 > 0.5, "{:?}", sides(0.0));
         assert!(sides(-1.0).1.abs() < 1e-6 && sides(-1.0).0 > 0.5, "{:?}", sides(-1.0));
+    }
+
+    #[test]
+    fn clips_modulate_their_transposition() {
+        let tone: Vec<f32> =
+            (0..192_000).map(|i| (std::f32::consts::TAU * 440.0 / 48_000.0 * i as f32).sin()).collect();
+        for mode in [None, Some(WarpMode::Beats), Some(WarpMode::Tones), Some(WarpMode::Complex)] {
+            let (mut p, lib) = warped_as(tone.clone(), 120.0, mode.unwrap_or(WarpMode::Beats));
+            let t = p.tracks[0].id;
+            if mode.is_none() {
+                let id = p.tracks[0].clips[0].id;
+                nova_core::edit::set_warp(&mut p, id, None, WarpMode::Beats);
+            }
+            // A fifth up from the third quarter on, on top of a second.
+            let id = p.tracks[0].clips[0].id;
+            nova_core::edit::update_clips(&mut p, &[id], |c, _| c.pitch.semitones = 2);
+            let fifth = 0.5 + 7.0 / 96.0;
+            modulate(&mut p, t, 0, ClipParam::Transpose, &[(0.0, 0.5), (2.0, 0.5), (2.0, fifth)]);
+            let x = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 96_000));
+            for (part, semitones) in [(&x[6_000..42_000], 2.0), (&x[54_000..90_000], 9.0)] {
+                let cents = 1200.0 * (frequency(part, 48_000.0) / 440.0).log2();
+                assert!((cents - semitones * 100.0).abs() < 12.0, "{mode:?}: {cents} for {semitones} semitones");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sample_offset_plays_other_sixteenths() {
+        // Pulses on the beats, higher each time.
+        let mut src = vec![0.0f32; 192_000];
+        for b in 0..8 {
+            (0..200).for_each(|i| src[b * 24_000 + i] = 0.1 * (b + 1) as f32 * (1.0 - i as f32 / 200.0));
+        }
+        let (mut p, lib) = warped_as(src, 120.0, WarpMode::Beats);
+        let t = p.tracks[0].id;
+        // From the third beat to the fourth: four sixteenths later.
+        let up = 0.5 + 4.0 / 16.0;
+        let points = [(0.0, 0.5), (2.0, 0.5), (2.0, up), (3.0, up), (3.0, 0.5)];
+        modulate(&mut p, t, 0, ClipParam::SampleOffset, &points);
+        let x = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 120_000));
+        let peak = |b: usize| x[b * 24_000..b * 24_000 + 400].iter().copied().fold(0.0f32, f32::max);
+        for (b, due) in [(0, 0.1), (1, 0.2), (2, 0.4), (3, 0.4), (4, 0.5)] {
+            assert!((peak(b) - due).abs() < 0.02, "beat {b}: {} for {due}", peak(b));
+        }
+    }
+
+    #[test]
+    fn a_clip_that_leads_plays_its_file_as_it_is() {
+        let src = noise(192_000).channels[0].clone();
+        let (mut p, lib) = warped_as(src.clone(), 97.0, WarpMode::Beats);
+        let id = p.tracks[0].clips[0].id;
+        nova_core::edit::update_clips(&mut p, &[id], |c, _| c.warp.as_mut().unwrap().lead = true);
+        nova_core::lead::refresh(&mut p);
+        assert_eq!(p.tempo.bpm_at(Ticks::quarters(2)), 120.0);
+        let x = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 190_000));
+        assert!(x[..] == src[..190_000], "bit for bit");
     }
 
     /// Place of the volume fader for a gain.

@@ -107,3 +107,16 @@ Lancement : `pw-jack cargo run --release -p nova-app`. Réglages, onglet Audio :
 - [ ] **Jonctions.** Assemble une voix à partir de plusieurs prises : ni clic, ni creux aux raccords.
 - [ ] **Longue prise.** Enregistre une heure sur huit pistes : aucun échantillon perdu annoncé.
 - [ ] **Débrancher l'interface** pendant une prise : le son déjà reçu est gardé.
+
+## Phase 8 : warp
+
+Lancement : `pw-jack cargo run --release -p nova-app`. Sélectionne un clip audio, `Shift+Tab` ouvre la Vue Clip.
+
+- [ ] **Import.** Dépose une boucle, puis un morceau entier : ils se calent sur le métronome. Si le tempo est double ou moitié, « ÷2 » ou « ×2 » le corrige.
+- [ ] **Les six modes à l'oreille.** Une batterie en Beats, une voix en Tones, une nappe en Texture, un mix en Complex et Complex Pro. Change le tempo pendant la lecture : aucun clic.
+- [ ] **Marqueurs.** Double-clic sur un transitoire, glisse le marqueur, `Shift+glisser` le son dessous. `Ctrl+I` sur une sélection. Les gestes doivent être ceux de Live.
+- [ ] **Warp From Here.** Sur un morceau joué sans métronome, clic droit sur un premier temps : la suite se cale, ce qui précède ne bouge pas.
+- [ ] **Quantifier.** `Ctrl+U` sur une batterie un peu irrégulière, puis l'onglet « Quantize » avec une quantité de 50 %.
+- [ ] **Lead.** Mets un morceau en « Lead » : le tempo et le métronome le suivent. Clic droit sur le tempo, « Unfollow Tempo Automation ».
+- [ ] **Modulation.** Onglet « Envelopes », « Transposition » puis « Sample Offset » sur une boucle en Beats.
+- [ ] **Beaucoup de pistes Complex.** Lance la lecture au milieu d'un projet qui en a dix ou plus : note s'il y a une coupure au départ.

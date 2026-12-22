@@ -146,6 +146,37 @@ impl WarpMap {
         WarpMap { markers: self.markers.iter().map(|m| WarpMarker { at: m.at + by, ..*m }).collect() }
     }
 
+    /// Brings what starts at the frames `sounds` towards where `grid` sends it, by a share of the
+    /// way. Of two sounds that go to one place, the nearest does.
+    pub fn quantized(&self, sounds: &[i64], grid: impl Fn(Ticks) -> Ticks, amount: f64) -> WarpMap {
+        let mut moved: Vec<(WarpMarker, Ticks, Ticks)> = Vec::new();
+        for &frame in sounds {
+            let at = self.time_at(frame as f64);
+            let to = grid(at);
+            let off = Ticks((to - at).0.abs());
+            if let Some(last) = moved.last().filter(|l| l.1 == to) {
+                if last.2 <= off {
+                    continue;
+                }
+                moved.pop();
+            }
+            let by = Ticks(((to - at).0 as f64 * amount).round() as i64);
+            moved.push((WarpMarker { frame, at: at + by }, to, off));
+        }
+        let (Some(first), Some(last)) = (moved.first(), moved.last()) else { return self.clone() };
+        let (first, last) = (first.0, last.0);
+        // What is around keeps its place.
+        let before = self.markers.iter().filter(|m| m.frame < first.frame && m.at < first.at - MIN_APART);
+        let after = self.markers.iter().filter(|m| m.frame > last.frame && m.at > last.at + MIN_APART);
+        let mut all: Vec<WarpMarker> = before.copied().collect();
+        for m in moved.into_iter().map(|m| m.0).chain(after.copied()) {
+            if all.last().is_none_or(|l| m.frame > l.frame && m.at > l.at) {
+                all.push(m);
+            }
+        }
+        WarpMap::new(all).unwrap_or_else(|| self.clone())
+    }
+
     /// The map for a file that starts `frames` later.
     pub fn cropped(&self, frames: i64) -> WarpMap {
         WarpMap { markers: self.markers.iter().map(|m| WarpMarker { frame: m.frame - frames, at: m.at }).collect() }
@@ -306,6 +337,9 @@ pub struct Warp {
     pub brace: TickRange,
     #[serde(default)]
     pub looped: bool,
+    /// The song follows the tempo of this clip (see [`crate::lead`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
     #[serde(default)]
     pub params: WarpParams,
     #[serde(default, skip_serializing_if = "TransientEdits::is_empty")]
@@ -320,6 +354,7 @@ impl Warp {
             start,
             brace: TickRange::default(),
             looped: false,
+            lead: false,
             params: WarpParams::default(),
             transients: TransientEdits::default(),
         }
@@ -379,6 +414,20 @@ mod tests {
         assert_eq!(w.without(&[48_000, 120_000]).unwrap().markers(), [m(0, 0), m(96_000, 4)]);
         assert!(w.without(&[48_000, 120_000, 0]).is_none());
         assert_eq!(w.shifted(Ticks::quarters(2)).frame_at(Ticks::quarters(4)), 48_000.0);
+    }
+
+    #[test]
+    fn sounds_go_to_the_grid() {
+        let w = WarpMap::new(vec![m(0, 0), m(96_000, 4)]).unwrap();
+        let grid = |t: Ticks| Ticks((t.0 + PPQ / 2).div_euclid(PPQ) * PPQ);
+        // A quarter is 24 000 frames; two sounds near the third one.
+        let sounds = [23_000, 50_000, 70_000, 71_500];
+        let full = w.quantized(&sounds, grid, 1.0);
+        assert_eq!(full.markers(), [m(0, 0), m(23_000, 1), m(50_000, 2), m(71_500, 3), m(96_000, 4)]);
+        let half = w.quantized(&sounds, grid, 0.5);
+        assert_eq!(half.frame_at(half.markers()[1].at), 23_000.0);
+        assert_eq!(half.markers()[1].at, Ticks((w.time_at(23_000.0).0 + PPQ) / 2));
+        assert_eq!(w.quantized(&[], grid, 1.0), w);
     }
 
     #[test]

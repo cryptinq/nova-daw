@@ -41,6 +41,7 @@ impl History {
     pub fn edit(&mut self, label: &'static str, f: impl FnOnce(&mut Project)) {
         let before = self.project.clone();
         f(&mut self.project);
+        crate::lead::refresh(&mut self.project);
         if self.project == before {
             return;
         }
@@ -59,6 +60,10 @@ impl History {
     /// Completes past changes with what has just been computed about them, such as the warp
     /// markers of an imported file: there is nothing more to undo. `f` runs on every state.
     pub fn amend(&mut self, f: impl Fn(&mut Project)) {
+        let f = |p: &mut Project| {
+            f(p);
+            crate::lead::refresh(p);
+        };
         f(&mut self.project);
         self.undo.iter_mut().chain(&mut self.redo).for_each(|s| f(&mut s.before));
         self.revision += 1;

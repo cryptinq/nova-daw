@@ -477,10 +477,7 @@ impl Nova {
                 .frame(egui::Frame::NONE.fill(th.panel))
                 .show(ui, |ui| {
                     let rect = ui.max_rect();
-                    let pressed = |i: &egui::InputState| {
-                        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))
-                    };
-                    if ui.input(pressed) {
+                    if crate::widgets::pressed_in(ui, rect) {
                         // Track commands act on the selected strips.
                         self.view.focus = Context::Arrangement;
                     }
@@ -489,7 +486,7 @@ impl Nova {
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(th.window)).show(ui, |ui| {
             let rect = ui.max_rect();
-            if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
+            if crate::widgets::pressed_in(ui, rect) {
                 self.view.focus = Context::Arrangement;
             }
             crate::arrange::show(self, ui, rect);

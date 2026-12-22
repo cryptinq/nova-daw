@@ -1,7 +1,9 @@
 //! From an audio clip of the document to what reads its file: its path along the song's tempo,
 //! then the pieces, grains or stretch of its warp mode.
 
-use nova_core::arrangement::{Clip, Placement};
+use nova_core::arrangement::{Clip, MAX_TRANSPOSE, Placement};
+use nova_core::automation::Envelope;
+use nova_core::clip_envelope::{ClipParam, MAX_SAMPLE_OFFSET, written};
 use nova_core::notes::Piece;
 use nova_core::time::{PPQ, TempoMap, Ticks};
 use nova_core::warp::{Preserve, TransientLoop, Warp, WarpMode};
@@ -36,7 +38,12 @@ pub struct Place<'a> {
 impl Place<'_> {
     /// The pieces of a clip, and the samples of the song each one covers.
     fn pieces(&self, w: &Warp) -> Vec<(Piece, i64, i64)> {
-        let pieces: Vec<Piece> = w.window().pieces(self.pl.len).collect();
+        let mut pieces: Vec<Piece> = w.window().pieces(self.pl.len).collect();
+        if w.mode == WarpMode::Beats
+            && let Some(e) = self.pl.clip.envelopes.get(ClipParam::SampleOffset)
+        {
+            pieces = displaced(&pieces, &Envelope::new(written(self.pl, e), e.envelope.stepped));
+        }
         let sample = |t: Ticks| self.tempo.sample_at(self.pl.start + t, self.rate);
         let last = pieces.len() - 1;
         let ends = pieces.iter().enumerate().map(|(i, p)| {
@@ -46,6 +53,42 @@ impl Place<'_> {
             (*p, a, b)
         });
         ends.filter(|(_, a, b)| b > a).collect()
+    }
+
+    /// How the clip is transposed, with its modulation.
+    pub fn turn(&self) -> Turn {
+        let clip = &self.pl.clip;
+        let Some(e) = clip.envelopes.get(ClipParam::Transpose) else { return Turn::Fixed(clip.pitch.ratio()) };
+        let points = written(self.pl, e);
+        let most = f64::from(MAX_TRANSPOSE);
+        let own = f64::from(clip.pitch.semitones) + f64::from(clip.pitch.cents) / 100.0;
+        let ratio = |v: f64| 2f64.powf((own + (v * 2.0 - 1.0) * most).clamp(-most, most) / 12.0);
+        let at = |t: Ticks| self.tempo.sample_at(self.pl.start + t, self.rate) - self.start;
+        let mut out = vec![(0i64, 0.0f64)];
+        let mut go = |to: i64, ratio: f64| {
+            let (from, sum) = out[out.len() - 1];
+            if to > from {
+                out.push((to, sum + (to - from) as f64 * ratio));
+            }
+        };
+        let Some(first) = points.first() else { return Turn::Fixed(clip.pitch.ratio()) };
+        go(at(first.at), ratio(first.value));
+        for w in points.windows(2) {
+            let (a, b) = (at(w[0].at), at(w[1].at));
+            // A twentieth of a semitone at a time is not heard as steps.
+            let n =
+                ((w[1].value - w[0].value).abs() * 2.0 * most / 0.05).ceil().clamp(1.0, ((b - a).max(16) / 16) as f64);
+            let n = if e.envelope.stepped { 1 } else { n as i64 };
+            for i in 0..n {
+                let k = if e.envelope.stepped { 0.0 } else { (i as f64 + 0.5) / n as f64 };
+                go(a + (b - a) * (i + 1) / n, ratio(w[0].value + (w[1].value - w[0].value) * k));
+            }
+        }
+        let last = points[points.len() - 1].value;
+        // Lines go on beyond their last point.
+        let end = at(points[points.len() - 1].at).max(0);
+        go((self.end - self.start).max(end + 1), ratio(last));
+        Turn::Moving(Line::new(out))
     }
 
     /// The frame due at each sample of the clip: straight between markers and tempo points, cut
@@ -208,6 +251,27 @@ impl Place<'_> {
             }
         }
     }
+}
+
+/// Pieces that play what is some sixteenths later or earlier, as `offsets` says for each
+/// sixteenth of the clip.
+fn displaced(pieces: &[Piece], offsets: &Envelope) -> Vec<Piece> {
+    let step = Ticks::beat(16);
+    let mut out: Vec<Piece> = Vec::new();
+    for p in pieces {
+        let mut at = p.at;
+        while at < p.at + p.len {
+            let next = Ticks((at.0.div_euclid(step.0) + 1) * step.0).min(p.at + p.len);
+            let by = (offsets.value_at(at) * 2.0 - 1.0) * MAX_SAMPLE_OFFSET;
+            let from = p.from + (at - p.at) + Ticks((by * step.0 as f64).round() as i64);
+            match out.last_mut().filter(|l| l.from + l.len == from) {
+                Some(l) => l.len = l.len + (next - at),
+                None => out.push(Piece { at, from, len: next - at }),
+            }
+            at = next;
+        }
+    }
+    out
 }
 
 /// Distance between two points of a path, had the file played at its own speed between them.

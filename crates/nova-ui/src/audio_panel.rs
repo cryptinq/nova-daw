@@ -17,7 +17,7 @@ use crate::clip_view::report;
 use crate::commands::{self, SampleEdit};
 use crate::strings as s;
 use crate::theme::{self, Theme};
-use crate::widgets::{NumField, NumOutput, icon_button, menu_button};
+use crate::widgets::{NumField, NumOutput, icon_button, menu_button, small_toggle};
 
 const MENU_WIDTH: f32 = 32.0 * theme::GRID;
 const LABEL_WIDTH: f32 = 15.0 * theme::GRID;
@@ -31,6 +31,9 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids:
     warp_row(nova, ui, p, clips, ids);
     if clips.iter().all(|c| c.clip.warp.is_some()) {
         mode_rows(nova, ui, clips, ids);
+    }
+    if clips.iter().all(|c| c.clip.warp.is_some()) {
+        lead_row(nova, ui, clips, ids);
     }
     pitch_row(nova, ui, clips, ids);
     gain_row(nova, ui, clips, ids);
@@ -102,6 +105,22 @@ fn warp_row(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids:
             if r.on_hover_text(name).clicked() {
                 nova.history.edit(s::UNDO_CLIP_BPM, |p| set(p, bpm * k));
                 nova.clip_view.shown = None;
+            }
+        }
+    });
+}
+
+/// Who follows whom: the clip the song, or the song the clip.
+fn lead_row(nova: &mut Nova, ui: &mut Ui, clips: &[Placement], ids: &[PlacementId]) {
+    let leads = clips.iter().all(|c| c.clip.warp.as_ref().is_some_and(|w| w.lead));
+    let accent = Theme::current(ui.ctx()).accent;
+    ui.horizontal(|ui| {
+        row_label(ui, s::LEAD_ROW);
+        for (lead, text, tip) in [(false, s::FOLLOW_TEMPO, s::FOLLOW_TEMPO_TIP), (true, s::LEAD_TEMPO, s::LEAD_TIP)] {
+            if small_toggle(ui, leads == lead, text, text, accent, tip).clicked() && leads != lead {
+                nova.history.edit(s::UNDO_LEAD, |p| {
+                    edit::update_clips(p, ids, |c, _| c.warp.iter_mut().for_each(|w| w.lead = lead));
+                });
             }
         }
     });

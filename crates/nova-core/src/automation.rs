@@ -715,14 +715,19 @@ pub fn envelope(p: &Project, track: TrackId, id: ParamId) -> Option<Envelope> {
         return p.track(track)?.automation.get(&id).cloned();
     }
     let (lo, hi) = p.tempo_range;
-    let points = p.tempo.points.iter().map(|q| Point::new(q.at, (q.bpm - lo) / (hi - lo)));
+    let shown = p.tempo.shown_points();
+    let points = shown.iter().map(|q| Point::new(q.at, (q.bpm - lo) / (hi - lo)));
     // As it is: a tempo out of the shown range must stay.
-    (!p.tempo.points.is_empty()).then(|| Envelope { points: Arc::new(points.collect()), stepped: false })
+    (!shown.is_empty()).then(|| Envelope { points: Arc::new(points.collect()), stepped: false })
 }
 
 /// Gives a parameter an envelope, or takes it away when it has no points.
 pub fn set_envelope(p: &mut Project, track: TrackId, id: ParamId, e: Envelope) {
     if id == ParamId::Tempo {
+        if !p.tempo.led.is_empty() {
+            // It comes from the clips that lead.
+            return;
+        }
         let (lo, hi) = p.tempo_range;
         let old = p.tempo.points.clone();
         let points = e.points.iter().map(|q| {
@@ -748,7 +753,7 @@ pub fn set_envelope(p: &mut Project, track: TrackId, id: ParamId, e: Envelope) {
 
 pub fn is_suspended(p: &Project, track: TrackId, id: ParamId) -> bool {
     match id {
-        ParamId::Tempo => p.tempo.suspended && !p.tempo.points.is_empty(),
+        ParamId::Tempo => p.tempo.suspended && p.tempo.led.is_empty() && !p.tempo.points.is_empty(),
         _ => p.track(track).is_some_and(|t| t.suspended.contains(&id)),
     }
 }

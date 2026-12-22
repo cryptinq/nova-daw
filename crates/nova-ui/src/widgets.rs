@@ -260,6 +260,12 @@ pub fn toggle(ui: &mut Ui, on: bool, glyph: &str, name: &str, on_color: egui::Co
     r.on_hover_text(tip)
 }
 
+/// The mouse was pressed on a panel itself, not on a menu or a window over it.
+pub fn pressed_in(ui: &Ui, rect: egui::Rect) -> bool {
+    let pos = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+    pos.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id()))
+}
+
 /// A narrow toggle with a short text, for dense strips.
 pub fn small_toggle(ui: &mut Ui, on: bool, text: &str, name: &str, on_color: egui::Color32, tip: &str) -> Response {
     let th = Theme::current(ui.ctx());

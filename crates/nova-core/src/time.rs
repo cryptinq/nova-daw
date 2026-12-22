@@ -193,6 +193,10 @@ pub struct TempoMap {
     /// The tempo was changed by hand: `bpm` holds until the automation is enabled again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suspended: bool,
+    /// Made from the clips that lead the tempo (see [`crate::lead`]): while there are some, they
+    /// replace the points, which are kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub led: Vec<TempoPoint>,
 }
 
 impl Default for TempoMap {
@@ -222,12 +226,20 @@ fn ramp_quarters(b0: f64, b1: f64, span: f64, secs: f64) -> f64 {
 
 impl TempoMap {
     pub fn constant(bpm: f64) -> TempoMap {
-        TempoMap { bpm, points: Vec::new(), suspended: false }
+        TempoMap { bpm, points: Vec::new(), suspended: false, led: Vec::new() }
     }
 
     /// The automation, when it drives the tempo.
     pub fn active_points(&self) -> Option<&[TempoPoint]> {
+        if !self.led.is_empty() {
+            return Some(&self.led);
+        }
         (!self.points.is_empty() && !self.suspended).then_some(&self.points[..])
+    }
+
+    /// The automation to show, even suspended.
+    pub fn shown_points(&self) -> &[TempoPoint] {
+        if self.led.is_empty() { &self.points } else { &self.led }
     }
 
     /// Tempo at `t`.
@@ -349,6 +361,7 @@ mod tests {
         let meter = Meter::default();
         let end = meter.from_bar_beat(5, 1, 1);
         let map = TempoMap {
+            led: Vec::new(),
             bpm: 120.0,
             suspended: false,
             points: vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: end, bpm: 60.0 }],
@@ -363,6 +376,7 @@ mod tests {
     #[test]
     fn seconds_and_ticks_round_trip_on_a_ramp() {
         let map = TempoMap {
+            led: Vec::new(),
             bpm: 120.0,
             suspended: false,
             points: vec![

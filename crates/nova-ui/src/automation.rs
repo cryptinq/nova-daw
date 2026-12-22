@@ -372,14 +372,14 @@ pub(crate) fn groups(nova: &Nova, p: &Project, t: &Track) -> Vec<Group> {
 
 fn is_automated(p: &Project, t: &Track, id: ParamId) -> bool {
     match id {
-        ParamId::Tempo => !p.tempo.points.is_empty(),
+        ParamId::Tempo => !p.tempo.shown_points().is_empty(),
         _ => t.automation.contains_key(&id),
     }
 }
 
 /// Every automated parameter of a track.
 pub fn automated(p: &Project, t: &Track) -> Vec<ParamId> {
-    let tempo = (t.kind == TrackKind::Main && !p.tempo.points.is_empty()).then_some(ParamId::Tempo);
+    let tempo = (t.kind == TrackKind::Main && !p.tempo.shown_points().is_empty()).then_some(ParamId::Tempo);
     t.automation.keys().copied().chain(tempo).collect()
 }
 
@@ -567,7 +567,12 @@ pub fn menu_items(nova: &mut Nova, ui: &mut Ui, track: TrackId, id: ParamId) {
         re_enable(nova, Some((track, id)));
         done = true;
     }
-    if has && ui.button(s::DELETE_AUTOMATION).clicked() {
+    let led = id == ParamId::Tempo && !nova.project().tempo.led.is_empty();
+    if led && ui.button(s::UNFOLLOW_TEMPO).clicked() {
+        nova.history.edit(s::UNFOLLOW_TEMPO, nova_core::lead::unfollow);
+        done = true;
+    }
+    if has && !led && ui.button(s::DELETE_AUTOMATION).clicked() {
         delete(nova, track, id);
         done = true;
     }

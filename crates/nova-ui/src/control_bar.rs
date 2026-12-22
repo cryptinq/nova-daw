@@ -67,14 +67,18 @@ fn tempo(nova: &mut Nova, ui: &mut Ui) {
     let bpm = crate::automation::tempo(nova);
     let whole = bpm.trunc();
     let hundredths = ((bpm - whole) * 100.0).round();
-    let out = NumField::new(s::TEMPO, whole, MIN_BPM, MAX_BPM).default_value(120.0).chars(3).show(ui);
-    let out = out_on_hover(out, s::TEMPO);
+    let own = nova.project().tempo.led.is_empty();
+    let out = NumField::new(s::TEMPO, whole, MIN_BPM, MAX_BPM).default_value(120.0).chars(3).enabled(own).show(ui);
+    let out = out_on_hover(out, if own { s::TEMPO } else { s::TEMPO_IS_LED });
     crate::automation::attach(nova, ui, &out.response, nova_core::project::MAIN, ParamId::Tempo);
     edit(nova, &out, s::UNDO_TEMPO, |p, v| p.tempo.bpm = (v + hundredths / 100.0).clamp(MIN_BPM, MAX_BPM));
-    let out =
-        NumField::new(s::TEMPO_HUNDREDTHS, hundredths, 0.0, 99.0).chars(2).text(format!("{hundredths:02.0}")).show(ui);
+    let out = NumField::new(s::TEMPO_HUNDREDTHS, hundredths, 0.0, 99.0)
+        .chars(2)
+        .text(format!("{hundredths:02.0}"))
+        .enabled(own)
+        .show(ui);
     edit(nova, &out, s::UNDO_TEMPO, |p, v| p.tempo.bpm = (whole + v / 100.0).clamp(MIN_BPM, MAX_BPM));
-    let r = ui.add(egui::Button::new(s::TAP).min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT)));
+    let r = ui.add_enabled(own, egui::Button::new(s::TAP).min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT)));
     if r.clicked() {
         tap(nova, ui.input(|i| i.time));
     }
@@ -87,6 +91,10 @@ fn out_on_hover(mut out: NumOutput, text: &str) -> NumOutput {
 
 /// Tap tempo: the tempo follows the average interval of the last taps, from the second tap.
 pub fn tap(nova: &mut Nova, now: f64) {
+    if !nova.project().tempo.led.is_empty() {
+        nova.view.message = s::TEMPO_IS_LED.to_owned();
+        return;
+    }
     let taps = &mut nova.view.taps;
     if taps.last().is_some_and(|&t| now - t > TAP_RESET_SECONDS) {
         taps.clear();

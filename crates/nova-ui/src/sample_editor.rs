@@ -221,6 +221,26 @@ pub(crate) fn run(nova: &mut Nova, action: Action) -> bool {
                 edit::set_window(p, c.id, nova_core::notes::Window { brace, looped: true, ..w.window() });
             });
         }
+        Action::Quantize => {
+            // The sounds of the selection, or all.
+            let sounds = if range.is_some() { inside } else { found };
+            if sounds.is_empty() {
+                nova.view.message = s::NO_TRANSIENTS.to_owned();
+                return true;
+            }
+            let bar = crate::clip_view::clip_meter(nova.project(), &c).signature_at(cursor).bar_len();
+            let (step, amount) = crate::note_tools::audio_quantization(nova, bar);
+            let near = |t: Ticks| match step {
+                Some(q) => Ticks((t.0 + q.0 / 2).div_euclid(q.0) * q.0),
+                None => snap.near(t),
+            };
+            let map = w.map.quantized(&sounds, near, amount);
+            nova.history.edit(s::UNDO_QUANTIZE_AUDIO, |p| {
+                ids.iter().for_each(|id| edit::set_markers(p, *id, map.clone()));
+            });
+            nova.clip_view.picks.clear();
+        }
+        Action::QuantizeSettings => nova.automation.clip.audio = crate::clip_envelope::AudioTab::Quantize,
         _ => return false,
     }
     true
@@ -620,6 +640,9 @@ fn menu(nova: &mut Nova, ui: &mut Ui, c: &Placement, w: &Warp) {
         nova.clip_view.range = None;
     }
     ui.separator();
+    if item(ui, !found.is_empty(), s::QUANTIZE) {
+        run(nova, Action::Quantize);
+    }
     for (text, kind) in [(s::CROP_SAMPLE, SampleEdit::Crop), (s::REVERSE, SampleEdit::Reverse)] {
         if item(ui, true, text) {
             crate::clip_view::report(nova, |n| commands::edit_samples(n, &[c.id], kind));

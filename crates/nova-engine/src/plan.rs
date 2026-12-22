@@ -16,7 +16,6 @@ use crate::graph::{CHUNK, Chunk, GraphPlan, GraphState, HostedDevices, Segment, 
 use crate::notes::NotePlan;
 use nova_core::time::{Meter, Signature, TempoMap, Ticks};
 use nova_dsp::analysis::Analysis;
-use nova_dsp::line::Turn;
 use nova_dsp::stretch::{At, Stretchers};
 use nova_dsp::voice::{Source, Voice};
 
@@ -258,11 +257,11 @@ fn clip_event(
     let fade_in = fade(tempo.sample_at(pl.start + f.fade_in, rate) - start, first);
     let fade_out = fade(end - tempo.sample_at(pl.end() - f.fade_out, rate), last);
     let before = first.map_or(0, |j| j.0);
-    let turn = Turn::Fixed(pl.clip.pitch.ratio());
     let src_start = src_start - (before as f64 * pl.clip.speed()).round() as i64;
     let (start, end) = (start - before, end + last.map_or(0, |j| j.1));
     let len = end - start;
     let place = Place { tempo, rate, pl, k: rate as f64 / file_rate as f64, start, end };
+    let turn = place.turn();
     let sounds = library.analysis.get(&asset).map(|a| &**a);
     let voice = place.voice(&pl.clip, src_start, &data, sounds, (file_rate, file.frames), turn);
     Some(ClipEvent {

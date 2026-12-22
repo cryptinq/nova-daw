@@ -12,7 +12,7 @@
 - Début, fin, boucle, position et longueur de boucle, avec boutons « Set » à la position de lecture.
 - La lecture part toujours du marqueur de début, même hors de la boucle : un clip peut jouer une introduction puis boucler.
 - Warp actif : positions en mesures et temps. Warp inactif : en minutes et secondes, et la boucle est indisponible.
-- Gain jusqu'à +24 dB\*, transposition ± 48 demi-tons\*, ajustement fin ± 50 cents\*.
+- Gain jusqu'à +24 dB, transposition ± 48 demi-tons, ajustement fin ± 50 cents.
 - Inverser, rogner, remplacer le fichier (les marqueurs sont gardés seulement si la longueur est identique), enregistrer les réglages par défaut du fichier.
 - Haute qualité (interpolation) et RAM (fichier entier en mémoire).
 - Plusieurs clips sélectionnés : les champs communs s'éditent ensemble, les valeurs différentes s'affichent en plage.

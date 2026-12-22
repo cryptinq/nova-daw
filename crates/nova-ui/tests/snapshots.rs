@@ -663,6 +663,82 @@ fn warp_markers_are_edited_in_the_sample_editor() {
 }
 
 #[test]
+fn audio_is_quantized_and_leads_the_tempo() {
+    use egui::{Key, Modifiers};
+    let mut h = clip_view_harness(1.0);
+    h.get_by_label("Warp").click();
+    h.run_steps(3);
+    let id = h.state().project().tracks[1].clips[1].id;
+    let clip = |h: &Harness<'static, Nova>| h.state().project().tracks[1].clips[1].clip.clone();
+    let markers = |h: &Harness<'static, Nova>| -> Vec<(i64, f64)> {
+        let c = clip(h);
+        c.warp.as_ref().unwrap().map.markers().iter().map(|m| (m.frame, m.at.as_quarters())).collect()
+    };
+    // The sounds of the file come a little late.
+    let late = nova_core::warp::WarpMap::constant(96_000, 48_000, 120.0);
+    let late = late.shifted(Ticks::beat(64));
+    h.state_mut().history.edit("late", |p| nova_core::edit::set_markers(p, id, late));
+    h.run_steps(2);
+    let first = markers(&h);
+    let pos = h.state().clip_view.wave.center();
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        let modifiers = Modifiers::NONE;
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+    }
+    h.run_steps(30);
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::U);
+    h.run_steps(3);
+    h.get_by_label("Quantize To").click();
+    h.run_steps(3);
+    h.get_by_label("1/4").click();
+    h.run_steps(3);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::U);
+    h.run_steps(3);
+    let now = markers(&h);
+    assert_ne!(now, first);
+    for f in [24_000, 48_000, 72_000] {
+        let m = now.iter().find(|m| (m.0 - f).abs() <= 48).unwrap_or_else(|| panic!("{f}: {now:?}"));
+        assert_eq!(m.1, f as f64 / 24_000.0, "{now:?}");
+    }
+    h.snapshot("clip_view_quantize_audio");
+    h.state_mut().history.undo();
+    // Its transposition is modulated.
+    h.get_by_label("Show Envelopes").click();
+    h.run_steps(3);
+    let points = [(2.0, 0.5), (2.5, 0.75), (3.0, 0.5), (4.0, 0.25)];
+    let points = points.map(|(q, v)| nova_core::automation::Point::new(Ticks::from_quarters(q), v)).to_vec();
+    h.state_mut().history.edit("bend", |p| {
+        nova_core::edit::update_clips(p, &[id], |c, _| {
+            let envelope = nova_core::automation::Envelope::new(points.clone(), false);
+            let e = nova_core::clip_envelope::ClipEnvelope { envelope, window: None };
+            c.envelopes.all.insert(nova_core::clip_envelope::ClipParam::Transpose, e);
+        });
+    });
+    h.run_steps(2);
+    h.get_by_label("Control of the envelope").click();
+    h.run_steps(3);
+    h.get_by_label("Transposition").click();
+    h.run_steps(5);
+    h.snapshot("clip_envelope_transposition");
+    // The song follows a clip at 96 BPM where it plays.
+    h.state_mut().history.edit("tempo", |p| nova_core::edit::set_clip_bpm(p, id, 96.0));
+    h.run_steps(2);
+    h.get_by_label("Lead").click();
+    h.run_steps(3);
+    let at = h.state().project().tracks[1].clips[1].start;
+    let bpm = |h: &Harness<'static, Nova>, t| (h.state().project().tempo.bpm_at(t) * 1e6).round() / 1e6;
+    assert_eq!((bpm(&h, at + Ticks::beat(8)), bpm(&h, Ticks::ZERO)), (96.0, 120.0));
+    h.state_mut().automation.on = true;
+    h.run_steps(5);
+    h.snapshot("clip_view_lead");
+    h.state_mut().history.edit("own", nova_core::lead::unfollow);
+    h.run_steps(2);
+    assert!(!clip(&h).warp.as_ref().unwrap().lead);
+    assert_eq!(bpm(&h, at + Ticks::beat(8)), 96.0);
+}
+
+#[test]
 fn a_warped_clip_loops_in_any_mode() {
     let mut h = clip_view_harness(1.0);
     h.get_by_label("Warp").click();

@@ -473,7 +473,7 @@ impl Snap {
         to.max(self.first)
     }
 
-    fn near(&self, t: Ticks) -> Ticks {
+    pub fn near(&self, t: Ticks) -> Ticks {
         self.grid.snap(&self.meter, self.px, t + self.origin) - self.origin
     }
 
@@ -591,6 +591,11 @@ pub fn input(nova: &mut Nova, ui: &mut Ui, resp: &Response, area: Rect, rows: &[
     let origin = started_at.then(|| ui.input(|i| i.pointer.press_origin())).flatten();
     let Some(pos) = origin.or(resp.interact_pointer_pos()).or(resp.hover_pos()) else { return false };
     let Some(row) = rows.iter().find(|r| r.rect.contains(pos)).copied() else { return false };
+    let led = row.of == Of::Track(nova_core::project::MAIN, ParamId::Tempo) && !nova.project().tempo.led.is_empty();
+    if led && (resp.clicked() || resp.double_clicked() || started_at) {
+        nova.view.message = s::TEMPO_IS_LED.to_owned();
+        return true;
+    }
     if row.own && pos.y < row.band.top() - theme::GRID || mods.command && mods.alt {
         return false;
     }

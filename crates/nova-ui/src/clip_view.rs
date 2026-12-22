@@ -11,6 +11,7 @@ use nova_core::time::{Meter, SignatureChange, Ticks};
 
 use crate::app::Nova;
 use crate::arrange::Selection;
+use crate::clip_envelope::AudioTab;
 use crate::commands::{self, SampleEdit};
 use crate::keymap::{Action, Context};
 use crate::sample_editor::Drag;
@@ -211,7 +212,7 @@ pub fn resize_edge(ui: &mut Ui, rect: Rect, height: &mut f32, (min, max): (f32, 
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
-    if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
+    if crate::widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Clip;
     }
     ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));
@@ -256,17 +257,17 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         return;
     }
     child.horizontal(|ui| {
-        for (on, text) in [(false, s::TAB_CLIP), (true, s::TAB_ENVELOPES)] {
-            let there = nova.automation.clip.audio == on;
+        for (tab, text) in AudioTab::ALL {
+            let there = nova.automation.clip.audio == tab;
             if small_toggle(ui, there, text, &s::show_tab(text), th.accent, &s::show_tab(text)).clicked() {
-                nova.automation.clip.audio = on;
+                nova.automation.clip.audio = tab;
             }
         }
     });
-    if nova.automation.clip.audio {
-        crate::clip_envelope::panel(nova, &mut child);
-    } else {
-        properties(nova, &mut child, &p, &clips);
+    match nova.automation.clip.audio {
+        AudioTab::Clip => properties(nova, &mut child, &p, &clips),
+        AudioTab::Envelopes => crate::clip_envelope::panel(nova, &mut child),
+        AudioTab::Quantize => crate::note_tools::audio_quantize(nova, &mut child),
     }
     crate::audio_panel::show(nova, &mut column(ui, sound), &p, &clips, &ids);
 
