@@ -38,6 +38,8 @@ impl AudioPort for StepPort {
             Command::Resume => self.renderer.resume(),
             Command::Stop => self.renderer.stop(),
             Command::Locate(t) => self.renderer.locate(t),
+            Command::Jump { at, to } => self.renderer.jump(at, to),
+            Command::Slice(r) => self.renderer.set_slice(r),
         }
         true
     }
@@ -344,4 +346,76 @@ fn clip_view_crops_and_reverses_the_played_part() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     h.run_steps(2);
     assert_eq!(clip(&h), before);
+}
+
+/// The arrangement with a 3/4 change in the middle of bar 2, two locators and a zoomed view.
+fn navigation_harness(scale: f32) -> Harness<'static, Nova> {
+    let mut h = arrangement_harness(scale);
+    let sig = nova_core::time::Signature::new(3, 4).unwrap();
+    h.state_mut().history.edit("setup", |p| {
+        nova_core::edit::set_signature(p, Ticks::quarters(6), sig);
+        for (at, name) in [(2, "Verse"), (9, "Chorus")] {
+            let id = nova_core::edit::add_locator(p, Ticks::quarters(at));
+            p.locators.iter_mut().find(|l| l.id == id).unwrap().name = name.into();
+        }
+    });
+    h.run_steps(2);
+    h
+}
+
+#[test]
+fn navigation() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = navigation_harness(scale);
+        h.snapshot(format!("navigation_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn locators_from_mouse_and_keyboard() {
+    let mut h = navigation_harness(1.0);
+    h.get_by_label("Locator Chorus").click();
+    h.run_steps(2);
+    assert_eq!(h.state().view.insert, Ticks::quarters(9));
+    // The selected locator answers to Rename and Delete.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::R);
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("Bridge".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().project().locators[1].name, "Bridge");
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!(h.state().project().locators.len(), 1);
+    // "Set" adds one at the insert marker.
+    h.get_by_label("Set").click();
+    h.run_steps(2);
+    assert_eq!(h.state().project().locators[1].at, Ticks::quarters(9));
+}
+
+#[test]
+fn a_locator_jump_waits_for_the_quantization() {
+    let mut h = navigation_harness(1.0);
+    h.state_mut().view.insert = Ticks::ZERO;
+    h.key_press(egui::Key::Space);
+    h.run_steps(5);
+    assert!(h.state().status.playing);
+    // One bar of quantization: the jump to the locator on quarter 9 happens at quarter 4.
+    h.get_by_label("Locator Chorus").click();
+    let mut last = Ticks::ZERO;
+    for _ in 0..200 {
+        h.run_steps(1);
+        let now = h.state().status.position;
+        if now > Ticks::quarters(8) {
+            break;
+        }
+        last = now;
+    }
+    let now = h.state().status.position;
+    assert!(last > Ticks::quarters(3) && last < Ticks::quarters(4), "{last:?}");
+    assert!(now >= Ticks::quarters(9) && now < Ticks::quarters(10), "{now:?}");
 }

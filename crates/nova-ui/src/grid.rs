@@ -176,13 +176,14 @@ impl Grid {
     }
 }
 
-/// Snap candidates other than the grid: clip edges and signature changes near `t`.
+/// Snap candidates other than the grid: clip edges, signature changes and locators.
 pub fn magnets(p: &Project, exclude: &[nova_core::arrangement::PlacementId]) -> Vec<Ticks> {
     let mut v: Vec<Ticks> = p
         .tracks
         .iter()
         .flat_map(|t| t.clips.iter().filter(|c| !exclude.contains(&c.id)).flat_map(|c| [c.start, c.end()]))
         .chain(p.meter.changes.iter().map(|c| c.at))
+        .chain(p.locators.iter().map(|l| l.at))
         .collect();
     v.sort();
     v.dedup();

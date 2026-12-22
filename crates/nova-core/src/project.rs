@@ -65,6 +65,74 @@ impl Default for Metronome {
     }
 }
 
+/// Global quantization: when a jump takes effect, and the slice the scrub area repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Quantization {
+    None,
+    Bars(u8),
+    /// A `1/n` note, or two thirds of it.
+    Note {
+        n: u8,
+        triplet: bool,
+    },
+}
+
+impl Quantization {
+    pub const ALL: [Quantization; 14] = [
+        Quantization::None,
+        Quantization::Bars(8),
+        Quantization::Bars(4),
+        Quantization::Bars(2),
+        Quantization::Bars(1),
+        Quantization::Note { n: 2, triplet: false },
+        Quantization::Note { n: 2, triplet: true },
+        Quantization::Note { n: 4, triplet: false },
+        Quantization::Note { n: 4, triplet: true },
+        Quantization::Note { n: 8, triplet: false },
+        Quantization::Note { n: 8, triplet: true },
+        Quantization::Note { n: 16, triplet: false },
+        Quantization::Note { n: 16, triplet: true },
+        Quantization::Note { n: 32, triplet: false },
+    ];
+
+    /// Boundaries around `t`: the last one at or before it and the first one after it.
+    /// `None` without quantization. Notes count from the start of their bar.
+    pub fn around(self, meter: &Meter, t: Ticks) -> Option<(Ticks, Ticks)> {
+        let t = t.max(Ticks::ZERO);
+        let bar = meter.to_bar_beat(t).bar;
+        match self {
+            Quantization::None => None,
+            Quantization::Bars(n) => {
+                let n = i64::from(n.max(1));
+                let k = (bar - 1).div_euclid(n) * n + 1;
+                Some((meter.from_bar_beat(k, 1, 1), meter.from_bar_beat(k + n, 1, 1)))
+            }
+            Quantization::Note { n, triplet } => {
+                let whole = Ticks::quarters(4).0 / i64::from(n.max(1));
+                let step = if triplet { whole * 2 / 3 } else { whole };
+                let start = meter.from_bar_beat(bar, 1, 1);
+                let end = meter.from_bar_beat(bar + 1, 1, 1);
+                let a = start.0 + (t - start).0 / step * step;
+                Some((Ticks(a), Ticks((a + step).min(end.0))))
+            }
+        }
+    }
+}
+
+/// A named position in the song.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locator {
+    pub id: u64,
+    pub at: Ticks,
+    pub name: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_quantization() -> Quantization {
+    Quantization::Bars(1)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub tempo: TempoMap,
@@ -79,6 +147,14 @@ pub struct Project {
     pub tracks: Vec<Arc<Track>>,
     #[serde(default)]
     pub assets: BTreeMap<AssetId, Asset>,
+    /// Sorted by position.
+    #[serde(default)]
+    pub locators: Vec<Locator>,
+    /// Where "back to start" goes.
+    #[serde(default)]
+    pub song_start: Ticks,
+    #[serde(default = "default_quantization")]
+    pub quantization: Quantization,
     /// Next free id for tracks, placements and assets.
     #[serde(default)]
     pub next_id: u64,
@@ -116,7 +192,33 @@ impl Default for Project {
             metronome: Metronome::default(),
             tracks: Vec::new(),
             assets: BTreeMap::new(),
+            locators: Vec::new(),
+            song_start: Ticks::ZERO,
+            quantization: default_quantization(),
             next_id: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::time::{Signature, SignatureChange};
+
+    #[test]
+    fn quantization_boundaries_follow_the_meter() {
+        // 4/4, then 3/4 from an incomplete second bar (two beats long).
+        let m = Meter {
+            changes: vec![SignatureChange { at: Ticks::quarters(6), signature: Signature::new(3, 4).unwrap() }],
+        };
+        let q = Ticks::quarters;
+        let bar = Quantization::Bars(1);
+        assert_eq!(bar.around(&m, q(5)), Some((q(4), q(6))));
+        assert_eq!(bar.around(&m, q(6)), Some((q(6), q(9))));
+        assert_eq!(Quantization::Bars(2).around(&m, q(5)), Some((q(0), q(6))));
+        let half = Quantization::Note { n: 2, triplet: false };
+        // The last half note of a 3/4 bar is cut by the bar line.
+        assert_eq!(half.around(&m, q(8)), Some((q(8), q(9))));
+        assert_eq!(Quantization::None.around(&m, q(5)), None);
     }
 }

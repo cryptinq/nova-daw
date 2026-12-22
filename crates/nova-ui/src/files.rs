@@ -25,6 +25,8 @@ fn view_json(nova: &Nova) -> Value {
         "folded": folded,
         "insert": nova.view.insert.0,
         "clip_view": { "open": nova.clip_view.open, "height": nova.clip_view.height },
+        "follow": a.follow.on,
+        "wave_zoom": a.wave_zoom,
         "grid": { "adaptive": a.grid.adaptive, "level": a.grid.level, "triplet": a.grid.triplet, "snap": a.grid.snap },
     })
 }
@@ -43,6 +45,8 @@ fn apply_view(nova: &mut Nova, v: &Value) {
     if let Some(f) = v["folded"].as_array() {
         a.folded = f.iter().filter_map(|x| x.as_u64().map(TrackId)).collect::<HashSet<_>>();
     }
+    a.follow.on = v["follow"].as_bool().unwrap_or(true);
+    a.wave_zoom = v["wave_zoom"].as_f64().map_or(1.0, |z| z as f32).clamp(1.0, 32.0);
     let g = &v["grid"];
     if g.is_object() {
         a.grid.adaptive = g["adaptive"].as_bool().unwrap_or(true);

@@ -121,6 +121,51 @@ pub const UNDO_REVERSE: &str = "Reverse";
 pub const UNDO_CONSOLIDATE: &str = "Consolidate";
 pub const UNDO_IMPORT: &str = "Import Audio";
 
+// Navigation: overview, locators, signature changes, Follow.
+pub const OVERVIEW: &str = "Overview: drag to scroll and zoom, double-click to show everything";
+pub const WAVE_ZOOM: &str = "Waveform height (display only)";
+pub const FOLLOW: &str = "Follow";
+pub const FOLLOW_TIP: &str = "Follow playback";
+pub const SET_LOCATOR: &str = "Add a locator here";
+pub const DELETE_LOCATOR: &str = "Delete the selected locator";
+pub const PREV_LOCATOR: &str = "Previous locator";
+pub const NEXT_LOCATOR: &str = "Next locator";
+pub const ADD_LOCATOR: &str = "Add Locator";
+pub const EDIT_INFO_TEXT: &str = "Edit Info Text";
+pub const LOOP_TO_NEXT: &str = "Loop to Next Locator";
+pub const SET_SONG_START: &str = "Set Song Start Here";
+pub const ADD_SIGNATURE: &str = "Insert Time Signature Change";
+pub const EDIT_SIGNATURE: &str = "Edit Time Signature";
+pub const DELETE_BAR_TIME: &str = "Delete Time of Incomplete Bar";
+pub const COMPLETE_BAR: &str = "Insert Time to Complete Bar";
+pub const BAD_SIGNATURE: &str = "A time signature is 1 to 99 over 1, 2, 4, 8 or 16";
+pub const MARK_TEXT: &str = "Name or time signature";
+pub const QUANTIZATION: &str = "Global quantization";
+pub const QUANTIZATION_NONE: &str = "None";
+pub const ONE_BAR: &str = "1 Bar";
+pub const UNDO_QUANTIZATION: &str = "Change Global Quantization";
+pub const UNDO_ADD_LOCATOR: &str = "Add Locator";
+pub const UNDO_DELETE_LOCATOR: &str = "Delete Locator";
+pub const UNDO_MOVE_LOCATOR: &str = "Move Locator";
+pub const UNDO_RENAME_LOCATOR: &str = "Rename Locator";
+pub const UNDO_LOCATOR_NOTE: &str = "Edit Info Text";
+pub const UNDO_SONG_START: &str = "Set Song Start";
+pub const UNDO_ADD_SIGNATURE: &str = "Insert Time Signature Change";
+pub const UNDO_DELETE_SIGNATURE: &str = "Delete Time Signature Change";
+pub const UNDO_MOVE_SIGNATURE: &str = "Move Time Signature Change";
+
+pub fn bars(n: u8) -> String {
+    format!("{n} Bars")
+}
+
+pub fn locator(name: &str) -> String {
+    format!("Locator {name}")
+}
+
+pub fn signature_change(text: &str) -> String {
+    format!("Time signature {text}")
+}
+
 // Clip View.
 pub const CLIP_VIEW: &str = "Clip";
 pub const CLIP_VIEW_TIP: &str = "Show or hide the Clip View";

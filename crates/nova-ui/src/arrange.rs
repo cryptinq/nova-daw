@@ -12,6 +12,7 @@ use nova_core::time::{PPQ, Ticks};
 
 use crate::app::Nova;
 use crate::grid::{Grid, magnets};
+use crate::nav;
 use crate::strings as s;
 use crate::theme::{self, Theme};
 
@@ -30,8 +31,8 @@ pub const FADE_HANDLE_MIN_HEIGHT: f32 = 10.0 * theme::GRID;
 const EDGE_GRAB: f32 = 1.5 * theme::GRID;
 const HANDLE: f32 = 2.0 * theme::GRID;
 const MAGNET_PX: f32 = 2.0 * theme::GRID;
-const MIN_PX_PER_QUARTER: f32 = 0.05;
-const MAX_PX_PER_QUARTER: f32 = 4000.0;
+pub const MIN_PX_PER_QUARTER: f32 = 0.05;
+pub const MAX_PX_PER_QUARTER: f32 = 4000.0;
 
 /// Whatever is selected: always a time range on a set of lanes (`docs/spec/03-arrangement.md`,
 /// « Modèle de sélection »). Clicking a clip's title selects the clip and its range.
@@ -121,6 +122,8 @@ enum Drag {
         grab_t: Ticks,
         base: TickRange,
     },
+    /// `Ctrl+Alt+drag`: moves the view.
+    Pan,
     TrackHeight {
         track: TrackId,
         h0: f32,
@@ -150,6 +153,12 @@ pub struct ArrangeState {
     /// Waveform display gain; does not change the sound.
     pub wave_zoom: f32,
     pub renaming: Option<(TrackId, String)>,
+    /// Selected locator, signature change or loop brace.
+    pub mark: crate::nav::Mark,
+    pub mark_text: Option<(crate::nav::MarkText, String)>,
+    pub follow: crate::nav::Follow,
+    /// The scrub area is held down.
+    pub scrubbing: bool,
     zoom_back: Vec<(f32, f64)>,
     drag: Option<Drag>,
     /// Lanes area of the last frame, for keyboard commands that need the visible width.
@@ -172,6 +181,10 @@ impl Default for ArrangeState {
             wave_zoom: 1.0,
             gpu_upload: None,
             renaming: None,
+            mark: Default::default(),
+            mark_text: None,
+            follow: Default::default(),
+            scrubbing: false,
             zoom_back: Vec::new(),
             drag: None,
             lanes_rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0)),
@@ -201,11 +214,11 @@ impl ArrangeState {
         if self.folded.contains(&id) { FOLDED_HEIGHT } else { *self.heights.get(&id).unwrap_or(&DEFAULT_TRACK_HEIGHT) }
     }
 
-    fn x_of(&self, rect: Rect, t: Ticks) -> f32 {
+    pub(crate) fn x_of(&self, rect: Rect, t: Ticks) -> f32 {
         rect.left() + ((t.0 as f64 / PPQ as f64 - self.scroll) * self.px_per_quarter as f64) as f32
     }
 
-    fn t_of(&self, rect: Rect, x: f32) -> Ticks {
+    pub(crate) fn t_of(&self, rect: Rect, x: f32) -> Ticks {
         Ticks(((self.scroll + (x - rect.left()) as f64 / self.px_per_quarter as f64) * PPQ as f64).round() as i64)
     }
 
@@ -238,7 +251,7 @@ impl ArrangeState {
 
     /// Snaps to the grid and, closer than a few points, to clip edges and signature changes.
     /// `free` (Alt/Cmd held) inverts the grid's snap setting.
-    fn snap(&self, p: &Project, t: Ticks, free: bool, magnet: &[Ticks]) -> Ticks {
+    pub(crate) fn snap(&self, p: &Project, t: Ticks, free: bool, magnet: &[Ticks]) -> Ticks {
         let on = self.grid.snap != free;
         if !on {
             return t.max(Ticks::ZERO);
@@ -295,13 +308,26 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     let th = Theme::current(ui.ctx());
     let lanes_left = rect.left();
     let lanes_right = rect.right() - HEADER_WIDTH;
-    let ruler = Rect::from_min_max(pos2(lanes_left, rect.top()), pos2(lanes_right, rect.top() + RULER_HEIGHT));
-    let scrub = Rect::from_min_max(pos2(lanes_left, ruler.bottom()), pos2(lanes_right, ruler.bottom() + SCRUB_HEIGHT));
+    let strip = |top: f32, h: f32| Rect::from_min_max(pos2(lanes_left, top), pos2(lanes_right, top + h));
+    let overview = strip(rect.top(), nav::OVERVIEW_HEIGHT);
+    let ruler = strip(overview.bottom(), RULER_HEIGHT);
+    let sig_h = if nav::has_signature_row(nova.project()) { nav::SIGNATURE_HEIGHT } else { 0.0 };
+    let signatures = strip(ruler.bottom(), sig_h);
+    let scrub = strip(signatures.bottom(), SCRUB_HEIGHT);
     let time_ruler =
         Rect::from_min_max(pos2(lanes_left, rect.bottom() - TIME_RULER_HEIGHT), pos2(lanes_right, rect.bottom()));
     let lanes = Rect::from_min_max(pos2(lanes_left, scrub.bottom()), pos2(lanes_right, time_ruler.top()));
     let headers = Rect::from_min_max(pos2(lanes_right, lanes.top()), pos2(rect.right(), lanes.bottom()));
+    let corner = Rect::from_min_max(pos2(lanes_right, rect.top()), pos2(rect.right(), lanes.top()));
+    let bottom_corner = Rect::from_min_max(pos2(lanes_right, lanes.bottom()), rect.max);
     nova.arrange.lanes_rect = lanes;
+    nav::follow(nova, lanes);
+    // A press in the lanes or headers takes the keyboard back from the ruler area.
+    if ui.input(|i| {
+        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| lanes.contains(p) || headers.contains(p))
+    }) {
+        nova.arrange.mark = nav::Mark::None;
+    }
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, th.window);
@@ -314,7 +340,13 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
 
     lanes_ui(nova, ui, lanes);
     ruler_ui(nova, ui, ruler);
-    scrub_ui(nova, ui, scrub);
+    nav::overview_ui(nova, ui, overview);
+    if sig_h > 0.0 {
+        nav::signatures_ui(nova, ui, signatures);
+    }
+    nav::scrub_ui(nova, ui, scrub);
+    nav::corner_ui(nova, ui, corner);
+    nav::wave_zoom_ui(nova, ui, bottom_corner);
     time_ruler_ui(nova, ui, time_ruler);
     headers_ui(nova, ui, headers);
     drop_files(nova, ui, lanes);
@@ -361,6 +393,9 @@ fn ruler_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let brace = Rect::from_min_max(pos2(x0, r.bottom() - BRACE_HEIGHT), pos2(x1, r.bottom()));
     let col = if nova.project().loop_on { th.accent } else { th.text3 };
     p.rect_filled(brace, 1.0, col);
+    if nova.arrange.mark == nav::Mark::LoopBrace {
+        p.rect_stroke(brace, 1.0, Stroke::new(1.0, th.text), StrokeKind::Inside);
+    }
 
     let resp = ui.interact(r, ui.scope_id().with("ruler"), Sense::click_and_drag());
     let resp = resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
@@ -438,47 +473,22 @@ fn ruler_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
         // Clicking the brace selects everything inside it.
         let tracks = nova.project().tracks.iter().map(|t| t.id).collect();
         nova.arrange.selection = Selection::Range { range: lb, tracks };
+        nova.arrange.mark = nav::Mark::LoopBrace;
     }
+    if resp.clicked() || resp.drag_started() {
+        nova.arrange.follow.paused = true;
+    }
+    resp.context_menu(|ui| {
+        if ui.button(s::ADD_SIGNATURE).clicked() {
+            nav::insert_signature(nova);
+            ui.close();
+        }
+    });
     if resp.double_clicked() {
         // Zoom to the selection, or show everything.
         let sel = nova.arrange.selection.span(nova.project()).map(|(r, _)| r).filter(|r| !r.is_empty());
         let all = TickRange { start: Ticks::ZERO, len: nova.project().content_end().max(Ticks::quarters(16)) };
         nova.arrange.zoom_to(sel.unwrap_or(all));
-    }
-}
-
-fn scrub_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
-    let th = Theme::current(ui.ctx());
-    let p = ui.painter_at(r);
-    p.rect_filled(r, 0.0, th.raised);
-    // Incomplete bars are hatched.
-    let meter = nova.project().meter.clone();
-    for w in meter.changes.windows(2) {
-        let (a, b) = (w[0].at, w[1].at);
-        let bar = w[0].signature.bar_len();
-        if (b - a).0 % bar.0 != 0 {
-            let last = Ticks(a.0 + (b - a).0 / bar.0 * bar.0);
-            let (x0, x1) = (nova.arrange.x_of(r, last), nova.arrange.x_of(r, b));
-            let mut x = x0;
-            while x < x1 {
-                p.line_segment(
-                    [pos2(x, r.bottom()), pos2((x + r.height()).min(x1), r.top())],
-                    Stroke::new(1.0, th.text3),
-                );
-                x += theme::GRID * 1.5;
-            }
-        }
-    }
-    let resp = ui.interact(r, ui.scope_id().with("scrub"), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(s::SCRUB_AREA);
-    if resp.clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        // Playback starts at the click, on the grid.
-        let t = nova.arrange.t_of(r, pos.x);
-        let t = nova.arrange.grid.snap(&meter, nova.arrange.px_per_quarter, t);
-        nova.view.insert = t;
-        nova.audio.send(nova_engine::realtime::Command::Play(t));
     }
 }
 
@@ -900,6 +910,7 @@ fn lane_input(
         let t = nova.arrange.t_of(lanes, origin.x);
         let track_i = row_near(rws, origin.y);
         nova.arrange.drag = Some(match hit(origin) {
+            _ if mods.command && mods.alt => Drag::Pan,
             Hit::Title(id) => {
                 if !nova.arrange.selection.has_clip(id) {
                     nova.arrange.selection = Selection::Clips(vec![id]);
@@ -979,6 +990,14 @@ fn lane_input(
                         edit::set_fade(p, id, false, (c.end() - t).max(Ticks::ZERO), c.clip.fades.out_curve);
                     }
                 });
+            }
+            Some(Drag::Pan) => {
+                let d = resp.drag_delta();
+                let st = &mut nova.arrange;
+                st.scroll = (st.scroll - (d.x / st.px_per_quarter) as f64).max(0.0);
+                st.scroll_y -= d.y;
+                st.follow.paused = true;
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             }
             Some(Drag::Slide { id, base, grab_x }) => {
                 let Some((_, c)) = edit::find(&base, id) else { return };
@@ -1104,6 +1123,9 @@ fn wheel(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, lanes: Rect, rws: 
         return;
     }
     let (dx, dy) = if mods.shift && scroll.x == 0.0 { (scroll.y, 0.0) } else { (scroll.x, scroll.y) };
+    if dx != 0.0 {
+        nova.arrange.follow.paused = true;
+    }
     nova.arrange.scroll = (nova.arrange.scroll - (dx / nova.arrange.px_per_quarter) as f64).max(0.0);
     nova.arrange.scroll_y -= dy;
 }
@@ -1289,6 +1311,10 @@ fn select_track(nova: &mut Nova, id: TrackId, mods: egui::Modifiers) {
 }
 
 impl ArrangeState {
+    pub fn lanes(&self) -> Rect {
+        self.lanes_rect
+    }
+
     pub fn lanes_height(&self) -> f32 {
         self.lanes_rect.height()
     }

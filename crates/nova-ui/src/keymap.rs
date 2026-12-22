@@ -4,6 +4,7 @@
 //! AZERTY keyboards get the same shortcuts as QWERTY ones (`docs/spec/01-fenetre.md`).
 
 use egui::{Key, Modifiers};
+use nova_core::project::Quantization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -60,6 +61,12 @@ pub enum Action {
     NextEdge,
     PrevEdge,
     ToggleClipView,
+    DoubleLength,
+    HalveLength,
+    ZoomIn,
+    ZoomOut,
+    Follow,
+    GlobalQuantization(Quantization),
     // Files.
     New,
     Open,
@@ -111,6 +118,10 @@ const fn clip(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Clip, key, mods, by: Match::Logical }
 }
 
+const fn quantize(key: Key, q: Quantization) -> Binding {
+    Binding { by: Match::Physical, ..bind(Action::GlobalQuantization(q), Modifiers::COMMAND, key) }
+}
+
 const ALT: Modifiers = Modifiers::ALT;
 const CMD_ALT: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
 
@@ -146,6 +157,17 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Save, CMD, Key::S),
         bind(Action::SaveAs, CMD_SHIFT, Key::S),
         Binding { by: Match::Physical, ..bind(Action::ToggleClipView, CMD_ALT, Key::Num3) },
+        bind(Action::Follow, Modifiers { alt: true, ..SHIFT }, Key::F),
+        arr(Action::DoubleLength, CMD, Key::ArrowUp),
+        arr(Action::HalveLength, CMD, Key::ArrowDown),
+        arr(Action::ZoomIn, NONE, Key::Plus),
+        arr(Action::ZoomIn, NONE, Key::Equals),
+        arr(Action::ZoomOut, NONE, Key::Minus),
+        quantize(Key::Num6, Quantization::Note { n: 16, triplet: false }),
+        quantize(Key::Num7, Quantization::Note { n: 8, triplet: false }),
+        quantize(Key::Num8, Quantization::Note { n: 4, triplet: false }),
+        quantize(Key::Num9, Quantization::Bars(1)),
+        quantize(Key::Num0, Quantization::None),
         clip(Action::Crop, CMD_SHIFT, Key::J),
         clip(Action::Reverse, NONE, Key::R),
         clip(Action::ZoomToSelection, NONE, Key::Z),
@@ -219,6 +241,10 @@ pub fn describe(b: &Binding) -> String {
         Key::Num3 => "3",
         Key::Num4 => "4",
         Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
         Key::Plus | Key::Equals => "+",
         Key::Minus => "-",
         k => k.name(),

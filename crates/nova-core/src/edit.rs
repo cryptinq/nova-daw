@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::arrangement::{
     Asset, AssetId, COLORS, Clip, ClipContent, Fades, Placement, PlacementId, Track, TrackId, TrackKind,
 };
-use crate::project::{Project, TickRange};
-use crate::time::Ticks;
+use crate::project::{Locator, Project, TickRange};
+use crate::time::{Meter, Signature, SignatureChange, Ticks};
 
 /// Source frames played between `a` and `b` by an unwarped clip of `asset`.
 pub fn source_frames(p: &Project, asset: AssetId, a: Ticks, b: Ticks) -> i64 {
@@ -201,6 +201,8 @@ pub fn split_range(p: &mut Project, tracks: &[TrackId], range: TickRange) {
 pub struct Clipboard {
     pub len: Ticks,
     pub lanes: Vec<Vec<Placement>>,
+    /// Signature changes in a copied range of time, from its start.
+    pub signatures: Vec<(Ticks, Signature)>,
 }
 
 pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
@@ -223,7 +225,7 @@ pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
         }
         lanes.push(lane);
     }
-    Clipboard { len: range.len, lanes }
+    Clipboard { len: range.len, lanes, signatures: Vec::new() }
 }
 
 /// Pastes at `at`, the first lane on `first_track` and the next ones below it. Returns the
@@ -248,7 +250,7 @@ pub fn paste(p: &mut Project, clip: &Clipboard, first_track: TrackId, at: Ticks)
 pub fn duplicate(p: &mut Project, tracks: &[TrackId], range: TickRange) -> TickRange {
     let c = copy(p, tracks, range);
     for (i, &tid) in tracks.iter().enumerate() {
-        let lane = Clipboard { len: c.len, lanes: vec![c.lanes[i].clone()] };
+        let lane = Clipboard { len: c.len, lanes: vec![c.lanes[i].clone()], signatures: Vec::new() };
         paste(p, &lane, tid, range.end());
     }
     TickRange { start: range.end(), len: range.len }
@@ -458,6 +460,9 @@ pub fn insert_time(p: &mut Project, at: Ticks, len: Ticks) {
     for s in p.meter.changes.iter_mut().filter(|s| s.at > at) {
         s.at = s.at + len;
     }
+    for l in p.locators.iter_mut().filter(|l| l.at > at) {
+        l.at = l.at + len;
+    }
 }
 
 /// Removes a range of time from every track; what follows moves left.
@@ -474,15 +479,113 @@ pub fn delete_time(p: &mut Project, range: TickRange) {
             }
         }
     }
+    // What follows keeps its signature, even when the change that set it is deleted.
+    let after = p.meter.signature_at(range.end());
+    let before = p.meter.changes.len();
     p.meter.changes.retain(|s| s.at < range.start || s.at >= range.end());
+    let removed = p.meter.changes.len() != before;
     for s in p.meter.changes.iter_mut().filter(|s| s.at >= range.end()) {
         s.at = s.at - range.len;
+    }
+    if removed && p.meter.signature_at(range.start) != after {
+        set_signature(p, range.start, after);
+    }
+    p.locators.retain(|l| l.at < range.start || l.at >= range.end());
+    for l in p.locators.iter_mut().filter(|l| l.at >= range.end()) {
+        l.at = l.at - range.len;
+    }
+}
+
+/// Places a signature change at `at`, replacing one already there.
+pub fn set_signature(p: &mut Project, at: Ticks, signature: Signature) {
+    p.meter.changes.retain(|c| c.at != at);
+    let i = p.meter.changes.partition_point(|c| c.at < at);
+    p.meter.changes.insert(i, SignatureChange { at, signature });
+    if p.meter.changes.len() == 1 && at == Ticks::ZERO && signature == Signature::FOUR_FOUR {
+        p.meter.changes.clear();
+    }
+}
+
+pub fn delete_signature(p: &mut Project, at: Ticks) {
+    p.meter.changes.retain(|c| c.at != at);
+}
+
+/// Moves a signature change; it replaces one already at `to`.
+pub fn move_signature(p: &mut Project, from: Ticks, to: Ticks) {
+    if let Some(c) = p.meter.changes.iter().find(|c| c.at == from).copied() {
+        delete_signature(p, from);
+        set_signature(p, to.max(Ticks::ZERO), c.signature);
+    }
+}
+
+/// The incomplete bar that the change at `at` cuts short, and the time it lacks.
+pub fn incomplete_bar(meter: &Meter, at: Ticks) -> Option<(TickRange, Ticks)> {
+    if at <= Ticks::ZERO || !meter.changes.iter().any(|c| c.at == at) {
+        return None;
+    }
+    let (start, sig) = meter.segment_at(at - Ticks(1));
+    let bar = sig.bar_len().0;
+    let rest = (at - start).0.rem_euclid(bar);
+    (rest != 0).then(|| (TickRange { start: at - Ticks(rest), len: Ticks(rest) }, Ticks(bar - rest)))
+}
+
+/// Deletes the time of the incomplete bar before the change at `at`, on every track.
+pub fn delete_incomplete_bar(p: &mut Project, at: Ticks) {
+    if let Some((range, _)) = incomplete_bar(&p.meter, at) {
+        delete_time(p, range);
+    }
+}
+
+/// Inserts time before the change at `at` so that the bar it cuts short is complete.
+pub fn complete_bar(p: &mut Project, at: Ticks) {
+    if let Some((_, missing)) = incomplete_bar(&p.meter, at) {
+        insert_time(p, at, missing);
+        // The change itself moves with what follows it, and so does a locator on it.
+        move_signature(p, at, at + missing);
+        for l in p.locators.iter_mut().filter(|l| l.at == at) {
+            l.at = at + missing;
+        }
+    }
+}
+
+/// Adds a locator, named after its number, and returns its id.
+pub fn add_locator(p: &mut Project, at: Ticks) -> u64 {
+    let id = p.alloc_id();
+    let at = at.max(Ticks::ZERO);
+    let name = (p.locators.len() + 1).to_string();
+    let i = p.locators.partition_point(|l| l.at <= at);
+    p.locators.insert(i, Locator { id, at, name, note: String::new() });
+    id
+}
+
+pub fn move_locator(p: &mut Project, id: u64, to: Ticks) {
+    if let Some(l) = p.locators.iter_mut().find(|l| l.id == id) {
+        l.at = to.max(Ticks::ZERO);
+        p.locators.sort_by_key(|l| l.at);
+    }
+}
+
+/// Locator after or before `t`; beyond the last one, the end or the start of the song.
+pub fn next_locator(p: &Project, t: Ticks, forward: bool) -> Ticks {
+    let mut at = p.locators.iter().map(|l| l.at);
+    if forward {
+        at.find(|&l| l > t).unwrap_or(p.content_end().max(t))
+    } else {
+        at.rfind(|&l| l < t).unwrap_or(Ticks::ZERO)
     }
 }
 
 /// Pastes time: inserts the clipboard's length at `at` on every track, then pastes.
 pub fn paste_time(p: &mut Project, clip: &Clipboard, at: Ticks) {
+    let resume = p.meter.signature_at(at);
     insert_time(p, at, clip.len);
+    for &(offset, sig) in &clip.signatures {
+        set_signature(p, at + offset, sig);
+    }
+    let end = at + clip.len;
+    if p.meter.signature_at(end) != resume && !p.meter.changes.iter().any(|c| c.at == end) {
+        set_signature(p, end, resume);
+    }
     if let Some(first) = p.tracks.first().map(|t| t.id) {
         paste(p, clip, first, at);
     }
@@ -491,16 +594,20 @@ pub fn paste_time(p: &mut Project, clip: &Clipboard, at: Ticks) {
 /// Copies a range of time across all tracks.
 pub fn copy_time(p: &Project, range: TickRange) -> Clipboard {
     let ids: Vec<TrackId> = p.tracks.iter().map(|t| t.id).collect();
-    copy(p, &ids, range)
+    let mut c = copy(p, &ids, range);
+    let inside = p.meter.changes.iter().filter(|s| s.at >= range.start && s.at < range.end());
+    c.signatures = inside.map(|s| (s.at - range.start, s.signature)).collect();
+    c
 }
 
-/// Next clip edge after (`forward`) or before `t` on these tracks.
+/// Next clip edge or locator after (`forward`) or before `t` on these tracks.
 pub fn next_edge(p: &Project, tracks: &[TrackId], t: Ticks, forward: bool) -> Option<Ticks> {
     let edges = p
         .tracks
         .iter()
         .filter(|tr| tracks.is_empty() || tracks.contains(&tr.id))
-        .flat_map(|tr| tr.clips.iter().flat_map(|c| [c.start, c.end()]));
+        .flat_map(|tr| tr.clips.iter().flat_map(|c| [c.start, c.end()]))
+        .chain(p.locators.iter().map(|l| l.at));
     if forward { edges.filter(|&e| e > t).min() } else { edges.filter(|&e| e < t).max() }
 }
 
@@ -593,6 +700,43 @@ mod tests {
         replace_asset(&mut p, id, short);
         assert_eq!(source_region(&p, find(&p, id).unwrap().1), (0, 24_000));
         assert!(lanes_are_valid(&p));
+    }
+
+    fn sig(n: u8, d: u8) -> Signature {
+        Signature::new(n, d).unwrap()
+    }
+
+    #[test]
+    fn incomplete_bars_are_deleted_or_completed() {
+        let q = Ticks::quarters;
+        let (mut p, _, _) = project_with_clip();
+        set_signature(&mut p, q(6), sig(3, 4));
+        let loc = add_locator(&mut p, q(10));
+        assert_eq!(incomplete_bar(&p.meter, q(6)), Some((TickRange { start: q(4), len: q(2) }, q(2))));
+        let mut done = p.clone();
+        complete_bar(&mut done, q(6));
+        assert_eq!(done.meter.changes, vec![SignatureChange { at: q(8), signature: sig(3, 4) }]);
+        assert_eq!((done.locators[0].id, done.locators[0].at), (loc, q(12)));
+        assert!(lanes_are_valid(&done));
+        delete_incomplete_bar(&mut p, q(6));
+        assert_eq!(p.meter.changes, vec![SignatureChange { at: q(4), signature: sig(3, 4) }]);
+        assert_eq!(p.locators[0].at, q(8));
+        assert_eq!(incomplete_bar(&p.meter, q(4)), None);
+    }
+
+    #[test]
+    fn time_commands_carry_signatures() {
+        let q = Ticks::quarters;
+        let (mut p, _, _) = project_with_clip();
+        set_signature(&mut p, q(4), sig(3, 4));
+        set_signature(&mut p, q(7), sig(4, 4));
+        let bar = copy_time(&p, TickRange { start: q(4), len: q(3) });
+        paste_time(&mut p, &bar, q(11));
+        let at = |p: &Project, t| p.meter.signature_at(q(t));
+        assert_eq!((at(&p, 11), at(&p, 13), at(&p, 14)), (sig(3, 4), sig(3, 4), sig(4, 4)));
+        // Deleting the change to 3/4 with half its bar keeps 3/4 for the rest.
+        delete_time(&mut p, TickRange { start: q(10), len: q(2) });
+        assert_eq!(at(&p, 10), sig(3, 4));
     }
 
     #[test]

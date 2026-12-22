@@ -10,6 +10,7 @@ pub mod files;
 pub mod grid;
 pub mod keymap;
 pub mod media;
+pub mod nav;
 pub mod settings;
 pub mod strings;
 pub mod theme;

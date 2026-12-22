@@ -19,6 +19,13 @@ pub enum Command {
     Resume,
     Stop,
     Locate(Ticks),
+    /// Moves playback to `to` when it reaches `at`.
+    Jump {
+        at: Ticks,
+        to: Ticks,
+    },
+    /// Repeats a range instead of the loop, until `None`.
+    Slice(Option<(Ticks, Ticks)>),
 }
 
 #[derive(Debug)]
@@ -71,6 +78,8 @@ impl AudioEngine {
                 Command::Resume => self.renderer.resume(),
                 Command::Stop => self.renderer.stop(),
                 Command::Locate(t) => self.renderer.locate(t),
+                Command::Jump { at, to } => self.renderer.jump(at, to),
+                Command::Slice(r) => self.renderer.set_slice(r),
             }
         }
         self.renderer.process(out, channels);

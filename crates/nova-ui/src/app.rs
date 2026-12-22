@@ -200,7 +200,14 @@ impl Nova {
                 let cmd = if self.status.playing { Command::Stop } else { Command::Resume };
                 self.audio.send(cmd);
             }
-            Action::BackToStart => self.locate(Ticks::ZERO),
+            Action::BackToStart => self.locate(self.project().song_start),
+            Action::Follow => {
+                self.arrange.follow.on = !self.arrange.follow.on;
+                self.arrange.follow.paused = false;
+            }
+            Action::GlobalQuantization(q) => {
+                self.history.edit(strings::UNDO_QUANTIZATION, |p| p.quantization = q);
+            }
             Action::Metronome => {
                 self.history.edit(strings::UNDO_METRONOME, |p| p.metronome.on = !p.metronome.on);
             }

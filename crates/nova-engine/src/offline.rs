@@ -149,6 +149,40 @@ mod tests {
     const NO_FADES: RenderOptions = RenderOptions { edge_fades: false };
 
     #[test]
+    fn jumps_and_scrub_slices_are_sample_accurate() {
+        let frames = 96_000;
+        let (p, lib, _) = clip_project(frames);
+        let src = noise(frames);
+        let plan = Arc::new(RenderPlan::compile_with(&p, 48_000, &lib, NO_FADES));
+        let run = |r: &mut Renderer, frames: usize| {
+            let mut out = vec![0.0f32; frames * 2];
+            // An odd block size: boundaries fall inside blocks.
+            for c in out.chunks_mut(2 * 333) {
+                r.process(c, 2);
+            }
+            out.iter().step_by(2).copied().collect::<Vec<f32>>()
+        };
+        // The clip starts at beat 2 (sample 24 000). From beat 2, jump at beat 3 to beat 4.
+        let mut r = Renderer::new(plan.clone(), 512);
+        r.play(Ticks::quarters(1));
+        r.jump(Ticks::quarters(2), Ticks::quarters(3));
+        let out = run(&mut r, 48_000);
+        assert_eq!(out[..24_000], src.channels[0][..24_000]);
+        assert_eq!(out[24_000..], src.channels[0][48_000..72_000]);
+        // A jump asked too late happens at once.
+        r.jump(Ticks::quarters(1), Ticks::quarters(1));
+        assert_eq!(run(&mut r, 100), src.channels[0][..100]);
+        // The slice repeats, then playback goes on when it is released.
+        let mut r = Renderer::new(plan, 512);
+        r.play(Ticks::quarters(1));
+        r.set_slice(Some((Ticks::quarters(1), Ticks::quarters(2))));
+        let out = run(&mut r, 36_000);
+        assert_eq!(out[24_000..], src.channels[0][..12_000]);
+        r.set_slice(None);
+        assert_eq!(run(&mut r, 24_000), src.channels[0][12_000..36_000]);
+    }
+
+    #[test]
     fn unwarped_clip_renders_its_source_exactly() {
         let frames = 96_000;
         let (p, lib, _) = clip_project(frames);

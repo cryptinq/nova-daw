@@ -40,6 +40,10 @@ pub struct Renderer {
     left: Vec<f64>,
     right: Vec<f64>,
     peak: [f32; 2],
+    /// Quantized jump: when the position reaches the first sample, it moves to the second.
+    jump: Option<(i64, i64)>,
+    /// Range repeated while the scrub area is held.
+    slice: Option<(i64, i64)>,
 }
 
 impl Renderer {
@@ -54,6 +58,8 @@ impl Renderer {
             left: vec![0.0; max_frames],
             right: vec![0.0; max_frames],
             peak: [0.0; 2],
+            jump: None,
+            slice: None,
         }
     }
 
@@ -73,6 +79,7 @@ impl Renderer {
     pub fn play(&mut self, from: Ticks) {
         self.song_sample = self.plan.tempo.sample_at(from, self.plan.rate);
         self.voices = [None; MAX_VOICES];
+        self.jump = None;
         self.playing = true;
     }
 
@@ -83,12 +90,27 @@ impl Renderer {
 
     pub fn stop(&mut self) {
         self.playing = false;
+        self.jump = None;
+        self.slice = None;
         self.voices = [None; MAX_VOICES];
     }
 
     pub fn locate(&mut self, to: Ticks) {
         self.song_sample = self.plan.tempo.sample_at(to, self.plan.rate);
         self.voices = [None; MAX_VOICES];
+    }
+
+    /// Jumps to `to` when playback reaches `at`; at once if that is already past.
+    pub fn jump(&mut self, at: Ticks, to: Ticks) {
+        let s = |t| self.plan.tempo.sample_at(t, self.plan.rate);
+        let (at, to) = (s(at), s(to));
+        self.jump = Some((at.max(self.song_sample), to));
+    }
+
+    /// Repeats a range instead of the loop until called with `None`.
+    pub fn set_slice(&mut self, range: Option<(Ticks, Ticks)>) {
+        let s = |t| self.plan.tempo.sample_at(t, self.plan.rate);
+        self.slice = range.map(|(a, b)| (s(a), s(b)));
     }
 
     pub fn position(&self) -> Ticks {
@@ -126,26 +148,36 @@ impl Renderer {
         self.left[..frames].fill(0.0);
         self.right[..frames].fill(0.0);
         let mut done = 0;
-        while done < frames {
-            let mut n = frames - done;
-            if self.playing
-                && let Some((_, le)) = self.plan.loop_samples
-                && self.song_sample < le
-                && self.song_sample + n as i64 > le
+        while done < frames && self.playing {
+            let pos = self.song_sample;
+            // Up to the next point where the position moves: a pending jump first, then the
+            // scrub slice, which replaces the loop while it lasts.
+            let jump = self.jump.filter(|j| j.0 >= pos);
+            let wrap = self.slice.or(self.plan.loop_samples).filter(|&(ls, le)| le > ls && pos < le);
+            if let Some((at, to)) = jump
+                && at == pos
             {
-                n = (le - self.song_sample) as usize;
+                self.song_sample = to;
+                self.jump = None;
+                continue;
             }
-            if self.playing {
-                self.continue_voices(done, done + n);
-                self.start_clicks(done, n);
-                self.render_clips(done, n);
-                self.song_sample += n as i64;
-                if let Some((ls, le)) = self.plan.loop_samples
-                    && self.song_sample == le
-                    && le > ls
-                {
-                    self.song_sample = ls;
-                }
+            let mut n = (frames - done) as i64;
+            if let Some((at, _)) = jump {
+                n = n.min(at - pos);
+            }
+            if let Some((_, le)) = wrap {
+                n = n.min(le - pos);
+            }
+            let n = n as usize;
+            self.continue_voices(done, done + n);
+            self.start_clicks(done, n);
+            self.render_clips(done, n);
+            self.song_sample += n as i64;
+            if let Some((ls, le)) = wrap
+                && self.song_sample == le
+                && jump.is_none_or(|(at, _)| at != le)
+            {
+                self.song_sample = ls;
             }
             done += n;
         }

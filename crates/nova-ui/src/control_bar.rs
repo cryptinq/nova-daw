@@ -49,6 +49,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         signature(nova, ui);
         separator(ui);
         metronome(nova, ui);
+        quantization(nova, ui);
         separator(ui);
         transport(nova, ui);
         separator(ui);
@@ -100,43 +101,45 @@ pub fn tap(nova: &mut Nova, now: f64) {
     }
 }
 
-/// The signature at the start of the song. Changes elsewhere are placed in the arrangement.
-fn first_signature(p: &Project) -> Signature {
-    p.meter.signature_at(Ticks::ZERO)
-}
-
-fn set_first_signature(p: &mut Project, sig: Signature) {
-    p.meter.changes.retain(|c| c.at != Ticks::ZERO);
-    p.meter.changes.insert(0, nova_core::time::SignatureChange { at: Ticks::ZERO, signature: sig });
-    if sig == Signature::FOUR_FOUR && p.meter.changes.len() == 1 {
-        p.meter.changes.clear();
-    }
-}
-
+/// The signature in force at the shown position. Editing it changes the segment it governs.
 fn signature(nova: &mut Nova, ui: &mut Ui) {
-    let sig = nova.project().meter.signature_at(nova.shown_position());
-    let at_start = first_signature(nova.project()) == sig;
-    let out = NumField::new(s::SIGNATURE_NUMERATOR, sig.numerator as f64, 1.0, 99.0)
-        .default_value(4.0)
-        .chars(2)
-        .enabled(at_start)
-        .show(ui);
+    let (at, sig) = nova.project().meter.segment_at(nova.shown_position());
+    let out =
+        NumField::new(s::SIGNATURE_NUMERATOR, sig.numerator as f64, 1.0, 99.0).default_value(4.0).chars(2).show(ui);
     edit(nova, &out, s::UNDO_SIGNATURE, |p, v| {
         if let Some(n) = Signature::new(v as u8, sig.denominator) {
-            set_first_signature(p, n);
+            nova_core::edit::set_signature(p, at, n);
         }
     });
     ui.label(egui::RichText::new("/").font(theme::mono(theme::SIZE_LARGE)).color(Theme::current(ui.ctx()).text3));
-    let out = NumField::new(s::SIGNATURE_DENOMINATOR, sig.denominator as f64, 1.0, 16.0)
-        .default_value(4.0)
-        .chars(2)
-        .enabled(at_start)
-        .show(ui);
+    let out =
+        NumField::new(s::SIGNATURE_DENOMINATOR, sig.denominator as f64, 1.0, 16.0).default_value(4.0).chars(2).show(ui);
     edit(nova, &out, s::UNDO_SIGNATURE, |p, v| {
         if let Some(n) = Signature::new(sig.numerator, snap_denominator(sig.denominator, v as u8)) {
-            set_first_signature(p, n);
+            nova_core::edit::set_signature(p, at, n);
         }
     });
+}
+
+fn quantization(nova: &mut Nova, ui: &mut Ui) {
+    use nova_core::project::Quantization;
+    let now = nova.project().quantization;
+    let r = ui.add(
+        egui::Button::new(crate::nav::quantization_label(now))
+            .min_size(egui::vec2(12.0 * theme::GRID, theme::CONTROL_HEIGHT)),
+    );
+    egui::Popup::menu(&r).show(|ui| {
+        for q in Quantization::ALL {
+            let action = Action::GlobalQuantization(q);
+            let b = egui::Button::selectable(q == now, crate::nav::quantization_label(q))
+                .shortcut_text(nova.keymap.shortcut(action).unwrap_or_default());
+            if ui.add(b).clicked() {
+                nova.act(action, 0.0);
+                ui.close();
+            }
+        }
+    });
+    let _ = r.on_hover_text(s::QUANTIZATION);
 }
 
 /// A value typed or dragged into the denominator field, moved to a valid denominator in the
@@ -163,7 +166,7 @@ fn metronome(nova: &mut Nova, ui: &mut Ui) {
     if toggle(ui, m.on, icon::METRONOME, s::METRONOME, th.accent, &tip_text).clicked() {
         nova.act(Action::Metronome, 0.0);
     }
-    let sig = first_signature(nova.project());
+    let sig = nova.project().meter.signature_at(nova.shown_position());
     let r = icon_button(ui, icon::CARET_DOWN, s::METRONOME_OPTIONS, None, s::METRONOME_OPTIONS);
     egui::Popup::menu(&r).show(|ui| {
         ui.label(egui::RichText::new(s::DIVISION).color(th.text2));

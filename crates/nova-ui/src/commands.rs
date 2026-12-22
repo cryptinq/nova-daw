@@ -16,6 +16,9 @@ use crate::keymap::Action;
 use crate::strings as s;
 
 pub fn run(nova: &mut Nova, action: Action) {
+    if crate::nav::run(nova, action) {
+        return;
+    }
     let p = nova.project().clone();
     let span = nova.arrange.selection.span(&p);
     let px = nova.arrange.px_per_quarter;
@@ -204,6 +207,7 @@ pub fn run(nova: &mut Nova, action: Action) {
             }
         }
         Action::ZoomBack => nova.arrange.zoom_back(),
+        Action::ZoomIn | Action::ZoomOut => crate::nav::zoom_around_selection(nova, action == Action::ZoomIn),
         Action::FitWidth => {
             let end = p.content_end().max(Ticks::quarters(16));
             nova.arrange.zoom_to(TickRange { start: Ticks::ZERO, len: end });
