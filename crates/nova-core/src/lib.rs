@@ -7,6 +7,7 @@ pub mod clip_envelope;
 pub mod comp;
 pub mod drum_edit;
 pub mod edit;
+pub mod freeze;
 pub mod history;
 pub mod lead;
 pub mod midi;

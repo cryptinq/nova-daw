@@ -132,6 +132,13 @@ pub fn file_name(name: &str) -> String {
     name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect()
 }
 
+/// A WAV file that is not there yet, named after `stem` and a number.
+pub fn unused(dir: &Path, stem: &str) -> PathBuf {
+    let clean = file_name(stem);
+    let mut all = (1u64..).map(|n| dir.join(format!("{clean} {n}.wav")));
+    all.find(|p| !p.exists()).unwrap_or_else(|| dir.join(clean))
+}
+
 /// Writes 32-bit float WAV.
 pub fn write_wav(path: &Path, data: &AudioData) -> Result<(), String> {
     if let Some(dir) = path.parent() {

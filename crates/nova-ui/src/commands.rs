@@ -15,7 +15,8 @@ use crate::keymap::Action;
 use crate::strings as s;
 
 pub fn run(nova: &mut Nova, action: Action) {
-    if crate::takes::run(nova, action)
+    if crate::bounce::run(nova, action)
+        || crate::takes::run(nova, action)
         || crate::nav::run(nova, action)
         || crate::automation_lane::run(nova, action, None)
     {
@@ -429,17 +430,6 @@ pub fn recorded_dir(nova: &Nova) -> PathBuf {
     base.join("Samples").join("Recorded")
 }
 
-fn unique_path(dir: &Path, stem: &str) -> PathBuf {
-    let clean = nova_io::decode::file_name(stem);
-    for n in 1.. {
-        let p = dir.join(format!("{clean} {n}.wav"));
-        if !p.exists() {
-            return p;
-        }
-    }
-    unreachable!("an unused file name always exists")
-}
-
 fn asset_for(path: &Path, data: &AudioData) -> Asset {
     Asset {
         path: path.to_string_lossy().into_owned(),
@@ -575,7 +565,7 @@ fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: S
             })
             .collect();
         let new = AudioData { rate: src.rate, frames: b - a, channels };
-        let path = unique_path(&dir, &format!("{}{suffix}", c.clip.name));
+        let path = nova_io::decode::unused(&dir, &format!("{}{suffix}", c.clip.name));
         nova_io::decode::write_wav(&path, &new)?;
         let aid = edit::add_asset(&mut p, asset_for(&path, &new));
         edit::update_clips(&mut p, &[id], |clip, _| {
@@ -611,7 +601,7 @@ fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: S
 
 /// Writes sound made by Nova next to the project.
 pub fn write_processed(nova: &Nova, folder: &str, name: &str, data: &AudioData) -> Result<Asset, String> {
-    let path = unique_path(&processed_dir(nova, folder), name);
+    let path = nova_io::decode::unused(&processed_dir(nova, folder), name);
     nova_io::decode::write_wav(&path, data)?;
     Ok(asset_for(&path, data))
 }
@@ -681,7 +671,7 @@ fn consolidate(nova: &mut Nova) -> Result<(), String> {
         let sides =
             nova_engine::offline::render_clips(&heard, track.id, nova.media.library(), opts, range.start, frames);
         let data = AudioData { rate, frames, channels: sides.into() };
-        let path = unique_path(&dir, &name);
+        let path = nova_io::decode::unused(&dir, &name);
         nova_io::decode::write_wav(&path, &data)?;
         let aid = edit::add_asset(&mut p, asset_for(&path, &data));
         edit::clear(&mut p, tid, range);

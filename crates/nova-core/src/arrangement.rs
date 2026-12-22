@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::automation::{Envelope, ParamId};
 use crate::clip_envelope::ClipEnvelopes;
+use crate::freeze::{Freeze, Frozen};
 use crate::mixer::{Input, MidiRouting, Mixer, Monitor, Routing, Tap};
 use crate::native::{Native, Role};
 use crate::notes::Midi;
@@ -214,6 +215,8 @@ pub struct Track {
     /// Parameters moved by hand since: their automation waits to be enabled again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub suspended: BTreeSet<ParamId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Box<Freeze>>,
 }
 
 /// Clips beside those of the main lane. Its id is of the same kind as those of the tracks: what
@@ -277,6 +280,7 @@ impl Track {
             pre_send: false,
             automation: BTreeMap::new(),
             suspended: BTreeSet::new(),
+            frozen: None,
         }
     }
 }
@@ -345,6 +349,13 @@ pub struct Clip {
     pub pitch: Pitch,
     #[serde(default, skip_serializing_if = "ClipEnvelopes::is_default")]
     pub envelopes: ClipEnvelopes,
+    /// On a frozen track: what is played instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Frozen>,
+    /// Plays the output of a track: the frames where its sound begins and ends. It is not faded
+    /// there, nor where it goes on in its neighbour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered: Option<(i64, i64)>,
 }
 
 impl TrackKind {

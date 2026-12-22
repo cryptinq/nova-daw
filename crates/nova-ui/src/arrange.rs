@@ -952,6 +952,9 @@ fn draw_clip(
         return;
     }
     let band = Rect::from_min_max(pos2(cr.left(), title_rect.bottom()), cr.max);
+    if c.clip.frozen.is_some_and(|f| f.tail) {
+        return hatch(painter, band, theme::mix(body, wave, 0.4));
+    }
     if let Some(m) = c.clip.midi() {
         let off = theme::mix(body, wave, 0.4);
         painter.add(crate::midi_clip::notes_mesh(c, m, cr, band, band.intersect(painter.clip_rect()), wave, off));
@@ -984,6 +987,24 @@ fn draw_clip(
         }
     }
     draw_fades(nova, &pp, c, cr, band);
+}
+
+/// Crossed lines: what still sounds after a frozen clip.
+fn hatch(painter: &egui::Painter, r: Rect, color: Color32) {
+    const STEP: f32 = 2.0 * theme::GRID;
+    let seen = r.intersect(painter.clip_rect());
+    if !seen.is_positive() {
+        return;
+    }
+    let painter = painter.with_clip_rect(seen);
+    let (h, stroke) = (r.height(), Stroke::new(1.0, color));
+    let first = ((seen.left() - r.left() - h) / STEP).floor() as i64;
+    let last = ((seen.right() - r.left()) / STEP).ceil() as i64;
+    for k in first..=last {
+        let x = r.left() + k as f32 * STEP;
+        painter.line_segment([pos2(x, r.top()), pos2(x + h, r.bottom())], stroke);
+        painter.line_segment([pos2(x, r.bottom()), pos2(x + h, r.top())], stroke);
+    }
 }
 
 /// Straight part of a waveform on the screen.
@@ -1499,6 +1520,7 @@ fn clip_menu(nova: &mut Nova, resp: &egui::Response) {
             }
         }
         crate::takes::clip_items(nova, ui);
+        crate::bounce::clip_items(nova, ui);
         if let Some(id) = crate::slicing::target(nova)
             && ui.button(s::SLICE_TO_TRACK_MENU).clicked()
         {
@@ -1739,6 +1761,13 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
         TrackKind::Audio | TrackKind::Midi => 3.0,
         _ => 2.0,
     } + if t.lanes.is_empty() { 0.0 } else { 1.0 };
+    if t.frozen.is_some() {
+        let glyph = egui::RichText::new(egui_phosphor::regular::SNOWFLAKE).font(theme::icons(12.0)).color(th.accent);
+        let r = child.add(egui::Label::new(glyph).sense(Sense::hover()));
+        let name = s::of(s::FROZEN, &t.name);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, &name));
+        r.on_hover_text(s::TRACK_IS_FROZEN);
+    }
     let switches = switches * (theme::CONTROL_HEIGHT + theme::GRID + theme::GRID / 2.0);
     let width = (child.available_width() - switches).max(0.0);
     child.allocate_ui(vec2(width, FOLDED_HEIGHT), |ui| {
@@ -1929,6 +1958,7 @@ pub fn track_menu(nova: &mut Nova, resp: &egui::Response, t: &Track) {
             crate::takes::track_items(nova, ui, t);
         }
         ui.separator();
+        crate::bounce::track_items(nova, ui, t);
         insert_menu(nova, ui);
     });
 }

@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use nova_core::arrangement::{AssetId, EDGE_FADE_SECONDS, Placement, Track, TrackId};
+use nova_core::arrangement::{AssetId, Clip, EDGE_FADE_SECONDS, Fades, Placement, Track, TrackId};
 use nova_core::automation::{Envelope, ParamId};
 use nova_core::clip_envelope::{self, ClipParam, Written};
+use nova_core::freeze;
 use nova_core::native::instruments::SLICING;
 use nova_core::native::{Native, sampler};
 use nova_core::project::{ClickDivision, Project};
@@ -278,6 +279,11 @@ fn clip_event(
     let f = pl.clip.fades;
     // Across a crossfade, the clip plays on beyond its edge.
     let fade = |own: i64, joint: Option<(i64, i64)>| joint.map_or(own.max(edge), |(a, b)| a + b);
+    // The output of a track begins and ends as it did.
+    let whole = pl.clip.rendered;
+    let first = first.or(whole.filter(|w| w.0 == offset && f.fade_in == Ticks::ZERO).map(|_| (0, 0)));
+    let ends = |w: &(i64, i64)| (nova_core::edit::frame_at(project, pl, pl.end()) - w.1 as f64).abs() <= 1.0;
+    let last = last.or(whole.filter(ends).filter(|_| f.fade_out == Ticks::ZERO).map(|_| (0, 0)));
     let fade_in = fade(tempo.sample_at(pl.start + f.fade_in, rate) - start, first);
     let fade_out = fade(end - tempo.sample_at(pl.end() - f.fade_out, rate), last);
     let before = first.map_or(0, |j| j.0);
@@ -302,6 +308,14 @@ fn clip_event(
     })
 }
 
+/// Whether two neighbours are one sound that was cut.
+fn goes_on(p: &Project, l: &Placement, r: &Placement) -> bool {
+    let (l, r, end) = (&*l.clip, &*r.clip, nova_core::edit::frame_at(p, l, l.end()));
+    let whole = |c: &Clip| c.rendered.is_some() && c.gain_db == 0.0 && c.fades == Fades::default() && c.speed() == 1.0;
+    let one = l.audio().map(|a| a.0) == r.audio().map(|a| a.0);
+    one && whole(l) && whole(r) && r.audio().is_some_and(|(_, o)| (o as f64 - end).abs() <= 1.0)
+}
+
 /// Samples that two neighbours play before and after the edge they share: a crossfade. Their
 /// fades when both have one, half of `edge` each when none has. `None` when a file has nothing
 /// there.
@@ -310,6 +324,9 @@ fn crossfade(p: &Project, tempo: &TempoMap, rate: u32, l: &Placement, r: &Placem
         return None;
     }
     let (al, ar) = (l.clip.audio()?.0, r.clip.audio()?.0);
+    if goes_on(p, l, r) {
+        return Some((0, 0));
+    }
     let at = |t: Ticks| tempo.sample_at(t, rate);
     let (a, b, c) = (at(l.start), at(l.end()), at(r.end()));
     let (out, into) = (b - at(l.end() - l.clip.fades.fade_out), at(r.start + r.clip.fades.fade_in) - b);
@@ -379,7 +396,9 @@ impl Cache {
             (self.tempo, self.rate, self.edge_fades) = (tempo.clone(), rate, opts.edge_fades);
         }
         let curves = self.curves(t, tempo, rate);
-        let same = |a: &Placement, b: &Placement| (a.start, a.len) == (b.start, b.len) && Arc::ptr_eq(&a.clip, &b.clip);
+        let same = |a: &Placement, b: &Placement| {
+            (a.start, a.len) == (b.start, b.len) && (Arc::ptr_eq(&a.clip, &b.clip) || a.clip == b.clip)
+        };
         if let Some((clips, events)) = self.tracks.get(&t.id)
             && clips.len() == t.heard_clips().len()
             && clips.iter().zip(t.heard_clips()).all(|(a, b)| same(a, b))
@@ -490,6 +509,9 @@ impl RenderPlan {
         opts: RenderOptions,
         cache: &mut Cache,
     ) -> RenderPlan {
+        // Frozen tracks play their files.
+        let playing = freeze::playing(project);
+        let project = playing.as_ref().unwrap_or(project);
         let tempo = project.tempo.clone();
         let loop_samples = project.loop_on.then(|| {
             (tempo.sample_at(project.loop_brace.start, rate), tempo.sample_at(project.loop_brace.end(), rate))

@@ -43,7 +43,8 @@ fn text(by: By) -> &'static str {
 /// The one audio clip that is selected.
 pub fn target(nova: &Nova) -> Option<PlacementId> {
     let [id] = commands::clips_in_selection(nova)[..] else { return None };
-    edit::find_on_track(nova.project(), id)?.1.clip.audio().map(|_| id)
+    let clip = &edit::find_on_track(nova.project(), id)?.1.clip;
+    clip.audio().filter(|_| clip.frozen.is_none()).map(|_| id)
 }
 
 pub fn ask(nova: &mut Nova, clip: PlacementId) {

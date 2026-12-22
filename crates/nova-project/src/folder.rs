@@ -48,7 +48,8 @@ pub fn absolute(p: &mut Project, dir: &Path) {
 pub fn used(p: &Project) -> BTreeSet<AssetId> {
     let clips = p.tracks.iter().flat_map(|t| t.all_lanes()).flat_map(|l| l.1);
     let sampled = p.all_tracks().flat_map(|t| t.devices()).filter_map(|d| d.native()?.sample.as_ref());
-    clips.filter_map(|c| c.clip.audio()).map(|a| a.0).chain(sampled.map(|s| s.asset)).collect()
+    let frozen = p.tracks.iter().filter_map(|t| Some(t.frozen.as_ref()?.asset));
+    clips.filter_map(|c| c.clip.audio()).map(|a| a.0).chain(sampled.map(|s| s.asset)).chain(frozen).collect()
 }
 
 /// Files it plays that are not there.

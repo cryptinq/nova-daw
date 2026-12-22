@@ -3068,6 +3068,9 @@ fn a_project_has_its_folder_and_finds_its_files_again() {
     assert_eq!(nova_project::folder::missing(n.project()), []);
 
     n.act(nova_ui::keymap::Action::CollectAll, 0.0);
+    finish(&mut h);
+    // The picture has no path of this machine.
+    h.state_mut().view.message.clear();
     h.run_steps(2);
     assert_named(&h);
     results.add(h.try_snapshot("collect"));
@@ -3157,4 +3160,106 @@ fn a_template_starts_new_projects() {
     assert_eq!(n.project().tracks.len(), tracks);
     assert_eq!(n.places.all_templates().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tracks_freeze_and_bounce() {
+    use nova_core::arrangement::TrackKind;
+    use nova_core::edit;
+    use nova_core::native::{Model, Native};
+    use nova_core::project::TickRange;
+    use nova_ui::arrange::Selection;
+    let mut results = egui_kittest::SnapshotResults::new();
+    let dir = test_dir().join("frozen");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut h, _) = instrument_harness(Model::Synth);
+    let n = h.state_mut();
+    n.view.file = Some(dir.join("song.nova"));
+    n.clip_view.open = false;
+    n.device_view.open = true;
+    let (t, audio) = (n.project().tracks[0].id, n.project().tracks[1].id);
+    let window = |start: i64, len: i64| TickRange { start: Ticks::quarters(start), len: Ticks::quarters(len) };
+    n.history.edit("setup", |p| {
+        let r = nova_core::arrangement::DeviceKind::Native(Box::new(Native::new(Model::Reverb)));
+        edit::insert_device(p, t, 1, r).unwrap();
+        edit::clear(p, t, window(0, 100));
+        for at in [0, 6] {
+            let mut m = nova_core::notes::Midi::new(Ticks::quarters(2));
+            m.put([nova_core::notes::Note::new(60, Ticks::ZERO, Ticks::quarters(2), 100)]);
+            edit::place_midi(p, t, window(at, 2), m, "Chords".to_owned());
+        }
+    });
+    n.arrange.selection = Selection::Tracks(vec![t]);
+    n.view.focus = nova_ui::keymap::Context::Arrangement;
+    h.run_steps(3);
+    let before = h.state().project().tracks.clone();
+    let press = |h: &mut Harness<'static, Nova>, m: egui::Modifiers, k: egui::Key| {
+        h.key_press_modifiers(m, k);
+        h.step();
+        finish(h);
+    };
+    use egui::{Key, Modifiers};
+    let all = Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT;
+    press(&mut h, all, Key::F);
+    let p = h.state().project().clone();
+    assert!(p.tracks[0].frozen.is_some(), "{}", h.state().view.message);
+    // Each clip has its tail.
+    assert_eq!(p.tracks[0].clips.len(), 4);
+    assert_eq!(std::fs::read_dir(dir.join("Samples/Processed/Freeze")).unwrap().count(), 1);
+    h.run_steps(3);
+    results.add(h.try_snapshot("frozen"));
+    assert_named(&h);
+    // Its devices and notes do not change.
+    let device = p.tracks[0].chain[0].id;
+    h.state_mut().history.edit("no", |p| edit::delete_devices(p, &[device]));
+    assert_eq!(h.state().project().tracks[0].chain.len(), 2);
+    press(&mut h, all, Key::F);
+    assert_eq!(h.state().project().tracks, before);
+
+    // One clip on a new track; it is silent where it was.
+    let clip = h.state().project().tracks[0].clips[1].id;
+    h.state_mut().arrange.selection = Selection::Clips(vec![clip]);
+    press(&mut h, Modifiers::COMMAND, Key::B);
+    let p = h.state().project().clone();
+    assert_eq!(p.tracks.len(), before.len() + 1);
+    assert!(!edit::find(&p, clip).unwrap().1.clip.active);
+    assert_eq!(p.tracks[1].name, format!("{} (Bounce)", p.tracks[0].name));
+    assert_eq!(p.tracks[1].clips.len(), 1);
+    assert_eq!(p.tracks[1].clips[0].start, Ticks::quarters(6));
+    // Two beats of the time.
+    h.state_mut().arrange.selection = Selection::Range { range: window(1, 2), tracks: vec![t] };
+    press(&mut h, Modifiers::COMMAND, Key::B);
+    let p = h.state().project().clone();
+    assert_eq!(p.tracks[0].clips.iter().map(|c| c.clip.active).collect::<Vec<_>>(), [true, false, false]);
+    assert_eq!((p.tracks[1].clips[0].start, p.tracks[1].clips[0].len), (Ticks::quarters(1), Ticks::quarters(2)));
+    // The note that began before is heard.
+    let asset = p.tracks[1].clips[0].clip.audio().unwrap().0;
+    let first = &h.state().media.library().files[&asset].channels[0][..4_800];
+    assert!(first.iter().any(|v| v.abs() > 0.01));
+
+    // What was copied, as sound on the audio track.
+    h.state_mut().arrange.selection = Selection::Range { range: window(0, 1), tracks: vec![t] };
+    h.key_press_modifiers(Modifiers::COMMAND, Key::C);
+    h.step();
+    h.state_mut().arrange.selection = Selection::Range { range: window(20, 0), tracks: vec![audio] };
+    h.state_mut().view.insert = Ticks::quarters(20);
+    press(&mut h, Modifiers::COMMAND | Modifiers::ALT, Key::V);
+    let there = h.state().project().track(audio).unwrap().clips.last().unwrap().clone();
+    assert_eq!((there.start, there.clip.name.as_str()), (Ticks::quarters(20), "Chords (Bounce)"));
+    assert!(there.clip.audio().is_some() && there.len > Ticks::quarters(1));
+
+    // The whole track becomes audio, from its menu.
+    h.state_mut().arrange.selection = Selection::Tracks(vec![t]);
+    nova_ui::commands::run(h.state_mut(), nova_ui::keymap::Action::BounceInPlace);
+    finish(&mut h);
+    let p = h.state().project().clone();
+    let flat = p.track(t).unwrap();
+    assert!(flat.kind == TrackKind::Audio && flat.chain.is_empty() && flat.frozen.is_none());
+    // Out of sight: it blinks.
+    h.state_mut().view.insert = Ticks::quarters(400);
+    h.run_steps(3);
+    results.add(h.try_snapshot("bounced"));
+    h.state_mut().history.undo();
+    assert_eq!(h.state().project().track(t).unwrap().kind, TrackKind::Midi);
 }

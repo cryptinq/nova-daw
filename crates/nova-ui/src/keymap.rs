@@ -19,6 +19,10 @@ pub enum Action {
     // Arrangement.
     Split,
     Consolidate,
+    Freeze,
+    BounceInPlace,
+    BounceToNew,
+    PasteBounced,
     Duplicate,
     Reverse,
     Deactivate,
@@ -212,6 +216,7 @@ const CMD_ALT: Modifiers = Modifiers { alt: true, ..Modifiers::COMMAND };
 
 const NONE: Modifiers = Modifiers::NONE;
 const SHIFT: Modifiers = Modifiers::SHIFT;
+const CMD_ALT_SHIFT: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers::COMMAND };
 const CMD: Modifiers = Modifiers::COMMAND;
 const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 
@@ -367,6 +372,9 @@ pub fn default_table() -> Vec<Binding> {
         arr(Action::ClearEnvelope, CMD, Key::Backspace),
         arr(Action::Split, CMD, Key::E),
         arr(Action::Consolidate, CMD, Key::J),
+        arr(Action::Freeze, CMD_ALT_SHIFT, Key::F),
+        arr(Action::BounceToNew, CMD, Key::B),
+        arr(Action::PasteBounced, CMD_ALT, Key::V),
         arr(Action::Duplicate, CMD, Key::D),
         arr(Action::Reverse, NONE, Key::R),
         arr_digit(Action::Deactivate, NONE, Key::Num0),

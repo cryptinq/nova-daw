@@ -387,7 +387,8 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         ui.checkbox(&mut nova.view.solo_in_place, s::SOLO_IN_PLACE);
     });
     let fed = || nova.project().tracks.iter().any(|o| o.routing.output == Output::Track(t.id));
-    if t.kind == TrackKind::Midi || t.kind == TrackKind::Audio && (t.routing.input != Input::None || fed()) {
+    let takes = t.kind == TrackKind::Midi || t.kind == TrackKind::Audio && (t.routing.input != Input::None || fed());
+    if takes && t.frozen.is_none() {
         let name = s::of(s::ARM, &t.name);
         if widgets::toggle(ui, t.mixer.arm, icon::RECORD, &name, th.rec, s::ARM).clicked() {
             let more = ui.input(|i| i.modifiers.command);
@@ -406,8 +407,9 @@ pub fn solo(nova: &mut Nova, ids: &[TrackId], on: bool, more: bool) {
 
 pub fn arm(nova: &mut Nova, ids: &[TrackId], on: bool, more: bool) {
     let alone = nova.mixer.exclusive_arm && !more;
-    nova.history
-        .edit(s::ARM, |p| set_flag(p, ids, on, alone, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind.has_clips()));
+    nova.history.edit(s::ARM, |p| {
+        set_flag(p, ids, on, alone, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind.has_clips() && t.frozen.is_none())
+    });
     // An armed track is selected, to be edited after the take.
     if on && !ids.is_empty() {
         nova.arrange.selection = Selection::Tracks(ids.to_vec());
@@ -416,7 +418,7 @@ pub fn arm(nova: &mut Nova, ids: &[TrackId], on: bool, more: bool) {
 
 /// Arms one track, and no other.
 pub fn arm_only(p: &mut Project, id: TrackId) {
-    set_flag(p, &[id], true, true, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind.has_clips());
+    set_flag(p, &[id], true, true, |t| &mut t.mixer.arm, |t| t.mixer.arm, |t| t.kind.has_clips() && t.frozen.is_none());
 }
 
 fn set_flag(

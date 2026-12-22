@@ -11,6 +11,7 @@ use crate::arrangement::{
 };
 use crate::automation::{self, ParamId};
 use crate::clip_envelope::ClipParam;
+use crate::freeze;
 use crate::mixer::{Input, MAX_RETURNS, MidiSource, MidiTarget, Output, Tap, clean_references, try_edit};
 use crate::native::Role;
 use crate::notes::{Midi, Window};
@@ -79,6 +80,9 @@ pub fn trim_start(p: &Project, pl: &Placement, t: Ticks) -> Placement {
         w.start = start;
     }
     clip.envelopes.advance(by, t - pl.start);
+    if let Some(f) = &mut clip.frozen {
+        f.at = f.at + (t - pl.start);
+    }
     let len = pl.end() - t;
     clip.fades = clamp_fades(clip.fades, len);
     Placement { id: pl.id, start: t, len, clip: Arc::new(clip) }
@@ -140,9 +144,9 @@ pub fn clear(p: &mut Project, track: TrackId, range: TickRange) {
 /// Puts a clip on a lane, replacing what it covers. Returns its id. A track only
 /// holds clips of its kind.
 pub fn place(p: &mut Project, track: TrackId, mut pl: Placement) -> PlacementId {
-    if pl.len <= Ticks::ZERO || !p.lane(track).is_some_and(|(t, _)| t.kind.holds(&pl.clip)) {
-        return pl.id;
-    }
+    let id = pl.id;
+    let Some(settled) = freeze::settle(p, track, pl).filter(|c| c.len > Ticks::ZERO) else { return id };
+    pl = settled;
     clear(p, track, TickRange { start: pl.start, len: pl.len });
     if pl.id.0 == 0 {
         pl.id = PlacementId(p.alloc_id());
@@ -339,8 +343,21 @@ pub fn rack_of(p: &Project, chain: DeviceId) -> Option<&Arc<Device>> {
     p.all_tracks().find_map(|t| t.devices().iter().find(holds).copied())
 }
 
-/// Whether a device can sit somewhere. Instruments and MIDI effects need notes.
+/// Whether a device, or a chain, is on a frozen track: it does not change.
+pub fn frozen(p: &Project, id: DeviceId) -> bool {
+    track_of(p, id).and_then(|t| p.track(t)).is_some_and(|t| t.frozen.is_some())
+}
+
+/// Whether a device can sit somewhere. Instruments and MIDI effects need notes. The devices of
+/// a frozen track do not change.
 pub fn accepts(p: &Project, home: Home, role: Role) -> bool {
+    let locked = match home {
+        Home::Track(t) => p.track(t).is_some_and(|t| t.frozen.is_some()),
+        Home::Chain(c) => frozen(p, c),
+    };
+    if locked {
+        return false;
+    }
     match home {
         Home::Track(t) => p.track(t).is_some_and(|t| t.kind == TrackKind::Midi || role == Role::Audio),
         Home::Chain(c) => rack_of(p, c).and_then(|d| d.rack()).is_some_and(|r| {
@@ -413,7 +430,10 @@ pub fn place_devices(
     let home = home.into();
     let found = whole_devices(p, ids);
     let itself = |d: &Arc<Device>| matches!(home, Home::Chain(c) if d.rack().is_some_and(|r| r.holds(c)));
-    if found.is_empty() || found.iter().any(|d| !accepts(p, home, d.kind.role()) || itself(d) && !copy) {
+    if found.is_empty()
+        || !copy && found.iter().any(|d| frozen(p, d.id))
+        || found.iter().any(|d| !accepts(p, home, d.kind.role()) || itself(d) && !copy)
+    {
         return Vec::new();
     }
     let Some(to) = devices_at(p, home) else { return Vec::new() };
@@ -476,7 +496,8 @@ pub fn paste_devices(p: &mut Project, devices: &[Arc<Device>], home: impl Into<H
 }
 
 pub fn delete_devices(p: &mut Project, ids: &[DeviceId]) {
-    remove(p, ids);
+    let ids: Vec<DeviceId> = ids.iter().filter(|id| !frozen(p, **id)).copied().collect();
+    remove(p, &ids);
     follow_devices(p);
 }
 
@@ -650,6 +671,8 @@ pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: T
         warp: None,
         pitch: Default::default(),
         envelopes: Default::default(),
+        frozen: None,
+        rendered: None,
     };
     Some(Placement { id: PlacementId(0), start, len: end - start, clip: Arc::new(clip) })
 }
@@ -742,6 +765,8 @@ pub struct Clipboard {
     pub signatures: Vec<(Ticks, Signature)>,
     /// Automation of each lane.
     pub automation: Vec<automation::Lanes>,
+    /// The lanes it was taken from.
+    pub from: Vec<TrackId>,
 }
 
 pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
@@ -766,22 +791,27 @@ pub fn copy(p: &Project, tracks: &[TrackId], range: TickRange) -> Clipboard {
     }
     let follows = |id: &TrackId| p.track(*id).filter(|_| !p.lock_envelopes).map(|t| automation::copy(t, range));
     let automation = tracks.iter().map(|id| follows(id).unwrap_or_default()).collect();
-    Clipboard { len: range.len, lanes, signatures: Vec::new(), automation }
+    Clipboard { len: range.len, lanes, signatures: Vec::new(), automation, from: tracks.to_vec() }
+}
+
+/// A lane and those below it: the take lanes of its track when it is one, else tracks.
+pub fn from_lane(p: &Project, first: TrackId) -> Vec<TrackId> {
+    let below = |ids: Vec<TrackId>| ids.into_iter().skip_while(|t| *t != first).collect::<Vec<_>>();
+    match p.lane(first) {
+        Some((t, _)) if t.id != first => below(t.lanes.iter().map(|l| l.id).collect()),
+        _ => below(p.tracks.iter().map(|t| t.id).collect()),
+    }
 }
 
 /// Pastes at `at`, the first lane on `first_track` and the next ones below it: the take lanes of
 /// its track when it is one, else tracks. Returns the lanes written to.
 pub fn paste(p: &mut Project, clip: &Clipboard, first_track: TrackId, at: Ticks) -> Vec<TrackId> {
-    let below = |ids: Vec<TrackId>| ids.into_iter().skip_while(|t| *t != first_track).collect::<Vec<_>>();
-    let to = match p.lane(first_track) {
-        Some((t, _)) if t.id != first_track => below(t.lanes.iter().map(|l| l.id).collect()),
-        _ => below(p.tracks.iter().map(|t| t.id).collect()),
-    };
+    let to = from_lane(p, first_track);
     let mut written = Vec::new();
     for (i, lane) in clip.lanes.iter().enumerate() {
-        let Some((&tid, (t, _))) = to.get(i).and_then(|t| Some((t, p.lane(*t)?))) else { break };
+        let Some(&tid) = to.get(i).filter(|t| p.lane(**t).is_some()) else { break };
         // Audio does not go on a MIDI track, nor notes on an audio track.
-        if lane.iter().any(|c| !t.kind.holds(&c.clip)) {
+        if lane.iter().any(|c| !freeze::takes(p, tid, c)) {
             continue;
         }
         clear(p, tid, TickRange { start: at, len: clip.len });
@@ -805,7 +835,13 @@ pub fn duplicate(p: &mut Project, tracks: &[TrackId], range: TickRange) -> TickR
     let c = copy(p, tracks, range);
     for (i, &tid) in tracks.iter().enumerate() {
         let automation = vec![c.automation[i].clone()];
-        let lane = Clipboard { len: c.len, lanes: vec![c.lanes[i].clone()], signatures: Vec::new(), automation };
+        let lane = Clipboard {
+            len: c.len,
+            lanes: vec![c.lanes[i].clone()],
+            signatures: Vec::new(),
+            automation,
+            from: vec![tid],
+        };
         paste(p, &lane, tid, range.end());
     }
     TickRange { start: range.end(), len: range.len }
@@ -887,7 +923,7 @@ pub fn move_clips_among(
     let dtrack = dtrack.clamp(-(lo as isize), n - 1 - hi as isize);
     // A clip aimed at a group, or at a track of another kind, stays on its track.
     let to = |i: usize| rows.get((i as isize + dtrack) as usize).copied().unwrap_or(TrackId(0));
-    let fits = |i: usize, c: &Placement| p.lane(to(i)).is_some_and(|(t, _)| t.kind.holds(&c.clip));
+    let fits = |i: usize, c: &Placement| freeze::takes(p, to(i), c);
     let dtrack = if moving.iter().all(|(i, c)| fits(*i, c)) { dtrack } else { 0 };
     let to = |i: usize| rows.get((i as isize + dtrack) as usize).copied().unwrap_or(TrackId(0));
     // Automation goes with the clips of main lanes: all is taken before anything is written.
@@ -943,6 +979,8 @@ pub fn resize(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: 
     let c = c.clone();
     // A clip already shorter than the minimum is not stretched, maybe past its file.
     let min_len = min_len.min(c.len);
+    // A frozen clip does not reach beyond what was played.
+    let to = c.clip.frozen.map_or(to, |f| to.clamp(c.start - (f.at - f.from), c.start + (f.to - f.at)));
     let Some((asset, offset)) = c.clip.audio() else {
         let new = match edge {
             Edge::Start => trim_start(p, &c, to.max(Ticks::ZERO).min(c.end() - min_len)),
@@ -1324,7 +1362,7 @@ pub fn set_loop_start(p: &mut Project, id: PlacementId, at: Ticks) {
 /// Moves one edge of a MIDI or warped clip and stretches its content to fit. Does nothing on
 /// an unwarped clip.
 pub fn stretch(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: Ticks) {
-    let Some((tid, c)) = find(p, id) else { return };
+    let Some((tid, c)) = find(p, id).filter(|(_, c)| c.clip.frozen.is_none()) else { return };
     if let Some(m) = c.clip.midi() {
         let (start, end) = match edge {
             Edge::Start => (to.max(Ticks::ZERO).min(c.end() - min_len.min(c.len)), c.end()),
@@ -1413,7 +1451,7 @@ pub fn replace_asset(p: &mut Project, id: PlacementId, new: AssetId) {
 
 /// Slides the audio inside a clip (`Ctrl+Shift+drag`), within the file.
 pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
-    let Some((tid, c)) = find(p, id) else { return };
+    let Some((tid, c)) = find(p, id).filter(|(_, c)| c.clip.frozen.is_none()) else { return };
     let Some((asset, offset)) = c.clip.audio() else { return };
     let Some(a) = p.assets.get(&asset) else { return };
     if let Some(w) = c.clip.warp.as_ref().filter(|w| w.looped) {
@@ -1450,6 +1488,7 @@ pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
 }
 
 /// Applies `f` to the clips with these ids.
+/// Of a clip that is frozen, only the name, the colour and the activator change.
 pub fn update_clips(p: &mut Project, ids: &[PlacementId], mut f: impl FnMut(&mut Clip, Ticks)) {
     for t in p.tracks.iter_mut() {
         if !t.all_lanes().flat_map(|l| l.1).any(|c| ids.contains(&c.id)) {
@@ -1457,6 +1496,13 @@ pub fn update_clips(p: &mut Project, ids: &[PlacementId], mut f: impl FnMut(&mut
         }
         for c in Arc::make_mut(t).all_lanes_mut().flat_map(|l| l.1).filter(|c| ids.contains(&c.id)) {
             let len = c.len;
+            if c.clip.frozen.is_some() {
+                let mut new = (*c.clip).clone();
+                f(&mut new, len);
+                let clip = Arc::make_mut(&mut c.clip);
+                (clip.name, clip.color, clip.active) = (new.name, new.color, new.active);
+                continue;
+            }
             f(Arc::make_mut(&mut c.clip), len);
         }
     }

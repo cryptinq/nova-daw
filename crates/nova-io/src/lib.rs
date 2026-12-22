@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+pub mod bounce;
 pub mod decode;
 pub mod duplex;
 pub mod encode;

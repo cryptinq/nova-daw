@@ -229,6 +229,15 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         return;
     };
 
+    if first.clip.frozen.is_some() {
+        if nova.view.focus == Context::Clip {
+            nova.view.focus = Context::Arrangement;
+        }
+        let text = theme::body(theme::SIZE_BODY);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, s::TRACK_IS_FROZEN, text, th.text3);
+        return;
+    }
+
     let inner = rect.shrink2(vec2(theme::GRID * 2.0, theme::GRID * 2.0));
     let panel = Rect::from_min_size(inner.min, vec2(PANEL_WIDTH, inner.height()));
     let column = |ui: &mut Ui, r: Rect| {

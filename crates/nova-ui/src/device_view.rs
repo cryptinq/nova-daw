@@ -597,6 +597,14 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     nova.device_view.lists.clear();
     nova.device_view.pads.clear();
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+    if t.frozen.is_some() {
+        // They are shown, and rest.
+        child.disable();
+        if nova.view.focus == Context::Device {
+            nova.view.focus = Context::Arrangement;
+        }
+        ui.interact(rect, ui.scope_id().with("frozen"), Sense::hover()).on_hover_text(s::TRACK_IS_FROZEN);
+    }
     egui::ScrollArea::horizontal().id_salt(("devices", track)).auto_shrink(false).show(&mut child, |ui| {
         let spot = Spot::In(Home::Track(track), usize::MAX);
         row_ui(nova, ui, h, &project, (spot, "", &t.chain), color);

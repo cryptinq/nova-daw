@@ -1301,3 +1301,22 @@ pub fn files_of(n: usize, bytes: u64) -> String {
 pub fn window_title(name: Option<&str>, changed: bool) -> String {
     format!("{}{} - {APP_NAME}", name.unwrap_or(UNTITLED), if changed { "*" } else { "" })
 }
+
+pub const FREEZE_TRACK: &str = "Freeze Track";
+pub const UNFREEZE_TRACK: &str = "Unfreeze Track";
+pub const BOUNCE_IN_PLACE: &str = "Bounce Track in Place";
+pub const BOUNCE_GROUP_IN_PLACE: &str = "Bounce Group in Place";
+pub const BOUNCE_TO_NEW: &str = "Bounce to New Track";
+pub const PASTE_BOUNCED: &str = "Paste Bounced Audio";
+pub const FREEZING: &str = "Freezing";
+pub const BOUNCING: &str = "Bouncing";
+pub const FROZEN: &str = "Frozen";
+pub const TRACK_IS_FROZEN: &str = "This track is frozen. Unfreeze it to edit its clips and devices.";
+pub const NOTHING_TO_FREEZE: &str = "Only tracks with clips can be frozen.";
+pub const NOTHING_TO_BOUNCE: &str = "There is nothing to bounce here.";
+pub const NOTHING_COPIED: &str = "Copy clips first: their tracks must still be there.";
+pub const TRACK_IS_TIED: &str = "Other tracks take their signal or notes from inside this track, or play it.";
+
+pub fn bounced(name: &str) -> String {
+    format!("{name} (Bounce)").trim_start().to_owned()
+}
