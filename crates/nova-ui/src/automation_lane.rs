@@ -1066,6 +1066,7 @@ fn on_selection(nova: &mut Nova, action: Action) -> bool {
             let of = |of: &Of| (*of, started(nova, *of).slice(range));
             nova.automation.copied = Some(Copied { len: range.len, lanes: lanes.iter().map(of).collect() });
             nova.arrange.clipboard = None;
+            nova.arrange.copied_tracks.clear();
             if action == Action::Cut {
                 edit(nova, s::UNDO_CUT, &|e| e.clear(range));
             }

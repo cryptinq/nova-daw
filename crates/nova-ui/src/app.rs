@@ -150,6 +150,10 @@ pub struct ViewState {
     pub bits: Bits,
     /// "Driver Error Compensation", in milliseconds.
     pub driver_error: f32,
+    /// The Info View is shown.
+    pub info: bool,
+    pub palette: Option<crate::palette::Palette>,
+    pub shortcuts: crate::palette::Shortcuts,
     /// How the window looks (settings).
     pub display: crate::prefs::Display,
     /// Area that receives the keyboard: the last one clicked.
@@ -180,6 +184,9 @@ impl Default for ViewState {
             bits: Bits::default(),
             driver_error: 0.0,
             display: Default::default(),
+            info: false,
+            palette: None,
+            shortcuts: Default::default(),
             focus: crate::keymap::Context::Arrangement,
         }
     }
@@ -421,6 +428,14 @@ impl Nova {
                 }
             }
             Action::BrowserBack | Action::BrowserForward => self.browser.step(action == Action::BrowserBack),
+            Action::InfoView => self.view.info = !self.view.info,
+            Action::CommandPalette => self.view.palette = Some(Default::default()),
+            Action::FullClipView => {
+                let v = &mut self.clip_view;
+                v.full = !(v.full && v.open);
+                v.open = true;
+                self.view.focus = Context::Clip;
+            }
             Action::ToggleClipView => {
                 self.clip_view.open = !self.clip_view.open;
                 self.view.focus = Context::Arrangement;
@@ -466,6 +481,33 @@ impl Nova {
         self.arrange.lanes_height()
     }
 
+    /// The Device View and, above it, the Clip View.
+    fn details(&mut self, ui: &mut Ui) {
+        let th = Theme::current(ui.ctx());
+        let full = self.clip_view.open && self.clip_view.full;
+        if self.device_view.open && !full {
+            egui::Panel::bottom("device-view")
+                .exact_size(self.device_view.height)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(th.panel))
+                .show(ui, |ui| crate::device_view::show(self, ui));
+        }
+        if self.clip_view.open && !full {
+            egui::Panel::bottom("clip-view")
+                .exact_size(self.clip_view.height)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(th.panel))
+                .show(ui, |ui| crate::clip_view::show(self, ui));
+        }
+    }
+
+    pub fn full_screen(&self, ctx: &egui::Context) {
+        let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+    }
+
     /// Draws the whole window.
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -479,12 +521,17 @@ impl Nova {
         }
         crate::prefs::dress(self, &ctx);
         let now = ctx.input(|i| i.time);
+        crate::keymap::clipboard(&ctx);
+        crate::palette::capture(self, &ctx);
         crate::live::keyboard(self, &ctx);
-        let actions = if self.work.is_none() { self.keymap.triggered(&ctx, self.view.focus) } else { Vec::new() };
+        let actions = if self.work.is_none() && self.view.palette.is_none() {
+            self.keymap.triggered(&ctx, self.view.focus)
+        } else {
+            Vec::new()
+        };
         for a in actions {
             if a == Action::FullScreen {
-                let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+                self.full_screen(&ctx);
             } else {
                 self.act(a, now);
             }
@@ -523,23 +570,29 @@ impl Nova {
                 .frame(egui::Frame::NONE.fill(th.panel))
                 .show(ui, |ui| crate::browser_view::show(self, ui));
         }
-        if self.device_view.open {
-            egui::Panel::bottom("device-view")
-                .exact_size(self.device_view.height)
+        let full = self.clip_view.open && self.clip_view.full;
+        if self.view.info && !full {
+            let open = |on: bool, h: f32| if on { h } else { 0.0 };
+            let (device, clip) = (&self.device_view, &self.clip_view);
+            let height = open(device.open, device.height) + open(clip.open, clip.height);
+            egui::Panel::bottom("detail")
+                .exact_size(height.max(crate::info::MIN_HEIGHT))
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::NONE.fill(th.panel))
-                .show(ui, |ui| crate::device_view::show(self, ui));
+                .show(ui, |ui| {
+                    egui::Panel::left("info")
+                        .exact_size(crate::info::WIDTH)
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE.fill(th.panel))
+                        .show(ui, crate::info::show);
+                    self.details(ui);
+                });
+        } else {
+            self.details(ui);
         }
-        if self.clip_view.open {
-            egui::Panel::bottom("clip-view")
-                .exact_size(self.clip_view.height)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(th.panel))
-                .show(ui, |ui| crate::clip_view::show(self, ui));
-        }
-        if self.mixer.open {
+        if self.mixer.open && !full {
             egui::Panel::bottom("mixer")
                 .exact_size(self.mixer.height)
                 .resizable(false)
@@ -554,19 +607,27 @@ impl Nova {
                     crate::mixer_view::show(self, ui);
                 });
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(th.window)).show(ui, |ui| {
-            let rect = ui.max_rect();
-            if crate::widgets::pressed_in(ui, rect) {
-                self.view.focus = Context::Arrangement;
-            }
-            crate::arrange::show(self, ui, rect);
-        });
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(if full { th.panel } else { th.window })).show(
+            ui,
+            |ui| {
+                let rect = ui.max_rect();
+                if full {
+                    self.arrange.hidden();
+                    return crate::clip_view::show(self, ui);
+                }
+                if crate::widgets::pressed_in(ui, rect) {
+                    self.view.focus = Context::Arrangement;
+                }
+                crate::arrange::show(self, ui, rect);
+            },
+        );
         crate::browser::drop(self, ui);
         crate::browser_view::ghost(self, ui);
         crate::browser_view::window(self, &ctx);
         if self.view.settings_open {
             settings::window(self, &ctx);
         }
+        crate::palette::window(self, &ctx);
         crate::slicing::window(self, &ctx);
         crate::export::window(self, &ctx);
         crate::collect::window(self, &ctx);
@@ -611,6 +672,7 @@ impl Nova {
                     (Action::ToggleClipView, self.clip_view.open, strings::CLIP_VIEW, strings::CLIP_VIEW_TIP),
                     (Action::ToggleMixer, self.mixer.open, strings::MIXER, strings::MIXER_TIP),
                     (Action::ToggleBrowser, self.browser.open, strings::BROWSER, strings::BROWSER_TIP),
+                    (Action::InfoView, self.view.info, strings::INFO_VIEW, strings::INFO_VIEW_TIP),
                 ] {
                     let tip = match self.keymap.shortcut(action) {
                         Some(k) => format!("{tip} ({k})"),

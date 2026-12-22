@@ -32,6 +32,8 @@ const MAX_PX_PER_FRAME: f64 = 8.0;
 #[derive(Debug, Clone)]
 pub struct ClipViewState {
     pub open: bool,
+    /// In place of the arrangement.
+    pub full: bool,
     pub height: f32,
     /// Units per point: file frames, or ticks of a warped clip (see `sample_editor::Axis`).
     per_px: f64,
@@ -60,6 +62,7 @@ impl Default for ClipViewState {
     fn default() -> Self {
         ClipViewState {
             open: false,
+            full: false,
             height: DEFAULT_HEIGHT,
             per_px: 100.0,
             scroll: 0.0,
@@ -212,11 +215,14 @@ pub fn resize_edge(ui: &mut Ui, rect: Rect, height: &mut f32, (min, max): (f32, 
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
+    crate::info::area(ui, rect, s::INFO_CLIP);
     if crate::widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Clip;
     }
     ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));
-    resize_edge(ui, rect, &mut nova.clip_view.height, (MIN_HEIGHT, MAX_HEIGHT));
+    if !nova.clip_view.full {
+        resize_edge(ui, rect, &mut nova.clip_view.height, (MIN_HEIGHT, MAX_HEIGHT));
+    }
 
     let p = nova.project().clone();
     let ids = commands::clips_in_selection(nova);

@@ -607,6 +607,7 @@ fn read_meters(nova: &mut Nova, track: TrackId, dt: f32) {
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
+    crate::info::area(ui, rect, s::INFO_DEVICES);
     if crate::widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Device;
     }

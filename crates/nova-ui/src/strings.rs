@@ -1432,3 +1432,229 @@ pub fn plugin_tag(category: &str) -> String {
 pub fn called(what: &str, name: &str) -> String {
     format!("{what} {name}")
 }
+
+/// Names of the actions, for the command palette and the shortcuts.
+pub fn action(a: crate::keymap::Action) -> String {
+    use crate::keymap::Action as A;
+    match a {
+        A::CommandPalette => "Command Palette".to_owned(),
+        A::FullClipView => "Full-Size Clip View".to_owned(),
+        A::InfoView => "Show / Hide Info View".to_owned(),
+        A::PlayStop => "Play / Stop".to_owned(),
+        A::Continue => "Continue from Stop Point".to_owned(),
+        A::BackToStart => "Go to Start".to_owned(),
+        A::Metronome => "Metronome".to_owned(),
+        A::Undo => "Undo".to_owned(),
+        A::Redo => "Redo".to_owned(),
+        A::Settings => "Settings...".to_owned(),
+        A::FullScreen => "Full Screen".to_owned(),
+        A::ScaleUp => "Zoom In Window".to_owned(),
+        A::ScaleDown => "Zoom Out Window".to_owned(),
+        A::Split => "Split".to_owned(),
+        A::Consolidate => "Consolidate / Join".to_owned(),
+        A::Freeze => "Freeze / Unfreeze Tracks".to_owned(),
+        A::BounceInPlace => "Bounce Track in Place".to_owned(),
+        A::BounceToNew => "Bounce to New Track".to_owned(),
+        A::PasteBounced => "Paste Bounced Audio".to_owned(),
+        A::Duplicate => "Duplicate".to_owned(),
+        A::Reverse => "Reverse".to_owned(),
+        A::Deactivate => "Activate / Deactivate".to_owned(),
+        A::Crop => "Crop".to_owned(),
+        A::Fade => "Create Fade / Crossfade".to_owned(),
+        A::Delete => "Delete".to_owned(),
+        A::Copy => "Copy".to_owned(),
+        A::Cut => "Cut".to_owned(),
+        A::Paste => "Paste".to_owned(),
+        A::SelectAll => "Select All".to_owned(),
+        A::CutTime => "Cut Time".to_owned(),
+        A::CopyTime => "Copy Time".to_owned(),
+        A::PasteTime => "Paste Time".to_owned(),
+        A::DuplicateTime => "Duplicate Time".to_owned(),
+        A::DeleteTime => "Delete Time".to_owned(),
+        A::InsertSilence => "Insert Silence".to_owned(),
+        A::LoopSelection => "Loop Selection".to_owned(),
+        A::NewAudioTrack => "Insert Audio Track".to_owned(),
+        A::NewMidiTrack => "Insert MIDI Track".to_owned(),
+        A::NewMidiClip => "Insert MIDI Clip".to_owned(),
+        A::NewReturn => "Insert Return Track".to_owned(),
+        A::GroupTracks => "Group".to_owned(),
+        A::UngroupTracks => "Ungroup".to_owned(),
+        A::Solo => "Solo".to_owned(),
+        A::Arm => "Arm".to_owned(),
+        A::ToggleBrowser => "Show / Hide Browser".to_owned(),
+        A::FocusBrowser => "Go to Browser".to_owned(),
+        A::SearchBrowser => "Search in Browser".to_owned(),
+        A::BrowserBack => "Browser: Back".to_owned(),
+        A::BrowserForward => "Browser: Forward".to_owned(),
+        A::BrowserLoad => "Load Selected Item".to_owned(),
+        A::BrowserListen => "Preview Selected Item".to_owned(),
+        A::BrowserEscape => "Leave Search or Hot-Swap".to_owned(),
+        A::HotSwap => "Hot-Swap".to_owned(),
+        A::ToggleDeviceView => "Show / Hide Device View".to_owned(),
+        A::SwapDetail => "Switch between Clip and Device View".to_owned(),
+        A::TogglePad => "Drum Rack / Last Pad".to_owned(),
+        A::PadsUp => "Pads Up".to_owned(),
+        A::PadsDown => "Pads Down".to_owned(),
+        A::PadRowUp => "Pads Up by One Row".to_owned(),
+        A::PadRowDown => "Pads Down by One Row".to_owned(),
+        A::PluginWindows => "Show / Hide Plug-in Windows".to_owned(),
+        A::ComputerKeyboard => "Computer MIDI Keyboard".to_owned(),
+        A::Record => "Arrangement Record".to_owned(),
+        A::RecordOther => "Record without Starting Playback".to_owned(),
+        A::CaptureMidi => "Capture MIDI".to_owned(),
+        A::ToggleMixer => "Show / Hide Mixer".to_owned(),
+        A::MixerIo => "Mixer: Show / Hide I/O".to_owned(),
+        A::MixerSends => "Mixer: Show / Hide Sends".to_owned(),
+        A::MixerReturns => "Mixer: Show / Hide Returns".to_owned(),
+        A::Rename => "Rename".to_owned(),
+        A::ZoomToSelection => "Zoom To Selection".to_owned(),
+        A::ZoomBack => "Zoom Back".to_owned(),
+        A::FitHeight => "Optimize Height".to_owned(),
+        A::FitWidth => "Optimize Width".to_owned(),
+        A::Unfold => "Unfold / Fold Track".to_owned(),
+        A::UnfoldAll => "Unfold / Fold All Tracks".to_owned(),
+        A::TrackTaller => "Taller Tracks".to_owned(),
+        A::TrackShorter => "Shorter Tracks".to_owned(),
+        A::GridNarrower => "Narrow Grid".to_owned(),
+        A::GridWider => "Widen Grid".to_owned(),
+        A::GridTriplet => "Triplet Grid".to_owned(),
+        A::GridSnap => "Snap to Grid".to_owned(),
+        A::GridFixed => "Fixed / Zoom-Adaptive Grid".to_owned(),
+        A::Left => "Move Left".to_owned(),
+        A::Right => "Move Right".to_owned(),
+        A::ExtendLeft => "Extend Left".to_owned(),
+        A::ExtendRight => "Extend Right".to_owned(),
+        A::Up => "Move Up".to_owned(),
+        A::Down => "Move Down".to_owned(),
+        A::ExtendUp => "Extend Up".to_owned(),
+        A::ExtendDown => "Extend Down".to_owned(),
+        A::NextEdge => "Go to Next Edge or Note".to_owned(),
+        A::PrevEdge => "Go to Previous Edge or Note".to_owned(),
+        A::ToggleClipView => "Show / Hide Clip View".to_owned(),
+        A::AutomationMode => "Automation Mode".to_owned(),
+        A::ClearEnvelope => "Clear Envelope".to_owned(),
+        A::ShowFades => "Show Fades while Held".to_owned(),
+        A::DrawMode => "Draw Mode".to_owned(),
+        A::FoldNotes => "Fold to Notes".to_owned(),
+        A::FoldScale => "Fold to Scale".to_owned(),
+        A::HighlightScale => "Highlight Scale".to_owned(),
+        A::FocusMode => "Focus Mode".to_owned(),
+        A::Quantize => "Quantize".to_owned(),
+        A::QuantizeSettings => "Quantize Settings".to_owned(),
+        A::InsertTransient => "Insert Transient".to_owned(),
+        A::DeleteTransient => "Delete Transient".to_owned(),
+        A::ShowTakeLanes => "Show / Hide Take Lanes".to_owned(),
+        A::InsertTakeLane => "Insert Take Lane".to_owned(),
+        A::AuditionTake => "Audition Take Lane".to_owned(),
+        A::CopyToMain => "Copy Take to Main Lane".to_owned(),
+        A::CutNotes => "Cut Notes while Held".to_owned(),
+        A::FitNotes => "Fit Notes to Time Range".to_owned(),
+        A::InvertSelection => "Invert Selection".to_owned(),
+        A::Deselect => "Deselect".to_owned(),
+        A::SwapSelection => "Switch between Time and Note Selection".to_owned(),
+        A::NudgeLeft => "Nudge Left off the Grid".to_owned(),
+        A::NudgeRight => "Nudge Right off the Grid".to_owned(),
+        A::LengthenFree => "Lengthen off the Grid".to_owned(),
+        A::ShortenFree => "Shorten off the Grid".to_owned(),
+        A::NoteAbove => "Go to Note Above".to_owned(),
+        A::NoteBelow => "Go to Note Below".to_owned(),
+        A::OctaveUp => "Scroll Octave Up".to_owned(),
+        A::OctaveDown => "Scroll Octave Down".to_owned(),
+        A::DoubleLength => "Double Loop Length / Previous Take".to_owned(),
+        A::HalveLength => "Halve Loop Length / Next Take".to_owned(),
+        A::ZoomIn => "Zoom In Time Ruler".to_owned(),
+        A::ZoomOut => "Zoom Out Time Ruler".to_owned(),
+        A::Follow => "Follow Playback".to_owned(),
+        A::New => "New Project".to_owned(),
+        A::Open => "Open Project...".to_owned(),
+        A::Save => "Save Project".to_owned(),
+        A::SaveAs => "Save Project As...".to_owned(),
+        A::Export => "Export Audio...".to_owned(),
+        A::SaveCopy => "Save a Copy...".to_owned(),
+        A::CollectAll => "Collect All and Save...".to_owned(),
+        A::SaveDefault => "Save as Default Project".to_owned(),
+        A::SaveTemplate => "Save as Template...".to_owned(),
+        A::ItemColor(0) => "Remove Collection Colors".to_owned(),
+        A::ItemColor(k) => format!("Assign to Collection {k}"),
+        A::GlobalQuantization(q) => format!("Global Quantization: {}", crate::nav::quantization_label(q)),
+    }
+}
+
+pub fn context(c: crate::keymap::Context) -> &'static str {
+    use crate::keymap::Context as C;
+    match c {
+        C::Global => "Everywhere",
+        C::Arrangement => "Arrangement",
+        C::Clip => CLIP_VIEW,
+        C::Device => DEVICE_VIEW,
+        C::Browser => BROWSER,
+    }
+}
+
+pub const TAB_SHORTCUTS: &str = "Shortcuts";
+pub const PALETTE: &str = "Command Palette";
+pub const PALETTE_HINT: &str = "Type a command";
+pub const NO_COMMAND: &str = "No command has this name";
+pub const RESET: &str = "Reset";
+pub const RESET_ALL: &str = "Reset All";
+pub const NO_SHORTCUT: &str = "None";
+pub const PRESS_KEYS: &str = "Press keys...";
+pub const PRESS_KEYS_TIP: &str = "Click, then press the new shortcut. Escape cancels, Backspace removes it.";
+pub const FILTER_SHORTCUTS: &str = "Find a command";
+pub const INFO_VIEW: &str = "Info";
+pub const INFO_VIEW_TIP: &str = "Show what is under the mouse";
+pub const INFO_FIELD: &str =
+    "Drag up or down, with Shift for small steps, or click and type a value. Double-click to reset it.";
+
+// Texts of the Info View, by area.
+pub const INFO_OVERVIEW: (&str, &str) = (
+    "Overview",
+    "The whole song. Drag sideways to move through it, up and down to zoom. Double-click to see all of it.",
+);
+pub const INFO_RULER: (&str, &str) = (
+    "Beat Time Ruler",
+    "Drag up and down to zoom, sideways to scroll. The loop brace below is moved by its middle and sized by its ends.",
+);
+pub const INFO_SCRUB: (&str, &str) = (
+    "Scrub Area",
+    "Click to play from here. Hold the button to repeat a short part. Locators and changes of time signature are here too.",
+);
+pub const INFO_LANES: (&str, &str) = (
+    "Arrangement",
+    "Drag the title of a clip to move it, its ends to size it, its upper corners to fade it. Drag elsewhere to select time. Double-click the title for its content. Drop sounds and devices here.",
+);
+pub const INFO_HEADERS: (&str, &str) = (
+    "Track Header",
+    "Click to select the track, drag to move it. Its lower edge sets its height. The right button has more commands.",
+);
+pub const INFO_TIME: (&str, &str) =
+    ("Time Ruler", "The song in minutes and seconds. The current step of the grid is on the right.");
+pub const INFO_MIXER: (&str, &str) = (
+    "Mixer",
+    "One strip per track: input and output, sends, volume, pan, activator, solo and arm. What is changed on a selected track is changed on all of them.",
+);
+pub const INFO_DEVICES: (&str, &str) = (
+    "Device View",
+    "The devices of the selected track, played from left to right. Drag their titles to move them, or drop new ones between them.",
+);
+pub const INFO_CLIP: (&str, &str) = ("Clip View", "The content of the selected clips, and their settings on the left.");
+pub const INFO_NOTES: (&str, &str) = (
+    "Note Editor",
+    "Double-click to add or delete a note. Drag notes to move them and their ends to size them. Drag elsewhere to select time.",
+);
+pub const INFO_KEYS: (&str, &str) = (
+    "Piano Ruler",
+    "Click a key to hear it, with Shift to select its notes. Drag sideways to zoom and up and down to scroll.",
+);
+pub const INFO_SAMPLE: (&str, &str) = (
+    "Sample Editor",
+    "The sound of the clip. In a warped clip, double-click to add a warp marker and drag it to move the sound in time.",
+);
+pub const INFO_BROWSER: (&str, &str) = (
+    "Browser",
+    "Sounds, devices, clips and projects. Click to hear, double-click to load, or drag to where it goes. Keys 1 to 7 give colors.",
+);
+
+pub fn shortcut_taken(keys: &str, from: &str) -> String {
+    format!("{keys} no longer does: {from}")
+}

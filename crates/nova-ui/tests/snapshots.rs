@@ -3644,3 +3644,135 @@ fn light_theme() {
     show(browser_harness("light").0, "light_browser");
     results.unwrap();
 }
+
+fn type_key(h: &mut Harness<'_, Nova>, key: egui::Key, mods: egui::Modifiers) {
+    h.event(key_event(key, true, mods));
+    h.event(key_event(key, false, mods));
+    h.run_steps(3);
+}
+
+#[test]
+fn the_palette_finds_and_runs_any_command() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let shift = egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND };
+    let mut h = arrangement_harness(1.0);
+    type_key(&mut h, egui::Key::P, shift);
+    assert!(h.state().view.palette.is_some());
+    h.event(egui::Event::Text("track insert".into()));
+    h.run_steps(3);
+    assert_named(&h);
+    results.add(h.try_snapshot("palette"));
+    let tracks = h.state().project().tracks.len();
+    type_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    type_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(h.state().view.palette.is_none());
+    assert_eq!(h.state().project().tracks.len(), tracks + 1);
+    assert!(
+        h.state().project().tracks.iter().any(|t| t.kind == nova_core::arrangement::TrackKind::Midi),
+        "the second one"
+    );
+    // Letters typed there are no shortcuts, and Escape closes it.
+    type_key(&mut h, egui::Key::P, shift);
+    type_key(&mut h, egui::Key::O, egui::Modifiers::NONE);
+    assert!(!h.state().project().metronome.on);
+    type_key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.state().view.palette.is_none());
+    // A command of another view goes there.
+    let list = nova_ui::palette::matching(nova_ui::keymap::Context::Arrangement, "fold to scale");
+    assert_eq!(list, [(nova_ui::keymap::Action::FoldScale, nova_ui::keymap::Context::Clip)]);
+    drop(h);
+    results.unwrap();
+}
+
+#[test]
+fn shortcuts_are_changed_in_the_settings() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = harness(1.0, |n| {
+        n.view.settings_open = true;
+        n.view.settings_tab = nova_ui::settings::Tab::Shortcuts;
+    });
+    h.set_size(egui::vec2(1440.0, 640.0));
+    h.run_steps(3);
+    h.get_by_label("Find a command").focus();
+    h.run_steps(2);
+    h.event(egui::Event::Text("metronome".into()));
+    h.run_steps(3);
+    click_on(&mut h, "Metronome, Everywhere");
+    type_key(&mut h, egui::Key::S, egui::Modifiers::NONE);
+    let n = h.state();
+    assert_eq!(n.keymap.shortcut(nova_ui::keymap::Action::Metronome).as_deref(), Some("S"));
+    assert_eq!(n.keymap.shortcut(nova_ui::keymap::Action::Solo), None, "it had the key");
+    assert_named(&h);
+    results.add(h.try_snapshot("settings_shortcuts"));
+    type_key(&mut h, egui::Key::S, egui::Modifiers::NONE);
+    assert!(h.state().project().metronome.on);
+    click_on(&mut h, "Reset All");
+    assert!(h.state().keymap.changes().is_empty());
+    drop(h);
+    results.unwrap();
+}
+
+#[test]
+fn the_clip_view_takes_the_window_and_the_info_view_explains_it() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = note_harness();
+    let alt = egui::Modifiers { alt: true, ..egui::Modifiers::COMMAND };
+    h.state_mut().view.info = true;
+    h.run_steps(2);
+    h.hover_at(egui::pos2(800.0, 600.0));
+    h.run_steps(3);
+    results.add(h.try_snapshot("info_view"));
+    type_key(&mut h, egui::Key::E, alt);
+    assert!(h.state().clip_view.full);
+    h.run_steps(3);
+    results.add(h.try_snapshot("clip_view_full"));
+    type_key(&mut h, egui::Key::E, alt);
+    assert!(h.state().clip_view.open && !h.state().clip_view.full);
+    drop(h);
+    results.unwrap();
+}
+
+#[test]
+fn text_fields_ask_the_window_for_the_clipboard() {
+    let mut h = harness(1.0, |n| {
+        n.view.settings_open = true;
+        n.view.settings_tab = nova_ui::settings::Tab::Shortcuts;
+    });
+    h.set_size(egui::vec2(1440.0, 640.0));
+    h.run_steps(2);
+    let asked = |h: &Harness<'_, Nova>| {
+        let v = h.output().viewport_output.values().flat_map(|v| v.commands.clone());
+        v.filter(|c| matches!(c, egui::ViewportCommand::RequestPaste)).count()
+    };
+    h.event(key_event(egui::Key::V, true, egui::Modifiers::COMMAND));
+    h.step();
+    assert_eq!(asked(&h), 0, "not a text field");
+    h.get_by_label("Find a command").focus();
+    h.run_steps(2);
+    h.event(key_event(egui::Key::V, true, egui::Modifiers::COMMAND));
+    h.step();
+    assert_eq!(asked(&h), 1);
+}
+
+#[test]
+fn tracks_are_copied_and_pasted() {
+    let mut h = arrangement_harness(1.0);
+    let (first, second) = (h.state().project().tracks[0].id, h.state().project().tracks[1].id);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![first]);
+    type_key(&mut h, egui::Key::C, egui::Modifiers::COMMAND);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![second]);
+    type_key(&mut h, egui::Key::V, egui::Modifiers::COMMAND);
+    let p = h.state().project();
+    let ids: Vec<_> = p.tracks.iter().map(|t| t.id).collect();
+    assert_eq!((ids.len(), ids[0], ids[1]), (3, first, second));
+    let (a, b) = (&p.tracks[0], &p.tracks[2]);
+    assert_eq!((&a.name, a.clips.len()), (&b.name, b.clips.len()));
+    assert_ne!(a.clips[0].id, b.clips[0].id);
+    // Cut, then put back after the first.
+    type_key(&mut h, egui::Key::X, egui::Modifiers::COMMAND);
+    assert_eq!(h.state().project().tracks.len(), 2);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![first]);
+    type_key(&mut h, egui::Key::V, egui::Modifiers::COMMAND);
+    let p = h.state().project();
+    assert_eq!((p.tracks.len(), p.tracks[2].id), (3, second));
+}

@@ -208,6 +208,35 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
     Some(new)
 }
 
+/// These tracks, those of the groups among them included, for [`paste_tracks`].
+pub fn copy_tracks(p: &Project, ids: &[TrackId]) -> Vec<Track> {
+    let mut out: Vec<Track> = Vec::new();
+    for (i, t) in p.tracks.iter().enumerate() {
+        if ids.contains(&t.id) && !out.iter().any(|o| o.id == t.id) {
+            out.extend(p.tracks[i..p.subtree_end(i)].iter().map(|t| (**t).clone()));
+        }
+    }
+    out
+}
+
+/// Puts copied tracks after `after`, in the same group, or at the end. Returns those that are not
+/// in a copied group.
+pub fn paste_tracks(p: &mut Project, copied: &[Track], after: Option<TrackId>) -> Vec<TrackId> {
+    let near = after.and_then(|a| p.track_index(a));
+    let parent = near.and_then(|i| p.tracks[i].parent);
+    let at = near.map_or(p.tracks.len(), |i| p.subtree_end(i));
+    let mut new = copied.to_vec();
+    for t in &mut new {
+        if !t.parent.is_some_and(|g| copied.iter().any(|c| c.id == g)) {
+            t.parent = parent;
+        }
+    }
+    renew(p, &mut new);
+    let roots = new.iter().filter(|t| t.parent == parent).map(|t| t.id).collect();
+    p.tracks.splice(at..at, new.into_iter().map(Arc::new));
+    roots
+}
+
 /// Gives copied tracks, and all they have, ids of their own.
 pub(crate) fn renew(p: &mut Project, copies: &mut [Track]) {
     let ids: Vec<(TrackId, TrackId)> = copies.iter().map(|t| (t.id, TrackId(p.alloc_id()))).collect();

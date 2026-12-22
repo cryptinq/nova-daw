@@ -23,6 +23,7 @@ const GAP: f32 = theme::GRID / 2.0;
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
+    crate::info::area(ui, rect, s::INFO_MIXER);
     ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));
     crate::clip_view::resize_edge(ui, rect, &mut nova.mixer.height, (MIN_HEIGHT, MAX_HEIGHT));
     let tools = Rect::from_min_size(rect.min, vec2(TOOLS, rect.height()));

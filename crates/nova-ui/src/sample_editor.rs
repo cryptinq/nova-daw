@@ -289,6 +289,7 @@ pub(crate) fn show(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Place
     if enveloped {
         crate::clip_envelope::edit(nova, ui, &resp, wave);
     } else if c.clip.warp.is_some() {
+        crate::info::area(ui, wave, s::INFO_SAMPLE);
         wave_input(nova, ui, &resp, wave, c);
     } else {
         edge_input(nova, ui, &resp, wave, p, c);

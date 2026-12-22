@@ -163,6 +163,7 @@ impl<'a> NumField<'a> {
             w.value = Some(self.value);
             w
         });
+        crate::info::control(&r, &label, crate::strings::INFO_FIELD);
         let drag_id = id.with("drag");
         if r.drag_started() {
             ui.data_mut(|d| d.insert_temp(drag_id, DragState { start: self.value, acc: 0.0 }));
@@ -241,6 +242,7 @@ pub fn toggle(ui: &mut Ui, on: bool, glyph: &str, name: &str, on_color: egui::Co
     let size = vec2(theme::CONTROL_HEIGHT + theme::GRID, theme::CONTROL_HEIGHT);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
+    crate::info::control(&r, name, tip);
     let fill = if on {
         on_color
     } else if r.hovered() {
@@ -274,6 +276,7 @@ pub fn small_toggle(ui: &mut Ui, on: bool, text: &str, name: &str, on_color: egu
     let size = vec2(galley.size().x + 2.0 * theme::GRID, theme::CONTROL_HEIGHT - theme::GRID);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, name));
+    crate::info::control(&r, name, tip);
     let fill = if on {
         on_color
     } else if r.hovered() {
@@ -292,6 +295,7 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, name: &str, lit: Option<egui::Color
     let size = vec2(theme::CONTROL_HEIGHT + theme::GRID, theme::CONTROL_HEIGHT);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    crate::info::control(&r, name, tip);
     let fill = if r.is_pointer_button_down_on() {
         th.lane
     } else if r.hovered() {
@@ -380,6 +384,7 @@ impl Slide<'_> {
             w.value = Some(self.pos as f64);
             w
         });
+        crate::info::control(r, self.label, crate::strings::INFO_FIELD);
         if !self.enabled {
             return (rect, out);
         }
@@ -608,6 +613,7 @@ pub fn menu_button(ui: &mut Ui, text: &str, name: &str, width: f32, menu: impl F
         w.current_text_value = Some(text.to_owned());
         w
     });
+    crate::info::control(&r, name, text);
     egui::Popup::menu(&r).show(menu);
     r.on_hover_text(format!("{name}: {text}"));
 }

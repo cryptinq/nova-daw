@@ -29,6 +29,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     if widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Browser;
     }
+    crate::info::area(ui, rect, s::INFO_BROWSER);
     edge(nova, ui, rect);
     ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, th.line));
     let inner = rect.shrink2(vec2(GAP, GAP));

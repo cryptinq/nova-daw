@@ -5,9 +5,14 @@
 
 use egui::{Key, Modifiers};
 use nova_core::project::Quantization;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Action {
+    CommandPalette,
+    /// The Clip View takes the place of the arrangement.
+    FullClipView,
+    InfoView,
     PlayStop,
     Continue,
     BackToStart,
@@ -167,7 +172,7 @@ pub enum Action {
 }
 
 /// Where a binding applies. `Global` bindings work in every focus area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Context {
     Global,
     /// The Arrangement View has the keyboard focus.
@@ -276,6 +281,9 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::CaptureMidi, CMD_SHIFT, Key::C),
         bind(Action::Undo, CMD, Key::Z),
         bind(Action::Settings, CMD, Key::Comma),
+        bind(Action::CommandPalette, CMD_SHIFT, Key::P),
+        bind(Action::FullClipView, CMD_ALT, Key::E),
+        bind(Action::InfoView, SHIFT, Key::Questionmark),
         bind(Action::ScaleUp, CMD, Key::Plus),
         bind(Action::ScaleUp, CMD, Key::Equals),
         bind(Action::ScaleUp, CMD_SHIFT, Key::Plus),
@@ -481,6 +489,9 @@ pub fn default_table() -> Vec<Binding> {
 pub fn describe(b: &Binding) -> String {
     let mut s = String::new();
     let mac = cfg!(target_os = "macos");
+    if mac && b.mods.ctrl {
+        s.push_str("Ctrl+");
+    }
     if b.mods.command {
         s.push_str(if mac { "Cmd+" } else { "Ctrl+" });
     }
@@ -505,10 +516,17 @@ pub fn describe(b: &Binding) -> String {
         Key::Num9 => "9",
         Key::Plus | Key::Equals => "+",
         Key::Minus => "-",
+        Key::Questionmark => "?",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
         k => k.name(),
     });
     s
 }
+
+/// Actions that have no shortcut until the user gives them one.
+const UNBOUND: [Action; 5] =
+    [Action::SaveCopy, Action::CollectAll, Action::SaveDefault, Action::SaveTemplate, Action::BounceInPlace];
 
 #[derive(Debug, Clone)]
 pub struct Keymap {
@@ -521,7 +539,179 @@ impl Default for Keymap {
     }
 }
 
+/// An action in one place.
+pub type Entry = (Action, Context);
+
+/// The shortcuts that the user gave to an action, in the settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    action: Action,
+    context: Context,
+    keys: Vec<Keys>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Keys {
+    key: String,
+    #[serde(default)]
+    command: bool,
+    #[serde(default)]
+    alt: bool,
+    #[serde(default)]
+    shift: bool,
+    /// The Ctrl key of a Mac.
+    #[serde(default)]
+    ctrl: bool,
+}
+
+/// Every action, where it applies.
+pub fn entries() -> Vec<Entry> {
+    let place = |a: Action| if a == Action::BounceInPlace { Context::Arrangement } else { Context::Global };
+    let mut out: Vec<Entry> = Vec::new();
+    for e in default_table().iter().map(|b| (b.action, b.context)).chain(UNBOUND.map(|a| (a, place(a)))) {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn binding((action, context): Entry, key: Key, mods: Modifiers) -> Binding {
+    let digits = Key::Num0..=Key::Num9;
+    let by = if digits.contains(&key) { Match::Physical } else { Match::Logical };
+    let ctrl = cfg!(target_os = "macos") && mods.ctrl;
+    Binding { action, context, key, mods: Modifiers { ctrl, mac_cmd: false, ..mods }, by }
+}
+
+impl Keymap {
+    pub fn keys(&self, e: Entry) -> impl Iterator<Item = &Binding> {
+        self.table.iter().filter(move |b| (b.action, b.context) == e)
+    }
+
+    /// Takes out what the keys of `new` did where it applies.
+    fn put(&mut self, new: Binding) -> Vec<Entry> {
+        let mut gone = Vec::new();
+        self.table.retain(|b| {
+            let near = b.context == new.context || b.context == Context::Global || new.context == Context::Global;
+            let clash = near && b.key == new.key && b.mods == new.mods;
+            if clash && (b.action, b.context) != (new.action, new.context) {
+                gone.push((b.action, b.context));
+            }
+            !clash
+        });
+        self.table.push(new);
+        gone
+    }
+
+    /// Gives `e` one shortcut, or none. Returns the actions that lost it.
+    pub fn set(&mut self, e: Entry, keys: Option<(Key, Modifiers)>) -> Vec<Entry> {
+        self.table.retain(|b| (b.action, b.context) != e);
+        keys.map_or(Vec::new(), |(k, m)| self.put(binding(e, k, m)))
+    }
+
+    /// Gives `e` the shortcuts it had at first.
+    pub fn reset(&mut self, e: Entry) -> Vec<Entry> {
+        self.table.retain(|b| (b.action, b.context) != e);
+        let first: Vec<Binding> = default_table().into_iter().filter(|b| (b.action, b.context) == e).collect();
+        first.into_iter().flat_map(|b| self.put(b)).collect()
+    }
+
+    fn same(a: &[Binding], b: &[Binding]) -> bool {
+        a.len() == b.len() && a.iter().all(|x| b.contains(x))
+    }
+
+    pub fn is_changed(&self, e: Entry) -> bool {
+        let now: Vec<Binding> = self.keys(e).copied().collect();
+        let first: Vec<Binding> = default_table().into_iter().filter(|b| (b.action, b.context) == e).collect();
+        !Self::same(&now, &first)
+    }
+
+    /// What differs from the shortcuts of Nova.
+    pub fn changes(&self) -> Vec<Change> {
+        if Self::same(&self.table, &default_table()) {
+            return Vec::new();
+        }
+        let write = |b: &Binding| Keys {
+            key: b.key.name().to_owned(),
+            command: b.mods.command,
+            alt: b.mods.alt,
+            shift: b.mods.shift,
+            ctrl: b.mods.ctrl,
+        };
+        let changed = entries().into_iter().filter(|e| self.is_changed(*e));
+        changed.map(|e| Change { action: e.0, context: e.1, keys: self.keys(e).map(write).collect() }).collect()
+    }
+
+    pub fn with(changes: &[Change]) -> Keymap {
+        let mut k = Keymap::default();
+        for c in changes {
+            k.table.retain(|b| (b.action, b.context) != (c.action, c.context));
+        }
+        for c in changes {
+            for keys in &c.keys {
+                let Some(key) = Key::from_name(&keys.key) else { continue };
+                let Keys { command, alt, shift, ctrl, .. } = *keys;
+                let mods = Modifiers { alt, ctrl, shift, mac_cmd: false, command };
+                k.put(binding((c.action, c.context), key, mods));
+            }
+        }
+        k
+    }
+}
+
+/// The next shortcut pressed, for the settings. It does nothing else.
+pub fn pressed(ctx: &egui::Context) -> Option<(Key, Modifiers)> {
+    ctx.input_mut(|i| {
+        let mut found = None;
+        i.events.retain(|e| {
+            let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e else { return true };
+            // Digits by their place, as they are read.
+            let digit = physical_key.filter(|k| (Key::Num0..=Key::Num9).contains(k));
+            found = found.or(Some((digit.unwrap_or(*key), *modifiers)));
+            false
+        });
+        found
+    })
+}
+
+/// Cut, copy and paste in a text field. The window gives these keys as they are, so that they
+/// also work on clips, notes and devices.
+pub fn clipboard(ctx: &egui::Context) {
+    use egui::ViewportCommand as V;
+    if !ctx.text_edit_focused() {
+        return;
+    }
+    let mut asked = Vec::new();
+    ctx.input(|i| {
+        for e in &i.events {
+            let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { continue };
+            let windows = cfg!(target_os = "windows");
+            match key {
+                Key::Cut => asked.push(V::RequestCut),
+                Key::Copy => asked.push(V::RequestCopy),
+                Key::Paste => asked.push(V::RequestPaste),
+                Key::X if m.command_only() => asked.push(V::RequestCut),
+                Key::C if m.command_only() => asked.push(V::RequestCopy),
+                Key::V if m.command_only() => asked.push(V::RequestPaste),
+                Key::Delete if windows && m.shift => asked.push(V::RequestCut),
+                Key::Insert if windows && m.ctrl => asked.push(V::RequestCopy),
+                Key::Insert if windows && m.shift => asked.push(V::RequestPaste),
+                _ => {}
+            }
+        }
+    });
+    asked.into_iter().for_each(|v| ctx.send_viewport_cmd(v));
+}
+
 impl Action {
+    /// Makes sense away from the keys: neither a step in a direction, nor a key that is held.
+    pub fn is_command(self) -> bool {
+        use Action::*;
+        let step = self.repeats() && !matches!(self, Undo | Redo | ScaleUp | ScaleDown | ZoomIn | ZoomOut);
+        let keys = [ShowFades, CutNotes, CommandPalette, PadsUp, PadsDown, PadRowUp, PadRowDown, BrowserEscape];
+        !step && !keys.contains(&self)
+    }
+
     /// Repeats while the key is held.
     fn repeats(self) -> bool {
         use Action::*;
@@ -637,5 +827,40 @@ mod tests {
                 assert!(!(a.key == b.key && a.mods == b.mods && a.context == b.context), "{a:?} / {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_new_shortcut_takes_the_place_of_what_the_keys_did() {
+        let mut k = Keymap::default();
+        let split = (Action::Split, Context::Arrangement);
+        assert_eq!(
+            k.set(split, Some((Key::Y, Modifiers::COMMAND))),
+            if cfg!(target_os = "macos") { vec![] } else { vec![(Action::Redo, Context::Global)] }
+        );
+        assert_eq!(k.keys(split).map(describe).count(), 1);
+        // The other view keeps its own.
+        assert_eq!(k.keys((Action::Split, Context::Clip)).next().map(|b| b.key), Some(Key::E));
+        k.set(
+            (Action::CollectAll, Context::Global),
+            Some((Key::Num9, Modifiers { ctrl: true, alt: true, ..Modifiers::COMMAND })),
+        );
+        k.set((Action::Solo, Context::Arrangement), None);
+        let text = serde_json::to_string(&k.changes()).unwrap();
+        let back = Keymap::with(&serde_json::from_str::<Vec<Change>>(&text).unwrap());
+        assert!(Keymap::same(&back.table, &k.table), "{text}");
+        for e in entries() {
+            k.reset(e);
+        }
+        assert!(k.changes().is_empty(), "{:?}", k.changes());
+    }
+
+    #[test]
+    fn every_action_has_a_name_of_its_own() {
+        let mut names: Vec<String> =
+            entries().into_iter().map(|e| format!("{} {:?}", crate::strings::action(e.0), e.1)).collect();
+        let all = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), all);
     }
 }

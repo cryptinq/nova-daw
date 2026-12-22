@@ -8,6 +8,7 @@ use nova_io::tape::Bits;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{AudioChoice, Nova};
+use crate::keymap::{Change, Keymap};
 use crate::plugins::{settings_file, write_settings};
 use crate::theme::Theme;
 
@@ -79,6 +80,8 @@ pub struct Prefs {
     start_with_record: bool,
     bits: Bits,
     import: Import,
+    shortcuts: Vec<Change>,
+    info: bool,
 }
 
 impl Default for Prefs {
@@ -99,6 +102,8 @@ impl Default for Prefs {
             start_with_record: true,
             bits: Bits::default(),
             import: Import::default(),
+            shortcuts: Vec::new(),
+            info: false,
         }
     }
 }
@@ -126,6 +131,8 @@ impl Prefs {
             start_with_record: nova.recorder.starts_playback,
             bits: v.bits,
             import: v.import,
+            shortcuts: nova.keymap.changes(),
+            info: v.info,
         }
     }
 
@@ -163,8 +170,10 @@ impl Prefs {
         v.auto_reset = self.auto_reset;
         v.bits = self.bits;
         v.import = self.import;
+        v.info = self.info;
         nova.mixer.exclusive_solo = self.exclusive_solo;
         nova.mixer.exclusive_arm = self.exclusive_arm;
+        nova.keymap = Keymap::with(&self.shortcuts);
         nova.notes.pitch_lock = self.pitch_lock;
         nova.notes.preview = self.note_preview;
         nova.recorder.starts_playback = self.start_with_record;

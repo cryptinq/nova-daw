@@ -33,6 +33,7 @@ pub enum Tab {
     Midi,
     Plugins,
     Library,
+    Shortcuts,
 }
 
 const BUFFER_SIZES: [u32; 8] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
@@ -76,6 +77,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
                 (Tab::Midi, s::TAB_MIDI),
                 (Tab::Plugins, s::TAB_PLUGINS),
                 (Tab::Library, s::LIBRARY),
+                (Tab::Shortcuts, s::TAB_SHORTCUTS),
             ] {
                 let text = egui::RichText::new(name).font(theme::body(theme::SIZE_LARGE));
                 if ui.selectable_label(nova.view.settings_tab == tab, text).clicked() {
@@ -84,6 +86,9 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
             }
         });
         ui.add_space(theme::GRID * 2.0);
+        if nova.view.settings_tab == Tab::Shortcuts {
+            return crate::palette::tab(nova, ui);
+        }
         if nova.view.settings_tab == Tab::Display {
             return display_tab(nova, ui);
         }

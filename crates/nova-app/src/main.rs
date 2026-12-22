@@ -27,6 +27,8 @@ fn main() -> eframe::Result {
     let audio = audio_port::LiveAudio::open(prefs.audio.clone(), &Nova::plan_for(&project));
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        // Ctrl+C, X and V are for clips and notes too: the keymap has them.
+        clipboard_shortcuts: false,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Nova")
             .with_app_id("nova")

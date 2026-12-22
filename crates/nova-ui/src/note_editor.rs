@@ -468,6 +468,8 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     let m = meter(&p, &clips);
     prepare(nova, &clips);
 
+    crate::info::area(ui, grid, s::INFO_NOTES);
+    crate::info::area(ui, Rect::from_min_max(pos2(body.left(), grid.top()), grid.left_bottom()), s::INFO_KEYS);
     // Input first, so that what is drawn is what the document now holds.
     ruler_input(nova, ui, ruler, &clips);
     brace_input(nova, ui, braces, &clips, &m);

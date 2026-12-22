@@ -208,6 +208,8 @@ pub struct ArrangeState {
     pub selection: Selection,
     pub grid: Grid,
     pub clipboard: Option<Clipboard>,
+    /// Whole tracks, when they were copied last.
+    pub copied_tracks: Vec<Track>,
     /// Waveform display gain; does not change the sound.
     pub wave_zoom: f32,
     pub renaming: Option<(TrackId, String)>,
@@ -244,6 +246,7 @@ impl Default for ArrangeState {
             selection: Selection::None,
             grid: Grid::default(),
             clipboard: None,
+            copied_tracks: Vec::new(),
             wave_zoom: 1.0,
             gpu_upload: None,
             areas: Default::default(),
@@ -483,6 +486,16 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     let max_scroll = (content_h - lanes.height() + DEFAULT_TRACK_HEIGHT).max(0.0);
     nova.arrange.scroll_y = nova.arrange.scroll_y.clamp(0.0, max_scroll);
 
+    for (r, about) in [
+        (lanes, s::INFO_LANES),
+        (ruler, s::INFO_RULER),
+        (overview, s::INFO_OVERVIEW),
+        (scrub, s::INFO_SCRUB),
+        (headers, s::INFO_HEADERS),
+        (time_ruler, s::INFO_TIME),
+    ] {
+        crate::info::area(ui, r, about);
+    }
     lanes_ui(nova, ui, lanes);
     ruler_ui(nova, ui, ruler);
     nav::overview_ui(nova, ui, overview);
@@ -2039,6 +2052,11 @@ impl ArrangeState {
 
     pub fn lanes(&self) -> Rect {
         self.lanes_rect
+    }
+
+    /// The arrangement is not drawn: nothing can be dropped on it.
+    pub fn hidden(&mut self) {
+        self.lanes_rect = Rect::from_min_size(pos2(-1e6, -1e6), self.lanes_rect.size());
     }
 
     pub fn lanes_height(&self) -> f32 {

@@ -110,9 +110,30 @@ pub fn run(nova: &mut Nova, action: Action) {
                 nova.view.insert = new_range.start;
             }
         }
+        Action::Copy | Action::Cut if matches!(nova.arrange.selection, Selection::Tracks(_)) => {
+            let Selection::Tracks(ids) = nova.arrange.selection.clone() else { return };
+            let copied = edit::copy_tracks(&nova.plugins.rack.stamp(&p), &ids);
+            if copied.is_empty() {
+                return;
+            }
+            nova.arrange.copied_tracks = copied;
+            (nova.arrange.clipboard, nova.automation.copied) = (None, None);
+            if action == Action::Cut {
+                let ids: Vec<TrackId> = nova.arrange.copied_tracks.iter().map(|t| t.id).collect();
+                nova.history.edit(s::UNDO_CUT, |p| edit::delete_tracks(p, &ids));
+                nova.arrange.selection = Selection::None;
+            }
+        }
+        Action::Paste if !nova.arrange.copied_tracks.is_empty() => {
+            let copied = nova.arrange.copied_tracks.clone();
+            let after = nova.arrange.selection.lanes(&p).last().and_then(|l| p.lane(*l)).map(|(t, _)| t.id);
+            let new = crate::plugins::edit_with_states(nova, s::UNDO_PASTE, |p| edit::paste_tracks(p, &copied, after));
+            nova.arrange.selection = Selection::Tracks(new);
+        }
         Action::Copy | Action::Cut => {
             if let Some((range, tracks)) = span.filter(|(r, _)| !r.is_empty()) {
                 nova.arrange.clipboard = Some(edit::copy(&p, &tracks, range));
+                nova.arrange.copied_tracks.clear();
                 nova.automation.copied = None;
                 if action == Action::Cut {
                     nova.history.edit(s::UNDO_CUT, |p| edit::delete(p, &tracks, range));
@@ -136,6 +157,7 @@ pub fn run(nova: &mut Nova, action: Action) {
         Action::CutTime | Action::CopyTime => {
             if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
                 nova.arrange.clipboard = Some(edit::copy_time(&p, range));
+                nova.arrange.copied_tracks.clear();
                 nova.automation.copied = None;
                 if action == Action::CutTime {
                     nova.history.edit(s::UNDO_CUT_TIME, |p| edit::delete_time(p, range));
