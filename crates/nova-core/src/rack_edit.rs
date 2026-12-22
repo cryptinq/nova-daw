@@ -99,9 +99,19 @@ pub fn add_chain(p: &mut Project, id: DeviceId, returns: bool) -> Option<DeviceI
             return None;
         }
         chain.sends = vec![MIN_DB; r.returns.len()];
+        take_pad(r, &mut chain, false);
         r.chains.push(chain);
     }
     Some(new)
+}
+
+/// In a Drum Rack, a chain that comes gets a pad of its own.
+fn take_pad(r: &Rack, c: &mut Chain, copied: bool) {
+    let free = |n: u8| copied && r.pad(n).next().is_none();
+    if r.kind == RackKind::Drum && !c.receive.is_some_and(free) {
+        let after = c.receive.map_or(rack::FIRST_PAD, |n| n.saturating_add(1).min(127));
+        c.receive = r.free_pad(after).or(c.receive);
+    }
 }
 
 /// Deletes chains; the sends to a return go with it.
@@ -137,7 +147,10 @@ pub fn duplicate_chains(p: &mut Project, ids: &[DeviceId]) -> Vec<DeviceId> {
             continue;
         };
         let mut renamed = BTreeMap::new();
-        let copy = rack::copy_chain(&r.chains[i], &mut || p.alloc_id(), &mut renamed);
+        let mut copy = rack::copy_chain(&r.chains[i], &mut || p.alloc_id(), &mut renamed);
+        if copy.receive.is_some() {
+            take_pad(r, &mut copy, true);
+        }
         new.push(copy.id);
         // What macros move in it, they move in the copy.
         let inside = |m: &&Mapping| m.target.device().is_some_and(|d| renamed.contains_key(&d));
@@ -165,6 +178,7 @@ pub fn paste_chains(p: &mut Project, chains: &[Chain], id: DeviceId) -> Vec<Devi
         rack::each_mut(&mut c.devices, &|d| d.sidechain.is_some(), &mut |d| d.sidechain = None);
         new.push(c.id);
         if let Some(r) = rack_mut(p, id) {
+            take_pad(r, &mut c, true);
             r.chains.push(c);
         }
     }
@@ -206,7 +220,12 @@ pub fn move_chains(p: &mut Project, ids: &[DeviceId], to: DeviceId, index: usize
                 c
             });
             let chains: Vec<Chain> = chains.collect();
-            r.chains.splice(before..before, chains);
+            for (k, (mut c, (from, _))) in chains.into_iter().zip(&all).enumerate() {
+                if *from != to {
+                    take_pad(r, &mut c, true);
+                }
+                r.chains.insert(before + k, c);
+            }
         }
         crate::edit::follow_devices(p);
     })

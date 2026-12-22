@@ -604,6 +604,13 @@ fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: S
     Ok(())
 }
 
+/// Writes sound made by Nova next to the project.
+pub fn write_processed(nova: &Nova, folder: &str, name: &str, data: &AudioData) -> Result<Asset, String> {
+    let path = unique_path(&processed_dir(nova, folder), name);
+    nova_io::decode::write_wav(&path, data)?;
+    Ok(asset_for(&path, data))
+}
+
 /// Writes a part of a file, in its own frames, to a new one.
 pub fn write_part(
     nova: &Nova,
@@ -624,9 +631,7 @@ pub fn write_part(
         SampleEdit::Crop => ch[a..b].to_vec(),
     };
     let new = AudioData { rate: src.rate, frames: b - a, channels: src.channels.iter().map(channel).collect() };
-    let path = unique_path(&processed_dir(nova, folder), &format!("{name}{suffix}"));
-    nova_io::decode::write_wav(&path, &new)?;
-    Ok((asset_for(&path, &new), new))
+    Ok((write_processed(nova, folder, &format!("{name}{suffix}"), &new)?, new))
 }
 
 /// Plays another file in these clips.

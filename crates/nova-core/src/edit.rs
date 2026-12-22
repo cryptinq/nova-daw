@@ -675,6 +675,11 @@ pub fn edit_midi<R>(p: &mut Project, id: PlacementId, f: impl FnOnce(&mut Midi) 
     Arc::make_mut(&mut c.clip).midi_mut().map(f)
 }
 
+/// The track a clip is on, in one of its take lanes or not.
+pub fn track_of_clip(p: &Project, id: PlacementId) -> Option<TrackId> {
+    p.lane(find(p, id)?.0).map(|(t, _)| t.id)
+}
+
 /// Which part of its content a MIDI or warped clip plays.
 pub fn set_window(p: &mut Project, id: PlacementId, window: Window) {
     let Some(old) = find(p, id).and_then(|(_, c)| c.clip.warp.as_ref()).map(Warp::window) else {

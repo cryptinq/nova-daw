@@ -9,6 +9,7 @@ use egui::{Align2, CursorIcon, Rect, Role, Sense, Stroke, StrokeKind, Ui, UiBuil
 use egui_phosphor::regular as icon;
 use nova_core::arrangement::{Device, DeviceId, DeviceKind, SideChain, TrackId, TrackKind};
 use nova_core::automation::ParamId;
+use nova_core::drum_edit;
 use nova_core::edit::{self, Home, device_mut, find_device};
 use nova_core::mixer::{self, Tap};
 use nova_core::native::{Model, Native, Role as Kind};
@@ -26,7 +27,7 @@ use crate::rack_view::{self, RackView};
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets::{self, MeterView, NumField, Slide, SlideOutput};
-use crate::{native_view, params};
+use crate::{native_view, pads_view, params};
 
 pub const DEFAULT_HEIGHT: f32 = 60.0 * theme::GRID;
 pub const MIN_HEIGHT: f32 = 44.0 * theme::GRID;
@@ -84,6 +85,7 @@ pub struct DeviceViewState {
     /// Where devices and chains can be dropped, as drawn in this frame.
     drops: Vec<Row>,
     pub lists: Vec<ChainList>,
+    pub pads: Vec<crate::pads_view::Pad>,
 }
 
 /// A list of chains: the rack, where it is, and where each chain is.
@@ -96,6 +98,8 @@ pub enum Spot {
     In(Home, usize),
     /// In a new chain of a rack.
     NewChain(DeviceId),
+    /// On a pad, whether it has a chain or not.
+    Pad(DeviceId, u8),
 }
 
 /// Devices drawn side by side.
@@ -133,6 +137,7 @@ impl Default for DeviceViewState {
             sample_hold: None,
             drops: Vec::new(),
             lists: Vec::new(),
+            pads: Vec::new(),
         }
     }
 }
@@ -189,10 +194,27 @@ fn selected_chains(nova: &Nova) -> Vec<DeviceId> {
     all.filter(|c| track.is_some() && edit::track_of(p, *c) == track).collect()
 }
 
+/// The first chain of a pad, and whether it was made for that.
+fn pad_chain(p: &mut Project, rack: DeviceId, note: u8) -> Option<(DeviceId, bool)> {
+    let there = find_device(p, rack)?.1.rack()?.pad(note).next().map(|c| c.id);
+    match there {
+        Some(c) => Some((c, false)),
+        None => Some((drum_edit::add_to_pad(p, rack, note)?, true)),
+    }
+}
+
 /// Puts devices somewhere, moved or copied. Empty: refused.
 fn place(p: &mut Project, ids: &[DeviceId], spot: Spot, copy: bool) -> Vec<DeviceId> {
     match spot {
         Spot::In(home, i) => edit::place_devices(p, ids, home, i, copy),
+        Spot::Pad(r, note) => {
+            let Some((chain, new)) = pad_chain(p, r, note) else { return Vec::new() };
+            let placed = edit::place_devices(p, ids, Home::Chain(chain), usize::MAX, copy);
+            if placed.is_empty() && new {
+                rack_edit::delete_chains(p, &[chain]);
+            }
+            placed
+        }
         Spot::NewChain(r) => {
             let chain = rack_edit::chain_of(p, ids, r, copy);
             let l = chain.and_then(|c| edit::devices_at(p, Home::Chain(c)));
@@ -228,7 +250,7 @@ fn run_chains(nova: &mut Nova, action: Action, ids: &[DeviceId]) -> bool {
         }
         Action::Rename => {
             let c = ids.last().and_then(|c| edit::rack_of(nova.project(), *c)?.rack()?.chain(*c));
-            if let Some(name) = c.map(rack_view::chain_name) {
+            if let Some(name) = c.map(|c| rack_view::chain_name(nova.project(), c)) {
                 nova.device_view.racks.rename(rack_view::Named::Chain(ids[ids.len() - 1]), name);
             }
         }
@@ -342,6 +364,24 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
             let l = home.and_then(|h| edit::devices_at(p, h));
             nova.device_view.selected = l.map_or(Vec::new(), |l| l.iter().map(|d| d.id).collect());
         }
+        Action::TogglePad | Action::PadsUp | Action::PadsDown | Action::PadRowUp | Action::PadRowDown => {
+            // The Drum Rack that is selected, or that of the selected chain or device, else the
+            // first of the track.
+            let p = nova.project();
+            let is_drum = |d: &Arc<Device>| d.rack().is_some_and(|r| r.kind == RackKind::Drum);
+            let picked = ids.iter().chain(&chains).last().copied();
+            let all = track.and_then(|t| p.track(t)).map_or(Vec::new(), |t| t.devices());
+            let near = |d: &&Arc<Device>| picked.is_some_and(|x| x == d.id || d.rack().is_some_and(|r| r.holds(x)));
+            let drums: Vec<_> = all.into_iter().filter(|d| is_drum(d)).collect();
+            let Some(d) = drums.iter().copied().rfind(near).or(drums.first().copied()).cloned() else { return false };
+            match action {
+                Action::TogglePad => pads_view::toggle(nova, &d),
+                _ => {
+                    let up = matches!(action, Action::PadsUp | Action::PadRowUp);
+                    pads_view::shift(nova, d.id, up, matches!(action, Action::PadRowUp | Action::PadRowDown));
+                }
+            }
+        }
         Action::GroupTracks => group(nova, &ids, false),
         Action::UngroupTracks => ungroup(nova, &ids),
         Action::Rename => {
@@ -381,7 +421,7 @@ pub fn add_device(nova: &mut Nova, kind: DeviceKind) {
 fn track_at(p: &Project, spot: Spot) -> Option<TrackId> {
     match spot {
         Spot::In(Home::Track(t), _) => Some(t),
-        Spot::In(Home::Chain(c), _) | Spot::NewChain(c) => edit::track_of(p, c),
+        Spot::In(Home::Chain(c), _) | Spot::NewChain(c) | Spot::Pad(c, _) => edit::track_of(p, c),
     }
 }
 
@@ -399,6 +439,13 @@ fn add_at(nova: &mut Nova, spot: Spot, kind: DeviceKind) {
         let arm = alone && instrument && p.track(track).as_ref().is_some_and(empty);
         new = match spot {
             Spot::In(home, at) => edit::insert_device(p, home, at, kind),
+            Spot::Pad(r, note) => pad_chain(p, r, note).and_then(|(c, made)| {
+                let new = edit::insert_device(p, Home::Chain(c), usize::MAX, kind);
+                if new.is_none() && made {
+                    rack_edit::delete_chains(p, &[c]);
+                }
+                new
+            }),
             Spot::NewChain(r) => rack_edit::add_chain(p, r, false).and_then(|c| {
                 let new = edit::insert_device(p, Home::Chain(c), 0, kind);
                 if new.is_none() {
@@ -548,6 +595,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let h = inner.height() - ui.spacing().scroll.bar_width;
     nova.device_view.drops.clear();
     nova.device_view.lists.clear();
+    nova.device_view.pads.clear();
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     egui::ScrollArea::horizontal().id_salt(("devices", track)).auto_shrink(false).show(&mut child, |ui| {
         let spot = Spot::In(Home::Track(track), usize::MAX);
@@ -564,6 +612,10 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
 fn drop_files(nova: &mut Nova, ui: &Ui, area: Rect) {
     let paths = crate::sampler_view::dropped(ui, area);
     let (false, Some(pos)) = (paths.is_empty(), ui.input(|i| i.pointer.hover_pos())) else { return };
+    if let Some((rack, note, _)) = nova.device_view.pads.iter().find(|p| p.2.contains(pos)).copied() {
+        let layered = ui.input(pads_view::layering);
+        return pads_view::drop_files(nova, rack, note, &paths, layered);
+    }
     // The waveforms took theirs.
     if nova.device_view.lists.iter().any(|l| l.1.contains(pos)) || !on_card(nova, pos) {
         let Some(Drop::Devices(spot)) = drop_at(nova, ui, pos, false) else { return };
@@ -809,6 +861,12 @@ fn title_menu(nova: &mut Nova, back: &egui::Response, id: DeviceId) {
                 run(nova, action);
                 ui.close();
             }
+        }
+        let drums = selected(nova);
+        let role = |d: &DeviceId| find_device(nova.project(), *d).map(|(_, d)| d.kind.role());
+        if drums.iter().any(|d| role(d) == Some(Kind::Instrument)) && ui.button(s::GROUP_TO_DRUM_RACK).clicked() {
+            group(nova, &drums, true);
+            ui.close();
         }
         let mpe = plugin_of(nova.project(), id).filter(|p| p.instrument && p.id.format == PluginFormat::Vst3);
         if let Some(mut on) = mpe.map(|p| p.mpe)
@@ -1352,7 +1410,9 @@ fn offers(nova: &Nova, spot: Spot) -> Vec<(Offer, String, String)> {
     let p = nova.project();
     let takes = |role: Kind| match spot {
         Spot::In(home, _) => edit::accepts(p, home, role),
-        Spot::NewChain(r) => find_device(p, r).and_then(|(_, d)| d.rack()).is_some_and(|r| r.kind.takes(role)),
+        Spot::NewChain(r) | Spot::Pad(r, _) => {
+            find_device(p, r).and_then(|(_, d)| d.rack()).is_some_and(|r| r.kind.takes(role))
+        }
     };
     let about = |role: Kind| match role {
         Kind::Midi => s::ROLE_MIDI,
@@ -1361,7 +1421,8 @@ fn offers(nova: &Nova, spot: Spot) -> Vec<(Offer, String, String)> {
     };
     let own = Model::ALL.into_iter().filter(|m| takes(m.role()));
     let own = own.map(|m| (Offer::Native(m), s::native(m.name()).to_owned(), about(m.role()).to_owned()));
-    let racks = [RackKind::Audio, RackKind::Instrument, RackKind::Midi].into_iter().filter(|k| takes(k.role()));
+    let racks =
+        [RackKind::Audio, RackKind::Drum, RackKind::Instrument, RackKind::Midi].into_iter().filter(|k| takes(k.role()));
     let racks = racks.map(|k| (Offer::Rack(k), params::rack_kind(k).to_owned(), s::ROLE_RACK.to_owned()));
     let own = own.chain(racks).filter(|(_, name, kind)| keep(format!("{name} {kind}")));
     let role = |instrument: bool| if instrument { Kind::Instrument } else { Kind::Audio };
@@ -1387,6 +1448,10 @@ fn drop_at(nova: &Nova, ui: &Ui, pos: egui::Pos2, chains: bool) -> Option<Drop> 
     let th = Theme::current(ui.ctx());
     let line = Stroke::new(2.0, th.accent);
     let v = &nova.device_view;
+    if let Some((rack, note, r)) = v.pads.iter().find(|p| p.2.contains(pos)) {
+        ui.painter().rect_stroke(*r, theme::RADIUS, line, StrokeKind::Inside);
+        return Some(Drop::Devices(Spot::Pad(*rack, *note)));
+    }
     // The innermost of what is under the mouse.
     let list = v.lists.iter().filter(|l| l.1.contains(pos)).min_by(|a, b| a.1.area().total_cmp(&b.1.area()));
     let row = v.drops.iter().filter(|r| r.view.contains(pos)).min_by(|a, b| a.view.area().total_cmp(&b.view.area()));
@@ -1429,7 +1494,12 @@ fn drop_at(nova: &Nova, ui: &Ui, pos: egui::Pos2, chains: bool) -> Option<Drop> 
 /// Devices dragged by their title and chains by their name: elsewhere in the view, or onto the
 /// header or strip of a track.
 fn move_devices(nova: &mut Nova, ui: &mut Ui) {
-    let (device, chain) = (nova.device_view.drag, nova.device_view.racks.drag);
+    let (device, mut chain) = (nova.device_view.drag, nova.device_view.racks.drag);
+    let pad = nova.device_view.racks.pad_drag;
+    if pad.is_some() {
+        // The chains of the pad are selected with it.
+        chain = nova.device_view.racks.chains.first().copied();
+    }
     if device.is_none() && chain.is_none() {
         return;
     }
@@ -1442,7 +1512,14 @@ fn move_devices(nova: &mut Nova, ui: &mut Ui) {
         return;
     }
     (nova.device_view.drag, nova.device_view.racks.drag) = (None, None);
+    nova.device_view.racks.pad_drag = None;
     let Some(target) = target else { return };
+    if let (Some((rack, from)), Drop::Devices(Spot::Pad(r, to))) = (pad, &target)
+        && rack == *r
+    {
+        let layered = ui.input(pads_view::layering);
+        return pads_view::drop_pad(nova, rack, from, *to, layered);
+    }
     let refused = |nova: &mut Nova| nova.view.message = s::ROUTE_LOOPS.to_owned();
     if let Some(chain) = chain {
         let mut ids = nova.device_view.racks.chains.clone();
@@ -1455,6 +1532,16 @@ fn move_devices(nova: &mut Nova, ui: &mut Ui) {
                 Drop::Chains(rack, i) => rack_edit::move_chains(p, &ids, rack, i).then_some(rack),
                 Drop::Devices(Spot::In(home, i)) => rack_edit::move_chains_out(p, &ids, home, i),
                 Drop::Devices(Spot::NewChain(rack)) => rack_edit::move_chains(p, &ids, rack, 0).then_some(rack),
+                Drop::Devices(Spot::Pad(rack, note)) => {
+                    let there = edit::rack_of(p, chain).is_some_and(|d| d.id == rack);
+                    let moved = there || rack_edit::move_chains(p, &ids, rack, usize::MAX);
+                    for id in ids.iter().filter(|_| moved) {
+                        if let Some(c) = edit::chain_mut(p, *id) {
+                            c.receive = Some(note);
+                        }
+                    }
+                    moved.then_some(rack)
+                }
             };
         });
         match to {

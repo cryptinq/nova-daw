@@ -748,6 +748,112 @@ pub fn page(name: &str) -> String {
 
 pub const CHAIN: &str = "Chain";
 pub const CHAIN_SOLO: &str = "Chain Solo";
+pub const CANCEL: &str = "Cancel";
+pub const MULTI: &str = "Multi";
+pub const PAD_OVERVIEW: &str = "Pad Overview";
+pub const PAD_OVERVIEW_TIP: &str = "Drag to show other pads";
+pub const PAD_MUTE: &str = "Mute";
+pub const PREVIEW_PAD: &str = "Preview";
+pub const SHOW_PADS: &str = "Show or hide the pads";
+pub const UNDO_SWAP_PADS: &str = "Swap Pads";
+pub const UNDO_LAYER_PADS: &str = "Layer Pads";
+pub const CHAIN_IO: &str = "I/O";
+pub const CHAIN_IO_TIP: &str = "Show what each chain receives and plays";
+pub const CHAIN_SENDS: &str = "Sends";
+pub const CHAIN_SENDS_TIP: &str = "Show the sends to the return chains";
+pub const RECEIVE: &str = "Receive";
+pub const ALL_NOTES: &str = "All";
+pub const PLAY_NOTE: &str = "Play";
+pub const CHOKE: &str = "Choke";
+pub const NO_CHOKE: &str = "None";
+pub const UNDO_CHAIN_IO: &str = "Change Chain Notes";
+pub const RETURN_CHAINS: &str = "Returns";
+pub const CREATE_RETURN: &str = "Create Return Chain";
+pub const SLICE_TO_TRACK: &str = "Slice to New MIDI Track";
+pub const SLICE_TO_TRACK_MENU: &str = "Slice to New MIDI Track…";
+pub const ONE_SLICE_PER: &str = "Create one slice per";
+pub const SLICE_BY: &str = "Slicing";
+pub const BY_TRANSIENT: &str = "Transient";
+pub const BY_MARKER: &str = "Warp Marker";
+pub const PRESERVE_TIMING: &str = "Preserve Warped Timing";
+pub const PRESERVE_TIMING_TIP: &str = "Off: the slices play the file as it was recorded";
+pub const TOO_MANY_SLICES: &str = "A rack holds 128 slices at most: choose longer ones, or a shorter clip";
+pub const SLICE: &str = "Slice";
+
+pub fn slices(n: usize) -> String {
+    if n == 1 { "1 slice".to_owned() } else { format!("{n} slices") }
+}
+
+pub fn slice(n: usize) -> String {
+    format!("Slice {n}")
+}
+
+pub fn pad(key: &str, name: Option<&str>) -> String {
+    name.map_or_else(|| format!("Pad {key}"), |n| format!("Pad {key} {n}"))
+}
+
+pub fn send_to(k: usize) -> String {
+    format!("Send {}", char::from(b'a' + k as u8))
+}
+
+pub fn return_chain(k: usize) -> String {
+    format!("Return {}", char::from(b'a' + k as u8))
+}
+
+/// What General MIDI plays with a note.
+pub fn percussion(note: u8) -> Option<&'static str> {
+    const NAMES: [&str; 47] = [
+        "Acoustic Bass Drum",
+        "Bass Drum 1",
+        "Side Stick",
+        "Acoustic Snare",
+        "Hand Clap",
+        "Electric Snare",
+        "Low Floor Tom",
+        "Closed Hi-Hat",
+        "High Floor Tom",
+        "Pedal Hi-Hat",
+        "Low Tom",
+        "Open Hi-Hat",
+        "Low-Mid Tom",
+        "Hi-Mid Tom",
+        "Crash Cymbal 1",
+        "High Tom",
+        "Ride Cymbal 1",
+        "Chinese Cymbal",
+        "Ride Bell",
+        "Tambourine",
+        "Splash Cymbal",
+        "Cowbell",
+        "Crash Cymbal 2",
+        "Vibraslap",
+        "Ride Cymbal 2",
+        "Hi Bongo",
+        "Low Bongo",
+        "Mute Hi Conga",
+        "Open Hi Conga",
+        "Low Conga",
+        "High Timbale",
+        "Low Timbale",
+        "High Agogo",
+        "Low Agogo",
+        "Cabasa",
+        "Maracas",
+        "Short Whistle",
+        "Long Whistle",
+        "Short Guiro",
+        "Long Guiro",
+        "Claves",
+        "Hi Wood Block",
+        "Low Wood Block",
+        "Mute Cuica",
+        "Open Cuica",
+        "Mute Triangle",
+        "Open Triangle",
+    ];
+    NAMES.get(usize::from(note.checked_sub(35)?)).copied()
+}
+
 pub const CREATE_CHAIN: &str = "Create Chain";
 pub const DELETE_CHAIN: &str = "Delete Chain";
 pub const DUPLICATE_CHAIN: &str = "Duplicate Chain";

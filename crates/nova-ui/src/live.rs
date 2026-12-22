@@ -173,6 +173,13 @@ pub fn preview(nova: &mut Nova, track: TrackId, key: u8, velocity: u8, brief: Op
     nova.live.until = brief.map(|now| now + PREVIEW);
 }
 
+/// Plays a note until the mouse button is up, whatever the switch of the editor says.
+pub fn audition(nova: &mut Nova, track: TrackId, key: u8, velocity: u8) {
+    let on = std::mem::replace(&mut nova.notes.preview, true);
+    preview(nova, track, key, velocity, None);
+    nova.notes.preview = on;
+}
+
 fn end_preview(nova: &mut Nova) {
     for (track, key) in std::mem::take(&mut nova.live.preview) {
         send(nova, Source::Preview(track), Message::Off { key, velocity: 64 });

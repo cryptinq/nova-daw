@@ -1236,6 +1236,100 @@ fn instruments_have_their_cards() {
     }
 }
 
+/// A MIDI track with a Drum Rack, its first pads filled.
+fn drum_harness() -> (Harness<'static, Nova>, nova_core::arrangement::DeviceId) {
+    use nova_core::rack::{Rack, RackKind};
+    let (mut h, _) = instrument_harness(nova_core::native::Model::Synth);
+    h.set_size(egui::vec2(1_900.0, 800.0));
+    let n = h.state_mut();
+    let t = n.project().tracks[0].id;
+    let mut rack = None;
+    n.history.edit("setup", |p| {
+        nova_core::edit::track_mut(p, t).unwrap().chain.clear();
+        let kind = nova_core::arrangement::DeviceKind::Rack(Box::new(Rack::new(RackKind::Drum)));
+        rack = nova_core::edit::insert_device(p, t, 0, kind);
+    });
+    let rack = rack.unwrap();
+    n.device_view.height = 250.0;
+    nova_ui::pads_view::drop_files(n, rack, 36, &test_files(), false);
+    n.media.sync(n.history.project(), 48_000);
+    n.media.wait();
+    n.view.focus = nova_ui::keymap::Context::Device;
+    h.run_steps(3);
+    (h, rack)
+}
+
+#[test]
+fn drum_racks_have_pads() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, rack) = drum_harness();
+    let n = test_files().len();
+    let notes = |h: &Harness<'static, Nova>| the_rack(h, rack).chains.iter().map(|c| c.receive).collect::<Vec<_>>();
+    assert_eq!(notes(&h), (0..n as u8).map(|k| Some(36 + k)).collect::<Vec<_>>());
+    results.add(h.try_snapshot("drum_rack"));
+    assert_named(&h);
+    // A pad dropped on another one: they are swapped. With Alt, layered.
+    let at = |h: &Harness<'static, Nova>, name: &str| {
+        let r = h.get_by_label(name).rect();
+        egui::pos2(r.center().x, r.top() + 8.0)
+    };
+    let (a, b) = (at(&h, "Pad C1 tone"), at(&h, "Pad E1"));
+    drag_from(&mut h, a, b);
+    assert_eq!(notes(&h)[0], Some(40));
+    assert_eq!(h.state().history.undo_label(), Some("Swap Pads"));
+    // Mute, then the rack and back with D.
+    click_on(&mut h, "Mute of Pad E1 tone");
+    assert!(!the_rack(&h, rack).chains[0].on);
+    h.key_press(egui::Key::D);
+    h.run_steps(2);
+    assert_eq!(h.state().device_view.selected, [rack]);
+    h.key_press(egui::Key::D);
+    h.run_steps(2);
+    assert_eq!(h.state().device_view.racks.chains, [the_rack(&h, rack).chains[0].id]);
+    // Returns, and what each chain plays.
+    click_on(&mut h, "Create Return Chain");
+    assert_eq!(the_rack(&h, rack).returns.len(), 1);
+    click_on(&mut h, "Show the sends to the return chains of Drum Rack");
+    results.add(h.try_snapshot("drum_sends"));
+    click_on(&mut h, "Show what each chain receives and plays of Drum Rack");
+    results.add(h.try_snapshot("drum_notes"));
+    assert_named(&h);
+    // Other pads.
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(2);
+    assert!(h.query_by_label("Pad C1").is_none() && h.query_by_label("Pad E2").is_some());
+}
+
+#[test]
+fn a_clip_is_sliced_to_a_drum_rack() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = arrangement_harness(1.0);
+    h.set_size(egui::vec2(1_900.0, 800.0));
+    let n = h.state_mut();
+    let id = n.project().tracks[0].clips[0].id;
+    n.arrange.selection = nova_ui::arrange::Selection::Clips(vec![id]);
+    assert_eq!(nova_ui::slicing::target(n), Some(id));
+    nova_ui::slicing::ask(n, id);
+    h.run_steps(3);
+    click_on(&mut h, "Slicing");
+    click_on(&mut h, "1/4");
+    results.add(h.try_snapshot("slicing"));
+    let before = h.state().project().tracks.len();
+    click_on(&mut h, "Slice");
+    h.run_steps(3);
+    let p = h.state().project();
+    assert_eq!(p.tracks.len(), before + 1);
+    let r = p.tracks[1].chain[0].rack().unwrap();
+    assert!(r.chains.len() > 1 && p.tracks[1].clips.len() == 1);
+    let clip = p.tracks[1].clips[0].id;
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Clips(vec![clip]);
+    h.state_mut().device_view.open = true;
+    h.state_mut().clip_view.open = true;
+    h.run_steps(4);
+    results.add(h.try_snapshot("sliced"));
+    assert_named(&h);
+}
+
 /// Press, move, release.
 fn drag_from(h: &mut Harness<'static, Nova>, from: egui::Pos2, to: egui::Pos2) {
     h.hover_at(from);

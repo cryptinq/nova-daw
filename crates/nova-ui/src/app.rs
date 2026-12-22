@@ -117,6 +117,8 @@ pub struct ViewState {
     pub settings_open: bool,
     pub settings: settings::Cache,
     pub settings_tab: settings::Tab,
+    /// The clip about to be sliced.
+    pub slicing: Option<crate::slicing::Slicing>,
     /// Recent tap times, seconds.
     pub taps: Vec<f64>,
     /// Shown in the status bar.
@@ -151,6 +153,7 @@ impl Default for ViewState {
             insert: Ticks::ZERO,
             settings_open: false,
             settings: settings::Cache::default(),
+            slicing: None,
             settings_tab: Default::default(),
             taps: Vec::new(),
             message: String::new(),
@@ -494,6 +497,7 @@ impl Nova {
         if self.view.settings_open {
             settings::window(self, &ctx);
         }
+        crate::slicing::window(self, &ctx);
         crate::live::update(self, &ctx);
         self.sync_plan();
         if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 {

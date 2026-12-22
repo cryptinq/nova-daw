@@ -21,7 +21,7 @@ use crate::device_view::{self, CELL, GAP, TITLE, gesture, rows, set_parameters};
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets::{self, NumField, Slide};
-use crate::{automation, params};
+use crate::{automation, pads_view, params};
 
 const NAME: f32 = 28.0 * theme::GRID;
 const FIELD: f32 = 12.0 * theme::GRID;
@@ -44,10 +44,19 @@ pub enum Zones {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Panel {
+    /// Those of a Drum Rack.
+    Pads,
     Macros,
     Variations,
     Chains,
     Devices,
+}
+
+/// What the rows of a Drum Rack show instead of the mixer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Rows {
+    Notes,
+    Sends,
 }
 
 /// Something of a rack that has a name.
@@ -66,6 +75,11 @@ pub struct RackView {
     turned: HashSet<(DeviceId, Panel)>,
     /// What the list of chains shows instead of the mixer.
     zones: HashMap<DeviceId, Zones>,
+    rows: HashMap<DeviceId, Rows>,
+    /// The lowest pad shown, and the last one picked.
+    pub base: HashMap<DeviceId, u8>,
+    pub pad: HashMap<DeviceId, u8>,
+    pub pad_drag: Option<(DeviceId, u8)>,
     /// Racks whose shown chain follows what sounds.
     auto: HashSet<DeviceId>,
     /// The chain shown by each rack.
@@ -123,16 +137,21 @@ fn edit_chains(nova: &mut Nova, ids: &[DeviceId], label: &'static str, f: impl F
 }
 
 /// A chain without a name has that of its first device.
-pub fn chain_name(c: &Chain) -> String {
+pub fn chain_name(p: &Project, c: &Chain) -> String {
     if !c.name_is_auto {
         return c.name.clone();
     }
-    c.devices.first().map_or_else(|| s::CHAIN.to_owned(), |d| params::device_name(d))
+    // What a sampler plays says more than its own name.
+    let sample = c.devices.iter().find_map(|d| crate::sampler_view::sample_name(p, d.native()?));
+    sample.or(c.devices.first().map(|d| params::device_name(d))).unwrap_or_else(|| s::CHAIN.to_owned())
 }
 
 pub fn width(nova: &Nova, d: &Device, r: &Rack, h: f32) -> f32 {
     let v = &nova.device_view.racks;
     let mut w = 2.0 * GAP;
+    if r.kind == RackKind::Drum && v.shows(d.id, Panel::Pads) {
+        w += pads_view::WIDTH + GAP;
+    }
     if v.shows(d.id, Panel::Macros) {
         w += usize::from(r.shown).div_ceil(rows(h)) as f32 * CELL.x + GAP;
     }
@@ -143,7 +162,7 @@ pub fn width(nova: &Nova, d: &Device, r: &Rack, h: f32) -> f32 {
         w += MAPS + GAP;
     }
     if v.shows(d.id, Panel::Chains) {
-        w += LIST + GAP;
+        w += list_width(v, d.id, r) + GAP;
     }
     if v.shows(d.id, Panel::Devices) {
         let devices = v.shown(d.id, r).map(|c| &c.devices[..]).unwrap_or_default();
@@ -152,15 +171,22 @@ pub fn width(nova: &Nova, d: &Device, r: &Rack, h: f32) -> f32 {
     w
 }
 
+/// Wider when there are more sends than fit.
+fn list_width(v: &RackView, id: DeviceId, r: &Rack) -> f32 {
+    let sends = if v.rows.get(&id) == Some(&Rows::Sends) { r.returns.len() } else { 0 };
+    LIST + sends.saturating_sub(3) as f32 * (FIELD + GAP)
+}
+
 pub fn title_buttons(nova: &mut Nova, ui: &mut Ui, id: DeviceId, r: &Rack, label: &str) {
     let th = Theme::current(ui.ctx());
     let of = |what: &str| s::of(what, label);
-    for (panel, glyph, what) in [
+    let pads = (r.kind == RackKind::Drum).then_some((Panel::Pads, icon::GRID_FOUR, s::SHOW_PADS));
+    for (panel, glyph, what) in pads.into_iter().chain([
         (Panel::Macros, icon::SLIDERS_HORIZONTAL, s::SHOW_MACROS),
         (Panel::Variations, icon::CAMERA, s::SHOW_VARIATIONS),
         (Panel::Chains, icon::LIST, s::SHOW_CHAINS),
         (Panel::Devices, icon::SQUARES_FOUR, s::SHOW_DEVICES),
-    ] {
+    ]) {
         let on = nova.device_view.racks.shows(id, panel);
         if widgets::toggle(ui, on, glyph, &of(what), th.accent, what).clicked() {
             nova.device_view.racks.turn(id, panel);
@@ -216,6 +242,10 @@ pub fn body(nova: &mut Nova, ui: &mut Ui, body: Rect, p: &Project, d: &Arc<Devic
         area
     };
     let shows = |nova: &Nova, panel| nova.device_view.racks.shows(d.id, panel);
+    if r.kind == RackKind::Drum && shows(nova, Panel::Pads) {
+        let area = take(ui, pads_view::WIDTH);
+        pads_view::show(nova, ui, area, p, (d.id, r));
+    }
     if shows(nova, Panel::Macros) {
         let per_column = rows(body.height() + TITLE + 2.0 * GAP);
         let area = take(ui, usize::from(r.shown).div_ceil(per_column) as f32 * CELL.x);
@@ -234,7 +264,7 @@ pub fn body(nova: &mut Nova, ui: &mut Ui, body: Rect, p: &Project, d: &Arc<Devic
         maps_ui(nova, ui, area, p, d.id, r);
     }
     if shows(nova, Panel::Chains) {
-        let area = take(ui, LIST);
+        let area = take(ui, list_width(&nova.device_view.racks, d.id, r));
         chains_ui(nova, ui, area, p, track, (d.id, r));
     }
     if shows(nova, Panel::Devices) {
@@ -244,12 +274,18 @@ pub fn body(nova: &mut Nova, ui: &mut Ui, body: Rect, p: &Project, d: &Arc<Devic
             Some(c) => (device_view::Spot::In(Home::Chain(c.id), usize::MAX), &c.devices[..]),
             None => (device_view::Spot::NewChain(d.id), &[][..]),
         };
-        let name = shown.map_or_else(|| s::CHAIN.to_owned(), chain_name);
+        let name = shown.map_or_else(|| s::CHAIN.to_owned(), |c| row_name(p, r, c));
         let color = shown.map_or(color, |c| theme::track_color(c.color));
         ui.scope_builder(UiBuilder::new().max_rect(area).id_salt("devices"), |ui| {
             device_view::row_ui(nova, ui, area.height(), p, (spot, &name, devices), color);
         });
     }
+}
+
+/// A return without a name has its letter.
+fn row_name(p: &Project, r: &Rack, c: &Chain) -> String {
+    let k = r.returns.iter().position(|x| x.id == c.id).filter(|_| c.name_is_auto);
+    k.map_or_else(|| chain_name(p, c), s::return_chain)
 }
 
 /// Shows the chain that sounds, when the one shown does not.
@@ -516,6 +552,10 @@ fn chains_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, p: &Project, track: Track
             ui.spacing_mut().item_spacing.x = GAP / 2.0;
             let zones = nova.device_view.racks.zones.get(&id).copied();
             let mut kinds = vec![(Zones::Select, s::ZONE_CHAIN, s::CHAIN_ZONES)];
+            if r.kind == RackKind::Drum {
+                kinds.clear();
+                rows_toggles(nova, ui, id, r, &label);
+            }
             if r.kind == RackKind::Midi || r.kind == RackKind::Instrument {
                 kinds.insert(0, (Zones::Velocity, s::ZONE_VEL, s::VELOCITY_ZONES));
                 kinds.insert(0, (Zones::Key, s::ZONE_KEY, s::KEY_ZONES));
@@ -548,6 +588,13 @@ fn chains_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, p: &Project, track: Track
         });
     });
     let mut list = area.with_min_y(head.bottom());
+    if r.kind == RackKind::Drum {
+        // Under the others, as many as fit in half of the room.
+        let h = ((r.returns.len() + 1) as f32 * ROW).min(list.height() / 2.0);
+        let returns = list.with_min_y(list.bottom() - h);
+        list.max.y = returns.top();
+        returns_ui(nova, ui, returns, p, track, (id, r));
+    }
     let zones = nova.device_view.racks.zones.get(&id).copied().filter(|_| !r.chains.is_empty());
     if let Some(z) = zones {
         let ruler = list.with_max_y(list.top() + ROW * 0.7).with_min_x(list.left() + NAME);
@@ -576,6 +623,115 @@ fn chains_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, p: &Project, track: Track
     });
 }
 
+/// What the rows of a Drum Rack show.
+fn rows_toggles(nova: &mut Nova, ui: &mut Ui, id: DeviceId, r: &Rack, label: &str) {
+    let th = Theme::current(ui.ctx());
+    let now = nova.device_view.racks.rows.get(&id).copied();
+    let sends = (!r.returns.is_empty()).then_some((Rows::Sends, s::CHAIN_SENDS, s::CHAIN_SENDS_TIP));
+    for (what, text, tip) in [(Rows::Notes, s::CHAIN_IO, s::CHAIN_IO_TIP)].into_iter().chain(sends) {
+        let on = now == Some(what);
+        if widgets::small_toggle(ui, on, text, &s::of(tip, label), th.accent, tip).clicked() {
+            if on {
+                nova.device_view.racks.rows.remove(&id);
+            } else {
+                nova.device_view.racks.rows.insert(id, what);
+            }
+        }
+    }
+}
+
+fn returns_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, p: &Project, track: TrackId, (id, r): (DeviceId, &Rack)) {
+    let th = Theme::current(ui.ctx());
+    ui.painter().line_segment([area.left_top(), area.right_top()], Stroke::new(1.0, th.line));
+    ui.scope_builder(UiBuilder::new().max_rect(area).id_salt("returns"), |ui| {
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.set_height(ROW);
+                text_at(ui, s::RETURN_CHAINS, NAME, th.text2);
+                let more = r.returns.len() < rack::MAX_RETURNS;
+                if more && widgets::icon_button(ui, icon::PLUS, s::CREATE_RETURN, None, s::CREATE_RETURN).clicked() {
+                    let mut new = None;
+                    nova.history.edit(s::CREATE_RETURN, |p| new = rack_edit::add_chain(p, id, true));
+                    if let Some(c) = new {
+                        show_chain(nova, id, c);
+                    }
+                }
+            });
+            for c in &r.returns {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                let mut ui = ui.new_child(UiBuilder::new().max_rect(row).id_salt(c.id));
+                chain_ui(nova, &mut ui, row, p, (track, id, r, c), None);
+            }
+        });
+    });
+}
+
+/// The notes of a drum chain: what plays it, what it plays, what it cuts.
+fn notes_ui(nova: &mut Nova, ui: &mut Ui, (id, c, name): (DeviceId, &Chain, &str)) {
+    let one = c.receive.is_some();
+    let fields =
+        [(s::RECEIVE, c.receive.map_or(-1.0, f64::from), -1.0, true), (s::PLAY_NOTE, f64::from(c.play), 0.0, one)];
+    for (k, (what, v, min, on)) in fields.into_iter().enumerate() {
+        let text = if v < 0.0 { s::ALL_NOTES.to_owned() } else { s::key_name(v as u8) };
+        let first = if k == 0 { v } else { 60.0 };
+        let out = NumField::new(&s::of(what, name), v, min, 127.0)
+            .default_value(first)
+            .text(text)
+            .chars(5)
+            .enabled(on)
+            .show(ui);
+        if out.began {
+            nova.history.begin_gesture(s::UNDO_CHAIN_IO);
+        }
+        if let Some(x) = out.value.map(f64::round) {
+            let ids = affected(nova, c.id);
+            edit_chains(nova, &ids, s::UNDO_CHAIN_IO, |c| {
+                if k == 1 {
+                    c.play = x as u8;
+                } else {
+                    c.receive = (x >= 0.0).then_some(x as u8);
+                }
+            });
+        }
+        if out.ended {
+            nova.history.end_gesture();
+        }
+        let gm = s::percussion(v.max(0.0) as u8).filter(|_| v >= 0.0).unwrap_or_default();
+        out.response.on_hover_text(format!("{what} {gm}"));
+    }
+    let text = c.choke.map_or_else(|| "–".to_owned(), |g| (g + 1).to_string());
+    ui.add_enabled_ui(one, |ui| {
+        widgets::menu_button(ui, &text, &s::of(s::CHOKE, name), FIELD, |ui| {
+            for g in std::iter::once(None).chain((0..rack::CHOKE_GROUPS).map(Some)) {
+                let text = g.map_or_else(|| s::NO_CHOKE.to_owned(), |g| (g + 1).to_string());
+                if ui.selectable_label(c.choke == g, text).clicked() {
+                    let ids = affected(nova, c.id);
+                    edit_chains(nova, &ids, s::UNDO_CHAIN_IO, |c| c.choke = g);
+                    ui.close();
+                }
+            }
+        });
+    });
+    let play = widgets::icon_button(ui, icon::PLAY, &s::of(s::PREVIEW_PAD, name), None, s::PREVIEW_PAD);
+    if play.is_pointer_button_down_on() {
+        pads_view::audition(nova, id, c.receive.unwrap_or(rack::FIRST_PAD));
+    }
+}
+
+/// Lets only these chains be heard, or more of them.
+pub fn solo(nova: &mut Nova, id: DeviceId, ids: &[DeviceId], on: bool, more: bool) {
+    edit_rack(nova, id, s::CHAIN_SOLO, |r| {
+        for x in &mut r.chains {
+            x.solo = if ids.contains(&x.id) { on } else { x.solo && more };
+        }
+    });
+}
+
+pub fn rename_chain(nova: &mut Nova, c: &Chain, name: String) {
+    nova.device_view.racks.rename(Named::Chain(c.id), name);
+}
+
 /// Shows a chain and selects it.
 pub fn show_chain(nova: &mut Nova, rack: DeviceId, chain: DeviceId) {
     let v = &mut nova.device_view;
@@ -593,7 +749,8 @@ fn chain_ui(
     zones: Option<Zones>,
 ) {
     let th = Theme::current(ui.ctx());
-    let name = chain_name(c);
+    let name = row_name(p, r, c);
+    let back_of = r.returns.iter().any(|x| x.id == c.id);
     let selected = nova.device_view.racks.chains.contains(&c.id);
     let shown = nova.device_view.racks.shown(id, r).is_some_and(|x| x.id == c.id);
     let back = ui.interact(row, ui.scope_id().with("chain"), Sense::click_and_drag());
@@ -617,7 +774,7 @@ fn chain_ui(
     if back.double_clicked() {
         nova.device_view.racks.rename(Named::Chain(c.id), name.clone());
     }
-    if back.drag_started_by(egui::PointerButton::Primary) {
+    if back.drag_started_by(egui::PointerButton::Primary) && !back_of {
         nova.device_view.racks.drag = Some(c.id);
     }
     chain_menu(nova, &back, id, c, &name);
@@ -632,6 +789,24 @@ fn chain_ui(
     let rest = row.with_min_x(row.left() + NAME);
     if let Some(z) = zones {
         zone_ui(nova, ui, rest.shrink2(vec2(0.0, 2.0)), (z, c, &name));
+        return;
+    }
+    let what = nova.device_view.racks.rows.get(&id).copied().filter(|_| r.kind == RackKind::Drum && !back_of);
+    if let Some(what) = what {
+        ui.scope_builder(UiBuilder::new().max_rect(rest).id_salt("rows"), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP / 2.0;
+                match what {
+                    Rows::Notes => notes_ui(nova, ui, (id, c, &name)),
+                    Rows::Sends => {
+                        for k in 0..c.sends.len() {
+                            let label = s::of(&s::send_to(k), &name);
+                            mixer_field(nova, ui, p, track, (c.id, rack::SEND + k as u32), &label);
+                        }
+                    }
+                }
+            });
+        });
         return;
     }
     ui.scope_builder(UiBuilder::new().max_rect(rest).id_salt("mixer"), |ui| {
@@ -656,15 +831,12 @@ fn chain_ui(
                     }
                 });
             }
-            let solo = c.solo;
-            if widgets::small_toggle(ui, solo, "S", &s::of(s::CHAIN_SOLO, &name), th.solo, s::CHAIN_SOLO).clicked() {
+            let on = c.solo;
+            let what = s::of(s::CHAIN_SOLO, &name);
+            if !back_of && widgets::small_toggle(ui, on, "S", &what, th.solo, s::CHAIN_SOLO).clicked() {
                 // Alone, unless more are asked for.
                 let more = ui.input(|i| i.modifiers.command);
-                edit_rack(nova, id, s::CHAIN_SOLO, |r| {
-                    for x in &mut r.chains {
-                        x.solo = if ids.contains(&x.id) { !solo } else { x.solo && more };
-                    }
-                });
+                solo(nova, id, &ids, !on, more);
             }
             if r.kind != RackKind::Midi {
                 let level = nova.device_view.meter(c.id);
@@ -720,7 +892,7 @@ fn mixer_field(nova: &mut Nova, ui: &mut Ui, p: &Project, track: TrackId, (id, k
     pick(nova, ui, out.response.rect, which, name);
 }
 
-fn chain_menu(nova: &mut Nova, back: &egui::Response, rack: DeviceId, c: &Chain, name: &str) {
+pub fn chain_menu(nova: &mut Nova, back: &egui::Response, rack: DeviceId, c: &Chain, name: &str) {
     use crate::keymap::Action;
     if back.secondary_clicked() && !nova.device_view.racks.chains.contains(&c.id) {
         show_chain(nova, rack, c.id);
@@ -749,6 +921,10 @@ fn chain_menu(nova: &mut Nova, back: &egui::Response, rack: DeviceId, c: &Chain,
             let ids = affected(nova, c.id);
             edit_chains(nova, &ids, s::UNDO_COLOR, |c| c.color = color);
             ui.close();
+        }
+        let owner = edit::rack_of(nova.project(), c.id).and_then(|d| d.rack());
+        if owner.is_some_and(|r| r.kind == RackKind::Drum) {
+            return;
         }
         for (label, each) in [(s::SPREAD_EQUALLY, None), (s::SPREAD_ONE, Some(1))] {
             if ui.button(label).clicked() {
@@ -967,7 +1143,7 @@ pub fn title_field(nova: &mut Nova, ui: &mut Ui, r: Rect, id: DeviceId) -> bool 
     rename_field(nova, ui, r, Named::Rack(id))
 }
 
-fn paint_text(ui: &Ui, r: Rect, text: &str, color: egui::Color32) {
+pub fn paint_text(ui: &Ui, r: Rect, text: &str, color: egui::Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), theme::body(theme::SIZE_SMALL), color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(r.width());
     let galley = ui.fonts_mut(|f| f.layout_job(job));

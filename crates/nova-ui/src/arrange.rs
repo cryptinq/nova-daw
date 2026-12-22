@@ -1502,6 +1502,12 @@ fn clip_menu(nova: &mut Nova, resp: &egui::Response) {
             }
         }
         crate::takes::clip_items(nova, ui);
+        if let Some(id) = crate::slicing::target(nova)
+            && ui.button(s::SLICE_TO_TRACK_MENU).clicked()
+        {
+            crate::slicing::ask(nova, id);
+            ui.close();
+        }
         ui.separator();
         import_item(nova, ui);
         if let Some(id) = crate::files::midi_clip(nova)

@@ -1618,6 +1618,9 @@ fn draw_keys(nova: &Nova, ui: &Ui, r: Rect, clips: &[Shown]) {
     let p = ui.painter_at(r);
     p.rect_filled(r, 0.0, th.panel);
     let folded = ed.rows.len() < 128;
+    // With a Drum Rack, what each pad plays.
+    let track = active(nova, clips).and_then(|i| nova_core::edit::track_of_clip(nova.project(), clips[i].id));
+    let pads = track.and_then(|t| crate::pads_view::names(nova.project(), t));
     let scale = active(nova, clips).map(|i| clips[i].midi.scale).filter(|s| s.on);
     for (i, &k) in ed.rows.iter().enumerate().skip(ed.top.max(0.0) as usize) {
         let y = ed.y_of(i);
@@ -1625,6 +1628,17 @@ fn draw_keys(nova: &Nova, ui: &Ui, r: Rect, clips: &[Shown]) {
             break;
         }
         let key = Rect::from_min_max(pos2(r.left() + KEYS_WIDTH * 0.45, y), pos2(r.right(), y + ed.key_height));
+        if let Some(pads) = &pads {
+            let row = key.with_min_x(r.left()).shrink2(vec2(0.0, 0.25));
+            let name = &pads[usize::from(k)];
+            p.rect_filled(row, 0.0, if name.is_some() { th.raised } else { th.panel });
+            if ed.key_height >= 9.0 {
+                let ink = if name.is_some() { th.text } else { th.text3 };
+                let text = name.clone().unwrap_or_else(|| s::key_name(k));
+                crate::rack_view::paint_text(ui, row.shrink2(vec2(theme::GRID / 2.0, 0.0)), &text, ink);
+            }
+            continue;
+        }
         let color = if is_black(k) { th.window } else { theme::mix(th.text2, th.text, 0.5) };
         p.rect_filled(key.shrink2(vec2(0.0, 0.25)), 0.0, color);
         if scale.is_some_and(|s| s.contains(k)) {

@@ -47,6 +47,13 @@ pub enum Action {
     ToggleDeviceView,
     /// From the Clip View to the Device View and back.
     SwapDetail,
+    /// The Drum Rack, or its last pad.
+    TogglePad,
+    /// Other pads.
+    PadsUp,
+    PadsDown,
+    PadRowUp,
+    PadRowDown,
     PluginWindows,
     /// The computer keyboard plays notes.
     ComputerKeyboard,
@@ -183,6 +190,9 @@ const fn clip_digit(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { by: Match::Physical, ..clip(action, mods, key) }
 }
 
+/// `Alt`, or `Cmd` on macOS.
+const PAD_ROW: Modifiers = if cfg!(target_os = "macos") { CMD } else { Modifiers::ALT };
+
 const fn dev(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Device, key, mods, by: Match::Logical }
 }
@@ -271,6 +281,11 @@ pub fn default_table() -> Vec<Binding> {
         dev(Action::GroupTracks, CMD, Key::G),
         dev(Action::UngroupTracks, CMD_SHIFT, Key::G),
         dev(Action::Rename, CMD, Key::R),
+        dev(Action::TogglePad, NONE, Key::D),
+        dev(Action::PadsUp, NONE, Key::ArrowUp),
+        dev(Action::PadsDown, NONE, Key::ArrowDown),
+        dev(Action::PadRowUp, PAD_ROW, Key::ArrowUp),
+        dev(Action::PadRowDown, PAD_ROW, Key::ArrowDown),
         bind(Action::Follow, Modifiers { alt: true, ..SHIFT }, Key::F),
         arr(Action::DoubleLength, CMD, Key::ArrowUp),
         arr(Action::HalveLength, CMD, Key::ArrowDown),
