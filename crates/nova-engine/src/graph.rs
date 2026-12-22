@@ -560,10 +560,23 @@ impl NodeMeter {
         }
     }
 
+    fn raise_all(&self, audio: &Stereo<f32>, n: usize) {
+        for (c, ch) in audio.iter().enumerate() {
+            self.raise(c, ch[..n].iter().fold(0.0, |a, s| a.max(s.abs())));
+        }
+    }
+
     fn raise(&self, c: usize, v: f32) {
         // Positive floats compare like their bits.
         self.peak[c].fetch_max(v.to_bits(), Relaxed);
     }
+}
+
+/// Levels at the start of a chain and after each of its devices that is on.
+#[derive(Debug, Default)]
+pub struct ChainMeters {
+    pub input: NodeMeter,
+    pub devices: Vec<(DeviceId, NodeMeter)>,
 }
 
 #[derive(Debug)]
@@ -578,6 +591,7 @@ pub struct GraphState {
     nodes: Vec<RwLock<NodeState>>,
     outs: RwLock<OutState>,
     meters: Vec<(TrackId, NodeMeter)>,
+    chains: Vec<ChainMeters>,
 }
 
 /// Part of a chunk that plays in one piece: `n` samples at `offset`, from `song` in the song.
@@ -647,11 +661,24 @@ impl GraphState {
                 .iter()
                 .map(|n| (n.id, NodeMeter { load: AtomicU32::new(50), ..Default::default() }))
                 .collect(),
+            chains: plan
+                .nodes
+                .iter()
+                .map(|n| ChainMeters {
+                    input: NodeMeter::default(),
+                    devices: n.devices.iter().map(|d| (d.id, NodeMeter::default())).collect(),
+                })
+                .collect(),
         }
     }
 
     pub fn meters(&self) -> &[(TrackId, NodeMeter)] {
         &self.meters
+    }
+
+    /// Levels along the devices of a track.
+    pub fn chain(&self, track: TrackId) -> Option<&ChainMeters> {
+        self.chains.get(self.meters.iter().position(|(id, _)| *id == track)?)
     }
 
     /// Takes the running content of `old`, by track, connection and device. Runs on the audio
@@ -758,6 +785,10 @@ impl GraphState {
             }
             s.fx[c][..n].copy_from_slice(&s.pre[c][..n]);
         }
+        let chain = &self.chains[i];
+        if !np.devices.is_empty() {
+            chain.input.raise_all(&s.fx, n);
+        }
         for (k, (d, dp)) in s.devices.iter_mut().zip(&np.devices).enumerate() {
             for b in &mut s.side {
                 b[..n].fill(0.0);
@@ -788,6 +819,7 @@ impl GraphState {
                 aux: &mut d.aux,
             };
             d.processor.process([&mut l[..n], &mut r[..n]], block);
+            chain.devices[k].1.raise_all(&s.fx, n);
         }
         for (g, t) in s.matrix.iter_mut().zip(np.matrix) {
             g.aim(t, plan.ramp);

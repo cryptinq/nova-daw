@@ -98,12 +98,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 /// Reference plug-ins that fail by themselves, in any host: (bench, start of the name, cause).
-const KNOWN: [(&str, &str, &str); 6] = [
+const KNOWN: [(&str, &str, &str); 7] = [
     ("smoke", "Multi-Sampler", "silent until a sound file is chosen in its window"),
     ("smoke", "Sampler", "silent until a sound file is chosen in its window"),
     ("smoke", "ZamEQ2", "divides 0 by 0 at its default settings; Nova cuts it"),
     ("smoke", "ProM", "refuses the state it saved"),
     ("smoke", "ZamAutoSat", "refuses the state it saved"),
+    ("editors", "ZamEQ2", "divides 0 by 0 at its default settings; Nova cuts it"),
     ("editors", "ProM", "ends the program when a font of older systems is missing"),
 ];
 

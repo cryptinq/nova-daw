@@ -648,3 +648,258 @@ fn a_route_that_loops_cannot_be_chosen() {
         assert!(h.get_by_label(tap).accesskit_node().is_disabled(), "{tap}");
     }
 }
+
+mod fake;
+
+/// Two devices on the first track of the arrangement, one that hides its parameters until they
+/// are chosen, and one that is not installed.
+fn device_harness(scale: f32) -> (Harness<'static, Nova>, fake::Hands) {
+    use nova_core::arrangement::{DeviceKind, SideChain};
+    use nova_core::edit;
+    use nova_core::mixer::Tap;
+    use nova_core::plugin::Plugin;
+    let hands = fake::Hands::default();
+    let mut h = arrangement_harness(scale);
+    h.set_size(egui::vec2(1440.0, 760.0));
+    let n = h.state_mut();
+    n.plugins.rack = fake::rack(&hands);
+    n.plugins.set_catalog(fake::catalog());
+    let tracks: Vec<_> = n.project().tracks.iter().map(|t| t.id).collect();
+    n.history.edit("setup", |p| {
+        for (i, name) in ["Color Box", "Many Knobs", "Not Installed"].into_iter().enumerate() {
+            let mut plugin = Plugin::new(fake::id(name), false);
+            plugin.xy = [Some(1), Some(0)];
+            let d = edit::insert_device(p, tracks[0], i, DeviceKind::Plugin(Box::new(plugin))).unwrap();
+            if i == 0 {
+                let side = SideChain { gain_db: -3.0, ..SideChain::new(tracks[1], Tap::PostFx) };
+                edit::device_mut(p, d).unwrap().sidechain = Some(side);
+            }
+        }
+    });
+    n.arrange.selection = nova_ui::arrange::Selection::Tracks(vec![tracks[0]]);
+    n.device_view.open = true;
+    h.run_steps(3);
+    (h, hands)
+}
+
+fn chain(h: &Harness<'static, Nova>, track: usize) -> Vec<String> {
+    let t = &h.state().project().tracks[track];
+    t.chain.iter().map(|d| d.plugin().unwrap().id.name.clone()).collect()
+}
+
+fn gain_of(h: &Harness<'static, Nova>) -> f64 {
+    let id = h.state().project().tracks[0].chain[0].id;
+    h.state().plugins.rack.get(id).unwrap().value(0)
+}
+
+#[test]
+fn device_view() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let (mut h, _) = device_harness(scale);
+        let first = h.state().project().tracks[0].chain[0].id;
+        h.state_mut().device_view.selected = vec![first];
+        h.run_steps(2);
+        assert_named(&h);
+        h.snapshot(format!("device_view_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn a_gesture_in_the_plugin_window_is_one_undo_step() {
+    use nova_plugins::instance::Gesture;
+    let (mut h, hands) = device_harness(1.0);
+    let send = |g| hands.borrow_mut().push(("Color Box".to_owned(), g));
+    send(Gesture::Begin(0));
+    for v in [0.8, 0.6, 0.4] {
+        send(Gesture::Value(0, v));
+        h.run_steps(1);
+    }
+    send(Gesture::End(0));
+    h.run_steps(2);
+    assert_eq!(gain_of(&h), 0.4);
+    let value = |h: &Harness<'static, Nova>| {
+        h.state().project().tracks[0].chain[0].plugin().unwrap().now.values.get(&0).copied()
+    };
+    assert_eq!(value(&h), Some(0.4));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!((value(&h), gain_of(&h)), (None, 1.0));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
+    h.run_steps(2);
+    assert_eq!((value(&h), gain_of(&h)), (Some(0.4), 0.4));
+    // A plug-in that does not say when a move ends: half a second without a value ends it.
+    for v in [0.5, 0.7] {
+        send(Gesture::Value(0, v));
+        h.run_steps(1);
+    }
+    h.run_steps(40);
+    send(Gesture::Value(0, 0.9));
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(gain_of(&h), 0.7);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(gain_of(&h), 0.4);
+}
+
+#[test]
+fn a_parameter_bar_reaches_the_plugin_and_the_sound() {
+    let (mut h, _) = device_harness(1.0);
+    let r = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Gain").rect();
+    drag(&mut h, r.center(), r.center() - egui::vec2(60.0, 0.0));
+    let after = gain_of(&h);
+    assert!((after - 0.5).abs() < 0.03, "{after}");
+    assert_eq!(h.state().history.undo_label(), Some("Change Parameter"));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(gain_of(&h), 1.0);
+}
+
+#[test]
+fn devices_are_moved_copied_and_deleted() {
+    let (mut h, _) = device_harness(1.0);
+    let title = |h: &Harness<'static, Nova>, name: &str| {
+        let r = h.get_all_by_label(name).next().unwrap().rect();
+        egui::pos2(r.left() + 60.0, r.center().y)
+    };
+    let (a, b) = (title(&h, "Color Box"), title(&h, "Many Knobs"));
+    drag(&mut h, b, a - egui::vec2(40.0, 0.0));
+    assert_eq!(chain(&h, 0), ["Many Knobs", "Color Box", "Not Installed"]);
+    // Onto the header of the second track.
+    let header = h.get_by_label(&format!("Solo of {}", h.state().project().tracks[1].name)).rect().center();
+    let at = title(&h, "Many Knobs");
+    drag(&mut h, at, header);
+    assert_eq!(
+        (chain(&h, 0), chain(&h, 1)),
+        (vec!["Color Box".into(), "Not Installed".into()], vec!["Many Knobs".to_owned()])
+    );
+    // The one with a side-chain from the second track cannot go there.
+    let at = title(&h, "Color Box");
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    h.get_all_by_label("Color Box").next().unwrap().click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::D);
+    h.run_steps(2);
+    assert_eq!(chain(&h, 0), ["Color Box", "Color Box", "Not Installed"]);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!(chain(&h, 0), ["Color Box", "Not Installed"]);
+}
+
+#[test]
+fn moved_controls_join_the_panel_while_configuring() {
+    use nova_plugins::instance::Gesture;
+    let (mut h, hands) = device_harness(1.0);
+    h.get_by_label("Configure of Many Knobs").click();
+    h.run_steps(2);
+    for k in [150, 7, 150] {
+        hands.borrow_mut().push(("Many Knobs".to_owned(), Gesture::Value(k, 0.3)));
+        h.run_steps(2);
+    }
+    let panel = |h: &Harness<'static, Nova>| h.state().project().tracks[0].chain[1].plugin().unwrap().panel.clone();
+    assert_eq!(panel(&h), Some(vec![150, 7]));
+    h.get_by_label("Parameter 150").click();
+    h.run_steps(2);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!(panel(&h), Some(vec![7]));
+    assert_eq!(chain(&h, 0).len(), 3);
+}
+
+#[test]
+fn compare_switches_between_two_settings() {
+    let (mut h, _) = device_harness(1.0);
+    let id = h.state().project().tracks[0].chain[0].id;
+    let set = |h: &mut Harness<'static, Nova>, v| {
+        nova_ui::device_view::set_parameter(h.state_mut(), id, 0, v);
+        h.run_steps(2);
+    };
+    let swap = |h: &mut Harness<'static, Nova>| {
+        h.get_by_label("A/B of Color Box").click();
+        h.run_steps(3);
+    };
+    set(&mut h, 0.8);
+    swap(&mut h);
+    set(&mut h, 0.2);
+    swap(&mut h);
+    assert_eq!(gain_of(&h), 0.8);
+    swap(&mut h);
+    assert_eq!(gain_of(&h), 0.2);
+}
+
+#[test]
+fn a_saved_project_keeps_the_state_of_its_plugins() {
+    let (mut h, hands) = device_harness(1.0);
+    let id = h.state().project().tracks[0].chain[0].id;
+    let missing = h.state().project().tracks[0].chain[2].clone();
+    nova_ui::device_view::set_parameter(h.state_mut(), id, 0, 0.35);
+    h.run_steps(2);
+    let path = test_dir().join(format!("states-{}.nova", std::process::id()));
+    nova_ui::files::save_to(h.state_mut(), &path);
+    let mut again = arrangement_harness(1.0);
+    again.state_mut().plugins.rack = fake::rack(&hands);
+    again.state_mut().plugins.set_catalog(fake::catalog());
+    nova_ui::files::open(again.state_mut(), &path);
+    again.run_steps(3);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(gain_of(&again), 0.35);
+    assert_eq!(again.state().project().tracks[0].chain[2], missing);
+}
+
+#[test]
+fn duplicating_a_track_copies_its_devices() {
+    let (mut h, _) = device_harness(1.0);
+    let id = h.state().project().tracks[0].chain[0].id;
+    nova_ui::device_view::set_parameter(h.state_mut(), id, 0, 0.35);
+    h.state_mut().view.focus = nova_ui::keymap::Context::Arrangement;
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::D);
+    h.run_steps(3);
+    assert_eq!(chain(&h, 1), chain(&h, 0));
+    let copy = h.state().project().tracks[1].chain[0].id;
+    assert_ne!(copy, id);
+    assert_eq!(h.state().plugins.rack.get(copy).unwrap().value(0), 0.35);
+}
+
+#[test]
+fn an_effect_is_added_from_the_search_field() {
+    let (mut h, _) = device_harness(1.0);
+    let ids: Vec<_> = h.state().project().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Tracks(vec![ids[1]]);
+    h.run_steps(2);
+    h.get_by_label("Add Plug-in").click();
+    h.run_steps(3);
+    // Instruments are not offered on an audio track.
+    assert!(h.query_by_label("Test Synth").is_none());
+    h.event(egui::Event::Text("color".into()));
+    h.run_steps(2);
+    assert!(h.query_by_label("Many Knobs").is_none());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(chain(&h, 1), ["Color Box"]);
+    let new = h.state().project().tracks[1].chain[0].id;
+    assert!(h.state().plugins.window_open(new));
+}
+
+#[test]
+fn plugin_settings() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = harness(scale, |n| {
+            n.view.settings_open = true;
+            n.view.settings_tab = nova_ui::settings::Tab::Plugins;
+            let mut c = fake::catalog();
+            c.insert("/nowhere/Broken.vst3".into(), Err(nova_plugins::catalog::Failure::Crash));
+            n.plugins.set_catalog(c);
+        });
+        h.set_size(egui::vec2(1440.0, 560.0));
+        h.run_steps(3);
+        assert_named(&h);
+        h.snapshot(format!("settings_plugins_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}

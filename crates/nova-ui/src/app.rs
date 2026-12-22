@@ -74,6 +74,7 @@ pub struct ViewState {
     pub insert: Ticks,
     pub settings_open: bool,
     pub settings: settings::Cache,
+    pub settings_tab: settings::Tab,
     /// Recent tap times, seconds.
     pub taps: Vec<f64>,
     /// Shown in the status bar.
@@ -96,6 +97,7 @@ impl Default for ViewState {
             insert: Ticks::ZERO,
             settings_open: false,
             settings: settings::Cache::default(),
+            settings_tab: Default::default(),
             taps: Vec::new(),
             message: String::new(),
             file: None,
@@ -114,6 +116,8 @@ pub struct Nova {
     pub arrange: crate::arrange::ArrangeState,
     pub clip_view: crate::clip_view::ClipViewState,
     pub mixer: crate::strip::MixerView,
+    pub device_view: crate::device_view::DeviceViewState,
+    pub plugins: crate::plugins::PluginHost,
     pub media: crate::media::Media,
     pub audio: Box<dyn AudioPort>,
     pub status: Status,
@@ -122,6 +126,7 @@ pub struct Nova {
     sent_revision: Option<u64>,
     sent_rate: u32,
     sent_media: u64,
+    sent_rack: u64,
     styled: bool,
     /// History revision at the last save.
     pub saved_revision: u64,
@@ -142,6 +147,8 @@ impl Nova {
             arrange: crate::arrange::ArrangeState::default(),
             clip_view: crate::clip_view::ClipViewState::default(),
             mixer: Default::default(),
+            device_view: Default::default(),
+            plugins: Default::default(),
             media: crate::media::Media::default(),
             audio,
             status: Status::default(),
@@ -150,6 +157,7 @@ impl Nova {
             sent_revision: None,
             sent_rate: 0,
             sent_media: 0,
+            sent_rack: 0,
             styled: false,
             saved_revision: 0,
         }
@@ -189,6 +197,7 @@ impl Nova {
 
     /// Sends a new plan when the document, the settings or the device rate changed.
     fn sync_plan(&mut self) {
+        crate::plugins::sync(self);
         let rate = self.rate();
         self.media.sync(self.history.project(), rate);
         self.media.poll();
@@ -196,19 +205,23 @@ impl Nova {
         if self.sent_revision == Some(self.history.revision())
             && self.sent_rate == rate
             && self.sent_media == self.media.version()
+            && self.sent_rack == self.plugins.rack.version()
             && self.sent_options == opts
         {
             return;
         }
-        if self.sent_media != self.media.version() {
+        if self.sent_media != self.media.version() || self.sent_rack != self.plugins.rack.version() {
             self.compiler.library_changed();
         }
-        let update = self.compiler.compile(self.history.project(), rate, self.media.library(), opts);
+        let mut library = self.media.library().clone();
+        library.hosted = self.plugins.rack.hosted().clone();
+        let update = self.compiler.compile(self.history.project(), rate, &library, opts);
         if self.audio.send(Command::Plan(update.clone())) || self.audio.device().is_none() {
             self.compiler.sent(&update);
             self.sent_revision = Some(self.history.revision());
             self.sent_rate = rate;
             self.sent_media = self.media.version();
+            self.sent_rack = self.plugins.rack.version();
             self.sent_options = opts;
         }
     }
@@ -267,11 +280,22 @@ impl Nova {
                 self.clip_view.open = !self.clip_view.open;
                 self.view.focus = Context::Arrangement;
             }
+            Action::ToggleDeviceView => {
+                self.device_view.open = !self.device_view.open;
+                self.view.focus = if self.device_view.open { Context::Device } else { Context::Arrangement };
+            }
+            Action::SwapDetail => {
+                let device = !self.device_view.open;
+                (self.device_view.open, self.clip_view.open) = (device, !device);
+                self.view.focus = if device { Context::Device } else { Context::Clip };
+            }
+            Action::PluginWindows => self.plugins.toggle_all_windows(),
             Action::ToggleMixer => self.mixer.open = !self.mixer.open,
             Action::MixerIo => self.mixer.io = !self.mixer.io,
             Action::MixerSends => self.mixer.sends = !self.mixer.sends,
             Action::MixerReturns => self.mixer.returns = !self.mixer.returns,
             other if self.view.focus == Context::Clip && crate::clip_view::run(self, other) => {}
+            other if self.view.focus == Context::Device && crate::device_view::run(self, other) => {}
             other => crate::commands::run(self, other),
         }
     }
@@ -308,6 +332,8 @@ impl Nova {
         }
         self.audio.collect();
         self.status = self.audio.status();
+        crate::plugins::update(self, &ctx);
+        self.arrange.start_frame();
         crate::strip::update(self, ctx.input(|i| i.stable_dt));
         let th = Theme::current(&ctx);
 
@@ -319,6 +345,14 @@ impl Nova {
             .exact_size(theme::STATUS_BAR_HEIGHT)
             .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
             .show(ui, |ui| self.status_bar(ui));
+        if self.device_view.open {
+            egui::Panel::bottom("device-view")
+                .exact_size(self.device_view.height)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(th.panel))
+                .show(ui, |ui| crate::device_view::show(self, ui));
+        }
         if self.clip_view.open {
             egui::Panel::bottom("clip-view")
                 .exact_size(self.clip_view.height)
@@ -366,12 +400,17 @@ impl Nova {
         ui.horizontal_centered(|ui| {
             let msg = match self.audio.device().and_then(|d| d.error) {
                 Some(e) => strings::audio_error(&e),
+                None if self.plugins.scanning().is_some_and(|(_, of)| of > 0) => {
+                    let (n, of) = self.plugins.scanning().unwrap_or_default();
+                    strings::scanning(n, of)
+                }
                 None if self.media.busy() > 0 => strings::decoding(self.media.busy()),
                 None => self.view.message.clone(),
             };
             ui.label(egui::RichText::new(msg).color(th.text2).font(theme::body(theme::SIZE_SMALL)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (action, on, name, tip) in [
+                    (Action::ToggleDeviceView, self.device_view.open, strings::DEVICE_VIEW, strings::DEVICE_VIEW_TIP),
                     (Action::ToggleClipView, self.clip_view.open, strings::CLIP_VIEW, strings::CLIP_VIEW_TIP),
                     (Action::ToggleMixer, self.mixer.open, strings::MIXER, strings::MIXER_TIP),
                 ] {

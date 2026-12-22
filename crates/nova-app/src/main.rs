@@ -17,6 +17,10 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    // Nova examines plug-ins in other processes of itself.
+    if let Some(code) = nova_plugins::catalog::run_probe() {
+        std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 });
+    }
     let project = match std::env::args().nth(1) {
         Some(path) => match nova_project::load(std::path::Path::new(&path)) {
             Ok(p) => p,
@@ -47,7 +51,9 @@ fn main() -> eframe::Result {
             {
                 nova_ui::wave_gpu::enable(&cc.egui_ctx);
             }
-            Ok(Box::new(App { nova: Nova::new(project, Box::new(audio)) }))
+            let mut nova = Nova::new(project, Box::new(audio));
+            nova.plugins = nova_ui::plugins::PluginHost::from_disk();
+            Ok(Box::new(App { nova }))
         }),
     )
 }

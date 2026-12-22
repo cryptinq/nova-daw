@@ -174,6 +174,9 @@ pub struct ArrangeState {
     lanes_rect: Rect,
     /// Peaks as uploaded to the GPU, rebuilt when the media change.
     gpu_upload: Option<Arc<crate::wave_gpu::Upload>>,
+    /// Where the headers and strips of the tracks were drawn, in the last frame and in this
+    /// one: a device can be dropped on them.
+    areas: [Vec<(TrackId, Rect)>; 2],
 }
 
 impl Default for ArrangeState {
@@ -190,6 +193,7 @@ impl Default for ArrangeState {
             clipboard: None,
             wave_zoom: 1.0,
             gpu_upload: None,
+            areas: Default::default(),
             renaming: None,
             mark: Default::default(),
             mark_text: None,
@@ -1320,6 +1324,7 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
     crate::widgets::vertical_meter(ui, bars.intersect(area), &nova.mixer.meter(t.id), crate::strip::clips(t));
 
     // Behind the controls: selection, menu, dragging.
+    nova.arrange.add_area(t.id, row.intersect(area));
     let back = ui.interact(row.intersect(area), ui.scope_id().with(("header", t.id)), Sense::click_and_drag());
     if back.clicked() {
         select_track(nova, t.id, ui.input(|i| i.modifiers));
@@ -1538,6 +1543,20 @@ pub fn select_track(nova: &mut Nova, id: TrackId, mods: egui::Modifiers) {
 }
 
 impl ArrangeState {
+    pub fn start_frame(&mut self) {
+        self.areas.swap(0, 1);
+        self.areas[1].clear();
+    }
+
+    pub fn add_area(&mut self, t: TrackId, r: Rect) {
+        self.areas[1].push((t, r));
+    }
+
+    /// Track whose header or strip is under `pos`.
+    pub fn track_under(&self, pos: Pos2) -> Option<(TrackId, Rect)> {
+        self.areas[0].iter().find(|(_, r)| r.contains(pos)).copied()
+    }
+
     pub fn lanes(&self) -> Rect {
         self.lanes_rect
     }

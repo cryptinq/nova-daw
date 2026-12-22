@@ -85,7 +85,9 @@ pub const DEACTIVATE: &str = "Deactivate Clip(s)";
 pub const CROP: &str = "Crop Clip(s)";
 pub const FADE: &str = "Create Fade In/Out";
 pub const DELETE: &str = "Delete";
+pub const CUT: &str = "Cut";
 pub const COPY: &str = "Copy";
+pub const PASTE: &str = "Paste";
 pub const FOLD_TRACK: &str = "Fold or unfold the track";
 pub const TRACK_ACTIVATOR: &str = "Track Activator";
 pub const RENAME: &str = "Rename";
@@ -257,6 +259,88 @@ pub fn external_pair(first: u16) -> String {
 
 pub fn external_mono(channel: u16) -> String {
     format!("Ext. Out {channel}")
+}
+
+// Device View and plug-ins.
+pub const DEVICE_VIEW: &str = "Device";
+pub const DEVICE_VIEW_TIP: &str = "Show or hide the Device View";
+pub const NO_DEVICE: &str = "No device on this track";
+pub const NO_TRACK: &str = "Select a track to see its devices";
+pub const ADD_PLUGIN: &str = "Add Plug-in";
+pub const SEARCH_PLUGINS: &str = "Search plug-ins";
+pub const NO_PLUGIN_FOUND: &str = "No audio effect plug-in found";
+pub const DEVICE_ACTIVATOR: &str = "Device Activator";
+pub const PLUGIN_WINDOW: &str = "Plug-in window";
+pub const SHOW_PARAMETERS: &str = "Show parameters";
+pub const CONFIGURE: &str = "Configure";
+pub const CONFIGURE_TIP: &str =
+    "Choose the parameters: those moved in the plug-in's window are added, drag to order, Delete to remove";
+pub const CONFIGURE_EMPTY: &str = "Click Configure, then move a control in the plug-in's window";
+pub const CONFIGURE_NOW: &str = "Move a control in the plug-in's window to add it here";
+pub const PRESETS: &str = "Presets";
+pub const LOAD_PRESET: &str = "Load Preset...";
+pub const SAVE_PRESET: &str = "Save Preset...";
+pub const COMPARE: &str = "A/B";
+pub const COMPARE_TIP: &str = "Compare two versions of this device's settings";
+pub const COPY_TO_OTHER: &str = "Copy to the Other Version";
+pub const XY_PAD: &str = "X-Y pad";
+pub const AXIS_X: &str = "X axis";
+pub const AXIS_Y: &str = "Y axis";
+pub const NO_PARAMETER: &str = "None";
+pub const SIDECHAIN: &str = "Sidechain";
+pub const SIDECHAIN_SOURCE: &str = "Sidechain source";
+pub const SIDECHAIN_TAP: &str = "Sidechain tap point";
+pub const SIDECHAIN_GAIN: &str = "Sidechain gain";
+pub const SIDECHAIN_MIX: &str = "Sidechain mix";
+pub const SIDECHAIN_MUTE: &str = "Mute sidechain source";
+pub const MIX: &str = "Mix";
+pub const MUTE: &str = "Mute";
+pub const LEVEL: &str = "Level";
+pub const CHAIN_INPUT: &str = "Chain input level";
+pub const PLUGIN_MISSING: &str = "This plug-in is not installed. Its settings are kept.";
+pub const PLUGIN_FAULTY: &str = "This plug-in produced invalid audio and was silenced.";
+pub const RESTART: &str = "Restart";
+pub const UNDO_ADD_DEVICE: &str = "Add Device";
+pub const UNDO_DELETE_DEVICE: &str = "Delete Device";
+pub const UNDO_MOVE_DEVICE: &str = "Move Device";
+pub const UNDO_COPY_DEVICE: &str = "Copy Device";
+pub const UNDO_DEVICE_ACTIVATOR: &str = "Toggle Device";
+pub const UNDO_PARAMETER: &str = "Change Parameter";
+pub const UNDO_PLUGIN_CHANGE: &str = "Change Plug-in Settings";
+pub const UNDO_LOAD_PRESET: &str = "Load Preset";
+pub const UNDO_COMPARE: &str = "Switch A/B";
+pub const UNDO_CONFIGURE: &str = "Configure Parameters";
+pub const UNDO_SIDECHAIN: &str = "Change Sidechain";
+pub const TAB_PLUGINS: &str = "Plug-ins";
+pub const SYSTEM_FOLDERS: &str = "Use the system's plug-in folders";
+pub const VST3_FOLDER: &str = "VST3 custom folder";
+pub const VST2_FOLDER: &str = "VST2 custom folder";
+pub const CHOOSE: &str = "Choose...";
+pub const CLEAR: &str = "Clear";
+pub const RESCAN: &str = "Rescan";
+pub const RESCAN_TIP: &str = "Looks for new and changed plug-ins. With Alt held, examines all of them again";
+pub const SET_ASIDE: &str = "Set aside";
+pub const RETRY: &str = "Retry";
+pub const SCAN_CRASHED: &str = "crashed";
+pub const SCAN_TIMEOUT: &str = "did not answer in time";
+pub const MULTIPLE_WINDOWS: &str = "Multiple plug-in windows";
+pub const HIDE_WINDOWS: &str = "Hide plug-in windows of tracks that are not selected";
+pub const AUTO_OPEN: &str = "Open the window of a plug-in when it is added";
+
+pub fn scanning(n: usize, of: usize) -> String {
+    format!("Scanning plug-ins: {n} of {of}")
+}
+
+pub fn plugins_found(n: usize) -> String {
+    format!("{n} plug-ins")
+}
+
+pub fn plugin_output(device: &str, bus: usize) -> String {
+    format!("{device}: output {}", bus + 1)
+}
+
+pub fn plugin_failed(why: &str) -> String {
+    format!("This plug-in could not be used: {why}")
 }
 
 // Clip View.

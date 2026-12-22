@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use nova_core::arrangement::TrackId;
+use nova_core::arrangement::{DeviceId, TrackId};
 use nova_core::history::History;
 use nova_core::project::Project;
 use nova_core::time::Ticks;
@@ -33,6 +33,12 @@ fn view_json(nova: &Nova) -> Value {
             "exclusive_solo": m.exclusive_solo, "exclusive_arm": m.exclusive_arm,
             "solo_in_place": nova.view.solo_in_place, "compensation": nova.view.compensation,
         },
+        "device_view": {
+            "open": nova.device_view.open, "height": nova.device_view.height,
+            "folded": nova.device_view.folded.iter().map(|d| d.0).collect::<Vec<u64>>(),
+            "compact": nova.device_view.compact.iter().map(|d| d.0).collect::<Vec<u64>>(),
+        },
+        "windows": nova.plugins.positions.iter().map(|(d, at)| (d.0.to_string(), *at)).collect::<HashMap<_, _>>(),
         "follow": a.follow.on,
         "wave_zoom": a.wave_zoom,
         "grid": { "adaptive": a.grid.adaptive, "level": a.grid.level, "triplet": a.grid.triplet, "snap": a.grid.snap },
@@ -88,6 +94,17 @@ fn apply_view(nova: &mut Nova, v: &Value) {
     nova.clip_view.open = c["open"].as_bool().unwrap_or(false);
     let (lo, hi) = (crate::clip_view::MIN_HEIGHT, crate::clip_view::MAX_HEIGHT);
     nova.clip_view.height = c["height"].as_f64().map_or(crate::clip_view::DEFAULT_HEIGHT, |h| h as f32).clamp(lo, hi);
+    let d = &v["device_view"];
+    let ids = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(DeviceId)).collect();
+    let (lo, hi) = (crate::device_view::MIN_HEIGHT, crate::device_view::MAX_HEIGHT);
+    let view = &mut nova.device_view;
+    view.open = d["open"].as_bool().unwrap_or(false);
+    view.height = d["height"].as_f64().map_or(crate::device_view::DEFAULT_HEIGHT, |h| h as f32).clamp(lo, hi);
+    (view.folded, view.compact) = (ids(&d["folded"]), ids(&d["compact"]));
+    if let Some(w) = v["windows"].as_object() {
+        let at = |v: &Value| Some((v[0].as_i64()? as i32, v[1].as_i64()? as i32));
+        nova.plugins.positions = w.iter().filter_map(|(k, v)| Some((DeviceId(k.parse().ok()?), at(v)?))).collect();
+    }
     nova.view.insert = Ticks(v["insert"].as_i64().unwrap_or(0));
 }
 
@@ -98,6 +115,8 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     nova.arrange = ArrangeState::default();
     nova.arrange.selection = Selection::None;
     nova.clip_view = Default::default();
+    nova.device_view = Default::default();
+    nova.plugins.close_project();
     nova.view.insert = Ticks::ZERO;
     nova.view.file = file;
     nova.saved_revision = nova.history.revision();
@@ -171,7 +190,9 @@ pub fn save(nova: &mut Nova, as_new: bool) {
 }
 
 pub fn save_to(nova: &mut Nova, path: &Path) {
-    match nova_project::save_with_view(nova.project(), &view_json(nova), path) {
+    // The plug-ins give their complete state.
+    let project = nova.plugins.rack.stamp(nova.project());
+    match nova_project::save_with_view(&project, &view_json(nova), path) {
         Ok(()) => {
             nova.view.file = Some(path.to_path_buf());
             nova.saved_revision = nova.history.revision();

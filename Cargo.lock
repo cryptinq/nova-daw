@@ -2146,6 +2146,7 @@ dependencies = [
  "nova-core",
  "nova-engine",
  "nova-io",
+ "nova-plugins",
  "nova-project",
  "nova-ui",
 ]
@@ -2244,8 +2245,10 @@ dependencies = [
  "nova-core",
  "nova-engine",
  "nova-io",
+ "nova-plugins",
  "nova-project",
  "rfd",
+ "serde",
  "serde_json",
 ]
 

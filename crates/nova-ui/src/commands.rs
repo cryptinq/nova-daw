@@ -61,6 +61,27 @@ pub fn run(nova: &mut Nova, action: Action) {
                 }
             }
         },
+        Action::Duplicate if matches!(nova.arrange.selection, Selection::Tracks(_)) => {
+            let Selection::Tracks(ids) = nova.arrange.selection.clone() else { return };
+            // A copied group brings its tracks along.
+            let inside = |t: TrackId| {
+                let mut up = p.track(t).and_then(|t| t.parent);
+                while let Some(g) = up {
+                    if ids.contains(&g) {
+                        return true;
+                    }
+                    up = p.track(g).and_then(|t| t.parent);
+                }
+                false
+            };
+            let roots: Vec<TrackId> = ids.iter().filter(|t| !inside(**t)).copied().collect();
+            let copies: Vec<TrackId> = crate::plugins::edit_with_states(nova, s::UNDO_DUPLICATE_TRACK, |p| {
+                roots.iter().filter_map(|t| edit::duplicate_track(p, *t)).collect()
+            });
+            if !copies.is_empty() {
+                nova.arrange.selection = Selection::Tracks(copies);
+            }
+        }
         Action::Duplicate => {
             if let Some((range, tracks)) = span.filter(|(r, _)| !r.is_empty()) {
                 let was_clips = matches!(nova.arrange.selection, Selection::Clips(_));

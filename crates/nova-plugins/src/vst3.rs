@@ -7,13 +7,14 @@
 use std::path::Path;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nova_core::plugin::Blob;
 use nova_engine::graph::{Block, CHUNK, Hosted, Processor};
 use vst3_host::Vst3Host;
 use vst3_host::audio::{BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent};
-use vst3_host::plugin::{ControlLink, ParameterEditKind, Plugin, ProcessMode, TransportPosition};
+use vst3_host::plugin::{ControlLink, ParameterEdit, ParameterEditKind, Plugin, ProcessMode, TransportPosition};
 
 use crate::catalog::Entry;
 use crate::instance::{Gesture, Instance, Link, News, Param, silence};
@@ -110,14 +111,11 @@ impl Processor for Handle {
             drop(plugin);
             return silence([l, r], block.aux);
         }
+        link.blocks.fetch_add(1, Release);
         plugin.drain_heard_parameter_edits(|_, e| {
-            let g = match (&e.kind, e.value) {
-                (ParameterEditKind::ValueChange, Some(v)) => Gesture::Value(e.id, v),
-                (ParameterEditKind::BeginGesture, _) => Gesture::Begin(e.id),
-                (ParameterEditKind::EndGesture, _) => Gesture::End(e.id),
-                _ => return,
-            };
-            let _ = link.gestures.push(g);
+            if let Some(g) = gesture(e) {
+                let _ = link.gestures.push(g);
+            }
         });
         if plugin.take_waiting_messages() {
             link.attention.store(true, Release);
@@ -144,6 +142,18 @@ impl Processor for Handle {
     }
 }
 
+fn gesture(e: &ParameterEdit) -> Option<Gesture> {
+    Some(match (&e.kind, e.value) {
+        (ParameterEditKind::ValueChange, Some(v)) => Gesture::Value(e.id, v),
+        (ParameterEditKind::BeginGesture, _) => Gesture::Begin(e.id),
+        (ParameterEditKind::EndGesture, _) => Gesture::End(e.id),
+        _ => return None,
+    })
+}
+
+/// Without a block for this long, the plug-in is not running: the device is off, or the audio.
+const STOPPED: Duration = Duration::from_millis(200);
+
 #[cfg(target_os = "linux")]
 type Window = crate::x11::Window;
 #[cfg(not(target_os = "linux"))]
@@ -157,6 +167,8 @@ pub(crate) struct Vst3 {
     params: Vec<Param>,
     window: Option<Window>,
     side_input: bool,
+    /// Blocks processed at the last poll that saw a new one, and when.
+    ran: (u32, Instant),
     /// Keeps the module's host context for as long as the plug-in.
     _host: Vst3Host,
 }
@@ -225,6 +237,7 @@ pub(crate) fn load(entry: &Entry, rate: u32) -> Result<Box<dyn Instance>, String
         control,
         window: None,
         side_input,
+        ran: (0, Instant::now()),
         _host: host,
     }))
 }
@@ -284,6 +297,15 @@ impl Instance for Vst3 {
     fn poll(&mut self) -> News {
         self.control.service();
         let mut news = News { gestures: self.shared.link.take_gestures(), ..Default::default() };
+        let blocks = self.shared.link.blocks.load(Acquire);
+        if blocks != self.ran.0 {
+            self.ran = (blocks, Instant::now());
+        } else if self.ran.1.elapsed() > STOPPED {
+            // The gestures come with the blocks: with none, they are taken here.
+            if let Some(mut p) = self.plugin.as_ref().and_then(|p| p.try_lock().ok()) {
+                news.gestures.extend(p.take_parameter_edits().iter().filter_map(gesture));
+            }
+        }
         if let Some(w) = &self.window {
             #[cfg(target_os = "linux")]
             let closed = {
@@ -291,7 +313,9 @@ impl Instance for Vst3 {
                 if let Some((x, y)) = self.control.take_editor_resize_request() {
                     w.resize(x, y);
                 }
-                w.closed()
+                let asked = w.events();
+                news.space = asked.space;
+                asked.close
             };
             #[cfg(not(target_os = "linux"))]
             let closed = {

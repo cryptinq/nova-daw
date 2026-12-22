@@ -44,6 +44,16 @@ fn survive_errors() {
     });
 }
 
+/// Key code of the space bar, the same on every layout.
+const SPACE_KEY: u8 = 65;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Asked {
+    pub close: bool,
+    /// A key only comes up to this window when the editor inside does not take it.
+    pub space: bool,
+}
+
 pub(crate) struct Window {
     connection: xcb::Connection,
     window: x::Window,
@@ -87,7 +97,10 @@ impl Window {
             border_width: 0,
             class: x::WindowClass::InputOutput,
             visual,
-            value_list: &[x::Cw::BackPixel(black), x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY)],
+            value_list: &[
+                x::Cw::BackPixel(black),
+                x::Cw::EventMask(x::EventMask::STRUCTURE_NOTIFY | x::EventMask::KEY_PRESS),
+            ],
         };
         connection.send_and_check_request(&create).map_err(text)?;
         let mode = x::PropMode::Replace;
@@ -144,17 +157,21 @@ impl Window {
         Some((r.dst_x() as i32, r.dst_y() as i32))
     }
 
-    /// Handles the waiting events; whether the user asked to close.
-    pub fn closed(&self) -> bool {
+    /// Handles the waiting events; what the user asked for.
+    pub fn events(&self) -> Asked {
+        let mut asked = Asked::default();
         while let Ok(Some(event)) = self.connection.poll_for_event() {
+            if let xcb::Event::X(x::Event::KeyPress(e)) = &event {
+                asked.space |= e.detail() == SPACE_KEY && e.state().is_empty();
+            }
             if let xcb::Event::X(x::Event::ClientMessage(e)) = event
                 && let x::ClientMessageData::Data32([what, ..]) = e.data()
                 && what == self.delete.resource_id()
             {
-                return true;
+                asked.close = true;
             }
         }
-        false
+        asked
     }
 }
 

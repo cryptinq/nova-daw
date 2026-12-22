@@ -42,6 +42,10 @@ pub enum Action {
     UngroupTracks,
     Solo,
     Arm,
+    ToggleDeviceView,
+    /// From the Clip View to the Device View and back.
+    SwapDetail,
+    PluginWindows,
     ToggleMixer,
     MixerIo,
     MixerSends,
@@ -92,6 +96,8 @@ pub enum Context {
     Arrangement,
     /// The Clip View has it.
     Clip,
+    /// The Device View has it.
+    Device,
 }
 
 /// How the key is matched.
@@ -126,6 +132,10 @@ const fn arr_digit(action: Action, mods: Modifiers, key: Key) -> Binding {
 
 const fn clip(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Clip, key, mods, by: Match::Logical }
+}
+
+const fn dev(action: Action, mods: Modifiers, key: Key) -> Binding {
+    Binding { action, context: Context::Device, key, mods, by: Match::Logical }
 }
 
 const fn quantize(key: Key, q: Quantization) -> Binding {
@@ -169,6 +179,16 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Save, CMD, Key::S),
         bind(Action::SaveAs, CMD_SHIFT, Key::S),
         Binding { by: Match::Physical, ..bind(Action::ToggleClipView, CMD_ALT, Key::Num3) },
+        Binding { by: Match::Physical, ..bind(Action::ToggleDeviceView, CMD_ALT, Key::Num4) },
+        bind(Action::SwapDetail, SHIFT, Key::Tab),
+        bind(Action::PluginWindows, CMD_ALT, Key::P),
+        dev(Action::Delete, NONE, Key::Delete),
+        dev(Action::Delete, NONE, Key::Backspace),
+        dev(Action::Copy, CMD, Key::C),
+        dev(Action::Cut, CMD, Key::X),
+        dev(Action::Paste, CMD, Key::V),
+        dev(Action::Duplicate, CMD, Key::D),
+        dev(Action::SelectAll, CMD, Key::A),
         bind(Action::Follow, Modifiers { alt: true, ..SHIFT }, Key::F),
         arr(Action::DoubleLength, CMD, Key::ArrowUp),
         arr(Action::HalveLength, CMD, Key::ArrowDown),

@@ -54,3 +54,18 @@ Lancement : `pw-jack cargo run --release -p nova-app`, avec quelques fichiers au
 - [ ] **Returns.** `Ctrl+Alt+T` en crée un. Envoie une piste dedans, passe le return en « Pre », coupe la piste : le send s'entend toujours.
 - [ ] **Vumètres.** Pousse une piste au-dessus de 0 dB : son vumètre ne passe pas au rouge, celui de Main oui. Un clic sur la crête chiffrée la remet à zéro.
 - [ ] **Retard de piste.** Section « D » du mixer : +20 ms puis −20 ms sur une piste rythmique, le décalage s'entend dans les deux sens.
+
+## Phase 4 : plugins
+
+Lancement : `pw-jack cargo run --release -p nova-app` (VST3), ou avec `--features vst2` pour charger aussi les VST2.
+
+- [ ] **Scan.** Au premier lancement, la barre d'état compte les fichiers. `Ctrl+,`, onglet « Plug-ins » : choisis un dossier, « Rescan », puis `Alt+clic` sur « Rescan ». Relance avec `Alt` maintenu : pas de scan.
+- [ ] **Ajout.** Sélectionne une piste, `Ctrl+Alt+4`, « Add Plug-in », tape quelques lettres, `Entrée` : la fenêtre du plugin s'ouvre, le son change.
+- [ ] **Fenêtre à l'écoute.** Pendant la lecture, ouvre et ferme la fenêtre une dizaine de fois, bouge des réglages : aucune coupure. `Ctrl+Z` annule un geste entier. `Espace` dans la fenêtre lance et arrête la lecture.
+- [ ] **Plusieurs fenêtres.** Ouvre-en deux, `Ctrl+Alt+P` les cache puis les remontre. Sélectionne une autre piste : elles se cachent.
+- [ ] **Configure.** Sur un plugin à plus de 64 paramètres, « Configure » puis bouge trois réglages dans sa fenêtre : ils s'ajoutent. Glisse pour ordonner, `Suppr` pour retirer.
+- [ ] **Side-chain à l'oreille.** Compresseur avec entrée side-chain sur une basse, source : la grosse caisse. La basse s'efface à chaque coup. « Mute » coupe la source.
+- [ ] **Déplacer.** Glisse un device dans la chaîne, puis sur l'en-tête d'une autre piste ; avec `Ctrl`, il est copié.
+- [ ] **Presets et A/B.** Enregistre un `.vstpreset`, change des réglages, recharge-le. Compare avec A/B.
+- [ ] **Projet.** Enregistre, ferme, rouvre : même son. Renomme le dossier du plugin et rouvre : le device reste, marqué absent.
+- [ ] **macOS et Windows.** Ouvrir et fermer un éditeur 100 fois pendant la lecture ne coupe pas le son.

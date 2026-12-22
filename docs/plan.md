@@ -8,7 +8,7 @@ Mets ce tableau à jour à la fin de chaque session : état, dernier commit, res
 | 1 | Moteur, transport, rendu hors ligne | fait |
 | 2 | Arrangement et clips audio | fait |
 | 3 | Mixer, routing, compensation de latence | fait |
-| 4 | Plugins VST3 et VST2 | à faire |
+| 4 | Plugins VST3 et VST2 | fait |
 | 5 | MIDI | à faire |
 | 6 | Automation | à faire |
 | 7 | Enregistrement et comping | à faire |
@@ -120,6 +120,14 @@ Critères :
 - Un plugin qui plante pendant le scan est mis de côté sans toucher l'application.
 - Ouvrir et fermer 100 fois un éditeur pendant la lecture ne coupe pas le son (à la main sur macOS et Windows).
 - Un projet avec dix plugins se recharge à l'identique : rendu sous −120 dBFS d'écart pour les plugins déterministes.
+
+État au 22/12/2026 :
+
+- Banc Ubuntu 24.04, 254 classes VST3 et VST2 (`decisions/0011`) : `--smoke` 242 passent, 12 exceptions connues ; `--editors` 250 passent, 4 exceptions connues ; causes dans la table `KNOWN` de `nova-cli`. Dragonfly Hall ouvert 100 fois pendant le traitement : 0 bloc en retard sur 1 747. Dix plugins rechargés : −150,5 dBFS d'écart.
+- Plugins qui plantent, bloquent ou sont invalides mis de côté : `nova-plugins/tests/scan.rs`.
+- Interface (`decisions/0012`) : Vue Device, fenêtres, Configure, pad X-Y, A/B, presets, side-chain, sorties multiples, onglet Plug-ins des réglages. Tests avec un plugin d'essai, captures `device_view` et `settings_plugins`. Application lancée sur un écran virtuel avec un VST3 et un VST2 réels : ajout, geste dans la fenêtre, annulation et rétablissement.
+- Le travail `plugin-bench` de la CI a changé et n'a pas encore tourné : rien n'est poussé.
+- Reporté, absent de l'interface : instruments, notes, MPE et multitimbral (phase 5) ; décalage de l'automation dans le bloc et confirmation avant de retirer un paramètre automatisé (phase 6) ; classement, remplacement à chaud et presets de Nova dans le navigateur (phase 10) ; éditeurs VST2, position des fenêtres et touche Espace hors de Linux, à écrire et à essayer sur ces systèmes (phase 11).
 
 ## Phase 5 : MIDI
 

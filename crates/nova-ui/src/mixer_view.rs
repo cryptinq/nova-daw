@@ -78,6 +78,7 @@ fn strip_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, t: &Track) {
     let painter = ui.painter().clone();
     painter.rect_filled(r, 0.0, if selected { th.raised } else { th.panel });
     painter.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, th.line));
+    nova.arrange.add_area(t.id, r.intersect(ui.clip_rect()));
     let back = ui.interact(r, ui.scope_id().with(("strip", t.id)), Sense::click());
     if back.clicked() {
         arrange::select_track(nova, t.id, ui.input(|i| i.modifiers));

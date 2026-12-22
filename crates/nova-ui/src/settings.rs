@@ -1,6 +1,8 @@
-//! The settings window, Audio tab (`docs/spec/01-fenetre.md`, « Réglages »).
+//! The settings window: Audio and Plug-ins (`docs/spec/01-fenetre.md`, « Réglages »).
 
 use egui::Grid;
+use nova_core::plugin::PluginFormat;
+use nova_plugins::catalog::Failure;
 
 use crate::app::{AudioChoice, DeviceCaps, Nova};
 use crate::strings as s;
@@ -15,6 +17,13 @@ pub struct Cache {
     default_output: Option<String>,
     caps: DeviceCaps,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Audio,
+    Plugins,
 }
 
 const BUFFER_SIZES: [u32; 8] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
@@ -46,8 +55,18 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
     let mut apply: Option<AudioChoice> = None;
     egui::Window::new(s::SETTINGS).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
         let th = Theme::current(ui.ctx());
-        ui.label(egui::RichText::new(s::TAB_AUDIO).font(theme::body(theme::SIZE_LARGE)).color(th.text));
+        ui.horizontal(|ui| {
+            for (tab, name) in [(Tab::Audio, s::TAB_AUDIO), (Tab::Plugins, s::TAB_PLUGINS)] {
+                let text = egui::RichText::new(name).font(theme::body(theme::SIZE_LARGE));
+                if ui.selectable_label(nova.view.settings_tab == tab, text).clicked() {
+                    nova.view.settings_tab = tab;
+                }
+            }
+        });
         ui.add_space(theme::GRID * 2.0);
+        if nova.view.settings_tab == Tab::Plugins {
+            return plugins_tab(nova, ui);
+        }
         let cache = &nova.view.settings;
         let choice = nova.audio.choice();
         let dev = nova.audio.device();
@@ -164,4 +183,76 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         }
     }
     nova.view.settings_open = open;
+}
+
+fn plugins_tab(nova: &mut Nova, ui: &mut egui::Ui) {
+    let th = Theme::current(ui.ctx());
+    let h = &mut nova.plugins;
+    let before = h.prefs.clone();
+    ui.set_min_width(110.0 * theme::GRID);
+    ui.checkbox(&mut h.prefs.system_folders, s::SYSTEM_FOLDERS);
+    let vst2 = nova_plugins::formats().contains(&PluginFormat::Vst2);
+    let mut folders = vec![(s::VST3_FOLDER, &mut h.prefs.vst3_folder)];
+    if vst2 {
+        folders.push((s::VST2_FOLDER, &mut h.prefs.vst2_folder));
+    }
+    for (name, folder) in folders {
+        ui.horizontal(|ui| {
+            ui.label(name);
+            if ui.button(s::CHOOSE).clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                *folder = Some(dir);
+            }
+            if let Some(dir) = folder.clone() {
+                if ui.button(s::CLEAR).clicked() {
+                    *folder = None;
+                }
+                ui.add(egui::Label::new(egui::RichText::new(dir.display().to_string()).color(th.text2)).truncate());
+            }
+        });
+    }
+    let moved = |p: &crate::plugins::Prefs| (p.system_folders, p.vst3_folder.clone(), p.vst2_folder.clone());
+    if moved(&before) != moved(&h.prefs) {
+        h.scan(false, None);
+    }
+    ui.horizontal(|ui| {
+        let busy = h.scanning();
+        if ui.add_enabled(busy.is_none(), egui::Button::new(s::RESCAN)).on_hover_text(s::RESCAN_TIP).clicked() {
+            let all = ui.input(|i| i.modifiers.alt);
+            h.scan(all, None);
+        }
+        ui.label(match busy {
+            Some((n, of)) => s::scanning(n, of),
+            None => s::plugins_found(h.catalog.entries().len()),
+        });
+    });
+    let failures: Vec<_> = h.catalog.failures().map(|(p, f)| (p.to_path_buf(), f.clone())).collect();
+    if !failures.is_empty() {
+        ui.add_space(theme::GRID * 2.0);
+        ui.label(egui::RichText::new(s::SET_ASIDE).font(theme::body(theme::SIZE_LARGE)).color(th.text));
+        egui::ScrollArea::vertical().max_height(40.0 * theme::GRID).auto_shrink([false, true]).show(ui, |ui| {
+            for (path, why) in failures {
+                ui.horizontal(|ui| {
+                    let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                    let retry = ui.add_enabled(h.scanning().is_none(), egui::Button::new(s::RETRY));
+                    retry.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s::of(s::RETRY, &file)));
+                    if retry.clicked() {
+                        h.scan(false, Some(&path));
+                    }
+                    let why = match &why {
+                        Failure::Crash => s::SCAN_CRASHED,
+                        Failure::Timeout => s::SCAN_TIMEOUT,
+                        Failure::Error(e) => e,
+                    };
+                    let text = egui::RichText::new(format!("{file}: {why}")).color(th.text2);
+                    ui.add(egui::Label::new(text).truncate()).on_hover_text(path.display().to_string());
+                });
+            }
+        });
+    }
+    ui.add_space(theme::GRID * 2.0);
+    ui.checkbox(&mut h.prefs.multiple_windows, s::MULTIPLE_WINDOWS);
+    ui.checkbox(&mut h.prefs.hide_windows, s::HIDE_WINDOWS);
+    ui.checkbox(&mut h.prefs.auto_open, s::AUTO_OPEN);
 }

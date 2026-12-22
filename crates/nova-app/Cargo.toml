@@ -11,10 +11,15 @@ publish.workspace = true
 name = "nova"
 path = "src/main.rs"
 
+[features]
+# See nova-plugins: never in a distributed binary.
+vst2 = ["nova-plugins/vst2"]
+
 [dependencies]
 nova-core = { path = "../nova-core" }
 nova-engine = { path = "../nova-engine" }
 nova-io = { path = "../nova-io" }
+nova-plugins = { path = "../nova-plugins" }
 nova-project = { path = "../nova-project" }
 nova-ui = { path = "../nova-ui" }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "wayland", "x11", "accesskit"] }

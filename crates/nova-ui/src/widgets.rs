@@ -394,6 +394,46 @@ impl Slide<'_> {
         (rect, out)
     }
 
+    /// A horizontal bar under its name, with the value on the right.
+    pub fn bar(self, ui: &mut Ui, size: Vec2, color: egui::Color32) -> SlideOutput {
+        let th = Theme::current(ui.ctx());
+        let (rect, mut out) = self.interact(ui, size, size.x);
+        // Horizontal drags move it too; `interact` counts the vertical ones.
+        if let Some(pos) = &mut out.pos
+            && out.response.dragged()
+        {
+            let id = out.response.id.with("slide");
+            let fine = if ui.input(|i| i.modifiers.shift) { FINE } else { 1.0 };
+            let at: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(*pos) + out.response.drag_delta().x / size.x / fine;
+            ui.data_mut(|d| d.insert_temp(id, at));
+            *pos = at.clamp(0.0, 1.0);
+        }
+        let font = theme::body(theme::SIZE_SMALL);
+        let mid = rect.top() + rect.height() * 0.45;
+        let fg = if self.enabled { th.text } else { th.text3 };
+        let value = ui.painter().layout_no_wrap(self.text.clone(), theme::mono(theme::SIZE_SMALL), th.text2);
+        let left = (rect.width() - value.size().x - theme::GRID).max(rect.width() / 2.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(self.label.to_owned(), font, fg);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(left);
+        let name = ui.fonts_mut(|f| f.layout_job(job));
+        let p = ui.painter_at(rect);
+        p.galley(pos2(rect.left(), mid - name.size().y / 2.0), name, fg);
+        let clip = egui::Rect::from_min_max(pos2(rect.left() + left, rect.top()), rect.max);
+        let x = (rect.right() - value.size().x).max(clip.left());
+        ui.painter_at(clip).galley(pos2(x, mid - value.size().y / 2.0), value, th.text2);
+        let track = egui::Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.5 * theme::GRID), rect.max)
+            .with_max_y(rect.bottom() - theme::GRID / 2.0);
+        p.rect_filled(track, 1.0, th.lane);
+        let on = if self.enabled { color } else { th.text3 };
+        let x = egui::lerp(track.x_range(), self.pos.clamp(0.0, 1.0));
+        p.rect_filled(track.with_max_x(x), 1.0, on);
+        let hand = if out.response.has_focus() || out.response.dragged() { th.accent } else { th.text };
+        let hand_x = x.clamp(track.left() + 1.0, track.right() - 1.0);
+        p.line_segment([pos2(hand_x, track.top() - 1.0), pos2(hand_x, track.bottom() + 1.0)], Stroke::new(2.0, hand));
+        out.response = out.response.on_hover_text(format!("{}: {}", self.label, self.text));
+        out
+    }
+
     /// A knob with an arc from the left end, or from the middle when `centred`.
     pub fn knob(self, ui: &mut Ui, centred: bool, color: egui::Color32) -> SlideOutput {
         let th = Theme::current(ui.ctx());

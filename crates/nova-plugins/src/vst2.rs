@@ -423,7 +423,9 @@ impl Instance for Vst2 {
             if size >= 0 {
                 w.resize((size >> 32) as i32, size as i32);
             }
-            if w.closed() {
+            let asked = w.events();
+            news.space = asked.space;
+            if asked.close {
                 self.close_editor();
             }
         }

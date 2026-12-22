@@ -283,6 +283,35 @@ pub fn place_devices(p: &mut Project, ids: &[DeviceId], track: TrackId, index: u
     if done { placed } else { Vec::new() }
 }
 
+/// Adds copies of devices taken earlier, in front of `index`. Returns their ids; empty when
+/// the track refuses one of them. A side-chain that is gone or would loop is dropped.
+pub fn paste_devices(p: &mut Project, devices: &[Arc<Device>], track: TrackId, index: usize) -> Vec<DeviceId> {
+    let Some(to) = p.track(track) else { return Vec::new() };
+    if devices.iter().any(|d| !accepts(to, &d.kind)) {
+        return Vec::new();
+    }
+    let at = index.min(to.chain.len());
+    let mut placed = Vec::new();
+    for (k, d) in devices.iter().enumerate() {
+        let id = DeviceId(p.alloc_id());
+        let mut d = Device { id, ..(**d).clone() };
+        let side = d.sidechain.take();
+        if let Some(t) = track_mut(p, track) {
+            t.chain.insert(at + k, Arc::new(d));
+        }
+        if side.is_some_and(|s| p.track(s.track).is_some()) {
+            try_edit(p, |p| {
+                if let Some(d) = device_mut(p, id) {
+                    d.sidechain = side;
+                }
+            });
+        }
+        placed.push(id);
+    }
+    follow_devices(p);
+    placed
+}
+
 pub fn delete_devices(p: &mut Project, ids: &[DeviceId]) {
     for t in p.all_tracks_mut().filter(|t| t.chain.iter().any(|d| ids.contains(&d.id))) {
         Arc::make_mut(t).chain.retain(|d| !ids.contains(&d.id));

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nova_core::arrangement::{Device, DeviceId};
 use nova_core::plugin::{Blob, PluginId, Settings};
@@ -22,6 +23,8 @@ pub enum Trouble {
     Failed(String),
 }
 
+const QUIET: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 struct Loaded {
     id: PluginId,
@@ -33,6 +36,8 @@ struct Loaded {
     base: BTreeMap<u32, f64>,
     /// Told when the device was on, to notice when it is turned on again.
     on: bool,
+    /// Until then, what the plug-in reports is its answer to a restored state.
+    quiet: Instant,
 }
 
 /// How plug-ins are made, so that the interface can be tested without any.
@@ -44,6 +49,8 @@ pub enum Change {
     Gesture(DeviceId, Gesture),
     /// The plug-in moved its parameters by itself.
     Values(DeviceId),
+    /// The space bar, in a window that does not use it.
+    Space,
 }
 
 pub struct Rack {
@@ -128,7 +135,12 @@ impl Rack {
         let same = |id: &DeviceId, plugin: &PluginId| {
             devices.get(id).and_then(|d| d.plugin()).is_some_and(|p| p.id == *plugin)
         };
-        let gone: Vec<DeviceId> = self.loaded.iter().filter(|(i, l)| !same(i, &l.id)).map(|(i, _)| *i).collect();
+        // Without a state to go back to, a plug-in starts over.
+        let restarts = |id: &DeviceId, l: &Loaded| {
+            l.given.state.is_some() && devices.get(id).and_then(|d| d.plugin()).is_some_and(|p| p.now.state.is_none())
+        };
+        let gone: Vec<DeviceId> =
+            self.loaded.iter().filter(|(i, l)| !same(i, &l.id) || restarts(i, l)).map(|(i, _)| *i).collect();
         for id in gone {
             if let Some(l) = self.loaded.remove(&id) {
                 if let Ok(state) = l.instance.state() {
@@ -169,7 +181,8 @@ impl Rack {
                         self.hosted.insert(id, instance.hosted());
                         self.version += 1;
                         let base = values(&*instance);
-                        let l = Loaded { id: plugin.id.clone(), instance, given, base, on: d.on };
+                        let quiet = Instant::now() + QUIET;
+                        let l = Loaded { id: plugin.id.clone(), instance, given, base, on: d.on, quiet };
                         self.loaded.insert(id, l);
                     }
                     Err(t) => {
@@ -187,20 +200,10 @@ impl Rack {
                 continue;
             }
             if l.given.state != plugin.now.state {
-                // Without a state to go back to, a plug-in as it starts.
-                let r = match &plugin.now.state {
-                    Some(s) => l.instance.restore(s),
-                    None => {
-                        self.loaded.remove(&id);
-                        self.hosted.remove(&id);
-                        self.version += 1;
-                        // Made again on the next call.
-                        continue;
-                    }
-                };
-                if let Err(e) = r {
+                if let Some(Err(e)) = plugin.now.state.as_ref().map(|s| l.instance.restore(s)) {
                     self.trouble.insert(id, (plugin.id.clone(), Trouble::Failed(e)));
                 }
+                l.quiet = Instant::now() + QUIET;
                 l.given = Settings { state: plugin.now.state.clone(), values: BTreeMap::new() };
                 l.base = values(&*l.instance);
             }
@@ -225,16 +228,29 @@ impl Rack {
             let news = l.instance.poll();
             for g in news.gestures {
                 if let Gesture::Value(k, v) = g {
+                    // Many plug-ins repeat what they were just given: that is no gesture.
+                    let known = l.given.values.get(&k).or(l.base.get(&k));
+                    if known.is_some_and(|w| (w - v).abs() < 1e-6) {
+                        continue;
+                    }
                     // Already heard: the document only takes note.
                     l.given.values.insert(k, v);
                 }
                 out.push(Change::Gesture(*id, g));
             }
+            if news.space {
+                out.push(Change::Space);
+            }
             if news.latency {
                 self.version += 1;
             }
-            if news.values {
-                out.push(Change::Values(*id));
+            // Some report changes all the time, for their meters.
+            if news.values && Instant::now() >= l.quiet {
+                let known = |k: &u32| l.given.values.get(k).or(l.base.get(k)).copied();
+                let moved = |(k, v): (&u32, &f64)| known(k).is_none_or(|w| (w - v).abs() > 1e-4);
+                if values(&*l.instance).iter().any(moved) {
+                    out.push(Change::Values(*id));
+                }
             }
         }
         out
@@ -266,6 +282,16 @@ impl Rack {
             }
         }
         p
+    }
+
+    /// The document now holds what [`Rack::capture`] or [`Rack::stamp`] gave: nothing to pass on.
+    pub fn adopt(&mut self, p: &Project) {
+        for d in p.all_tracks().flat_map(|t| &t.chain) {
+            if let (Some(l), Some(plugin)) = (self.loaded.get_mut(&d.id), d.plugin()) {
+                l.base = values(&*l.instance);
+                l.given = plugin.now.clone();
+            }
+        }
     }
 
     /// Prepares every plug-in for an export, or back for playing.

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use crossbeam_queue::ArrayQueue;
 use nova_core::plugin::Blob;
@@ -42,6 +42,8 @@ pub struct News {
     pub values: bool,
     /// The list of parameters.
     pub params: bool,
+    /// The space bar was pressed in the window, and the plug-in did not want it.
+    pub space: bool,
 }
 
 /// A loaded plug-in, held by the interface thread. None of these methods makes the audio
@@ -87,6 +89,8 @@ pub(crate) struct Link {
     /// Values set by the interface, for the audio thread.
     pub sets: ArrayQueue<(u32, f64)>,
     pub gestures: ArrayQueue<Gesture>,
+    /// Blocks processed, to know whether the plug-in runs at all.
+    pub blocks: AtomicU32,
     pub latency: AtomicUsize,
     pub extra: AtomicUsize,
     pub fault: AtomicBool,
@@ -99,6 +103,7 @@ impl Link {
         Link {
             sets: ArrayQueue::new(4_096),
             gestures: ArrayQueue::new(4_096),
+            blocks: AtomicU32::new(0),
             latency: AtomicUsize::new(0),
             extra: AtomicUsize::new(0),
             fault: AtomicBool::new(false),
