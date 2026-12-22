@@ -121,6 +121,49 @@ pub const UNDO_REVERSE: &str = "Reverse";
 pub const UNDO_CONSOLIDATE: &str = "Consolidate";
 pub const UNDO_IMPORT: &str = "Import Audio";
 
+// Clip View.
+pub const CLIP_VIEW: &str = "Clip";
+pub const CLIP_VIEW_TIP: &str = "Show or hide the Clip View";
+pub const NO_CLIP: &str = "Select a clip to see its properties";
+pub const CLIP_ACTIVATOR: &str = "Clip Activator";
+pub const CLIP_COLOR: &str = "Clip color";
+pub const CLIP_NAME: &str = "Clip name";
+pub const CLIP_START: &str = "Start";
+pub const CLIP_END: &str = "End";
+pub const CLIP_START_FIELDS: [&str; 3] = ["Start: minutes", "Start: seconds", "Start: milliseconds"];
+pub const CLIP_END_FIELDS: [&str; 3] = ["End: minutes", "End: seconds", "End: milliseconds"];
+pub const SET: &str = "Set";
+pub const SET_TIP: &str = "Set to the playback position, or to the insert marker when stopped";
+pub const GAIN: &str = "Gain";
+pub const CLIP_GAIN: &str = "Clip gain";
+pub const DB: &str = "dB";
+pub const CROP_SAMPLE: &str = "Crop Sample";
+pub const REPLACE_FILE: &str = "Replace File...";
+pub const AUDIO_FILES: &str = "Audio files";
+pub const UNDO_RENAME_CLIP: &str = "Rename Clip";
+pub const UNDO_CLIP_COLOR: &str = "Change Clip Color";
+pub const UNDO_CLIP_REGION: &str = "Change Clip Start/End";
+pub const UNDO_CLIP_GAIN: &str = "Change Clip Gain";
+pub const UNDO_CROP_SAMPLE: &str = "Crop Sample";
+pub const UNDO_REPLACE_FILE: &str = "Replace File";
+
+pub fn clips_selected(n: usize) -> String {
+    format!("{n} clips")
+}
+
+pub fn color_name(i: u8) -> String {
+    format!("Color {}", i + 1)
+}
+
+pub fn file_format(rate: u32, channels: u16) -> String {
+    let ch = match channels {
+        1 => "mono".to_owned(),
+        2 => "stereo".to_owned(),
+        n => format!("{n} channels"),
+    };
+    format!("{:.1} kHz, {ch}", rate as f32 / 1000.0)
+}
+
 pub fn saved(path: &str) -> String {
     format!("Saved {path}")
 }

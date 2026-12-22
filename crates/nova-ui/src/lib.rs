@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod arrange;
+pub mod clip_view;
 pub mod commands;
 pub mod control_bar;
 pub mod files;

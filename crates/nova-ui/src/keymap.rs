@@ -59,6 +59,7 @@ pub enum Action {
     ExtendDown,
     NextEdge,
     PrevEdge,
+    ToggleClipView,
     // Files.
     New,
     Open,
@@ -72,6 +73,8 @@ pub enum Context {
     Global,
     /// The Arrangement View has the keyboard focus.
     Arrangement,
+    /// The Clip View has it.
+    Clip,
 }
 
 /// How the key is matched.
@@ -102,6 +105,10 @@ const fn arr(action: Action, mods: Modifiers, key: Key) -> Binding {
 /// Digits are read on the physical key (AZERTY keyboards).
 const fn arr_digit(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Arrangement, key, mods, by: Match::Physical }
+}
+
+const fn clip(action: Action, mods: Modifiers, key: Key) -> Binding {
+    Binding { action, context: Context::Clip, key, mods, by: Match::Logical }
 }
 
 const ALT: Modifiers = Modifiers::ALT;
@@ -138,6 +145,12 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Open, CMD, Key::O),
         bind(Action::Save, CMD, Key::S),
         bind(Action::SaveAs, CMD_SHIFT, Key::S),
+        Binding { by: Match::Physical, ..bind(Action::ToggleClipView, CMD_ALT, Key::Num3) },
+        clip(Action::Crop, CMD_SHIFT, Key::J),
+        clip(Action::Reverse, NONE, Key::R),
+        clip(Action::ZoomToSelection, NONE, Key::Z),
+        clip(Action::ZoomBack, NONE, Key::X),
+        Binding { by: Match::Physical, ..clip(Action::Deactivate, NONE, Key::Num0) },
         arr(Action::Split, CMD, Key::E),
         arr(Action::Consolidate, CMD, Key::J),
         arr(Action::Duplicate, CMD, Key::D),
@@ -231,7 +244,8 @@ impl Keymap {
 
     /// Actions triggered this frame in focus area `focus`. Their key events are consumed, so a
     /// focused button does not also react to them. Nothing fires while a text field has the
-    /// keyboard, nor while a numeric field has it (it takes arrows and digits itself).
+    /// keyboard (AltGr, which is Ctrl+Alt on Windows, types there), nor while a numeric field has
+    /// it (it takes arrows and digits itself).
     pub fn triggered(&self, ctx: &egui::Context, focus: Context) -> Vec<Action> {
         if ctx.text_edit_focused() {
             return Vec::new();
@@ -245,10 +259,6 @@ impl Keymap {
                 let egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } = ev else {
                     continue;
                 };
-                // AltGr arrives as Ctrl+Alt on Windows: it types characters, it never triggers.
-                if cfg!(windows) && modifiers.ctrl && modifiers.alt {
-                    continue;
-                }
                 for b in &self.table {
                     if b.context != Context::Global && (b.context != focus || control_focus) {
                         continue;

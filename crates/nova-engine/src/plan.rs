@@ -138,7 +138,7 @@ fn clip_event(
         end,
         src_start,
         data,
-        gain: 10f32.powf(pl.clip.gain_db / 20.0),
+        gain: pl.clip.gain(),
         fade_in: fade_in.min(len),
         fade_out: fade_out.min(len),
         in_curve: f.in_curve,

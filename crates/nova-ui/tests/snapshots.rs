@@ -187,9 +187,20 @@ fn metronome_key_toggles_the_click() {
 }
 
 /// Writes test audio: a decaying 220 Hz tone and a noise burst pattern, in the temp dir.
+/// The test files, written once per run: tests run in parallel and must not read a file
+/// another one is writing.
 fn test_files() -> Vec<std::path::PathBuf> {
+    static FILES: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+    FILES.get_or_init(write_test_files).clone()
+}
+
+fn test_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("nova-ui-snapshots-{}", std::process::id()))
+}
+
+fn write_test_files() -> Vec<std::path::PathBuf> {
     use nova_engine::audio_data::AudioData;
-    let dir = std::env::temp_dir().join("nova-ui-snapshots");
+    let dir = test_dir();
     let rate = 48_000;
     let tone = |i: usize| {
         (std::f32::consts::TAU * 220.0 * i as f32 / rate as f32).sin() * (-(i as f32) / 60_000.0).exp() * 0.8
@@ -286,4 +297,51 @@ fn split_and_undo_from_the_keyboard() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     h.run_steps(2);
     assert_eq!(h.state().project().tracks[0].clips.len(), 1);
+}
+
+fn clip_view_harness(scale: f32) -> Harness<'static, Nova> {
+    let mut h = arrangement_harness(scale);
+    h.state_mut().clip_view.open = true;
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn clip_view() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = clip_view_harness(scale);
+        h.snapshot(format!("clip_view_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn clip_view_crops_and_reverses_the_played_part() {
+    let mut h = clip_view_harness(1.0);
+    // New files go next to the project.
+    h.state_mut().view.file = Some(test_dir().join("crop").join("test.nova"));
+    let clip = |h: &Harness<'static, Nova>| h.state().project().tracks[1].clips[1].clone();
+    let before = clip(&h);
+    let source = |h: &Harness<'static, Nova>| {
+        let nova_core::arrangement::ClipContent::Audio { asset, offset } = clip(h).clip.content;
+        (h.state().media.library().files[&asset].clone(), offset as usize)
+    };
+    let (file, offset) = source(&h);
+    assert!(offset > 0);
+    h.get_by_label("Crop Sample").click();
+    h.run_steps(2);
+    let (cropped, at) = source(&h);
+    assert_eq!((at, clip(&h).start, clip(&h).len), (0, before.start, before.len));
+    assert_eq!(cropped.channels[0][..], file.channels[0][offset..offset + cropped.frames]);
+    h.get_by_label("Reverse").click();
+    h.run_steps(2);
+    let (reversed, _) = source(&h);
+    assert!(reversed.channels[0].iter().eq(cropped.channels[0].iter().rev()));
+    // Two undo steps bring the first file back.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(clip(&h), before);
 }

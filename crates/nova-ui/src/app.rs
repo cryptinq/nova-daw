@@ -13,7 +13,7 @@ use nova_engine::plan::RenderPlan;
 use nova_engine::realtime::Command;
 use nova_engine::render::Status;
 
-use crate::keymap::{Action, Keymap};
+use crate::keymap::{Action, Context, Keymap};
 use crate::theme::{self, Theme};
 use crate::{control_bar, settings, strings};
 
@@ -108,6 +108,7 @@ pub struct Nova {
     pub keymap: Keymap,
     pub view: ViewState,
     pub arrange: crate::arrange::ArrangeState,
+    pub clip_view: crate::clip_view::ClipViewState,
     pub media: crate::media::Media,
     pub audio: Box<dyn AudioPort>,
     pub status: Status,
@@ -132,6 +133,7 @@ impl Nova {
             keymap: Keymap::default(),
             view: ViewState::default(),
             arrange: crate::arrange::ArrangeState::default(),
+            clip_view: crate::clip_view::ClipViewState::default(),
             media: crate::media::Media::default(),
             audio,
             status: Status::default(),
@@ -224,6 +226,11 @@ impl Nova {
             Action::Open => crate::files::open_dialog(self),
             Action::Save => crate::files::save(self, false),
             Action::SaveAs => crate::files::save(self, true),
+            Action::ToggleClipView => {
+                self.clip_view.open = !self.clip_view.open;
+                self.view.focus = Context::Arrangement;
+            }
+            other if self.view.focus == Context::Clip && crate::clip_view::run(self, other) => {}
             other => crate::commands::run(self, other),
         }
     }
@@ -265,8 +272,19 @@ impl Nova {
             .exact_size(theme::STATUS_BAR_HEIGHT)
             .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
             .show(ui, |ui| self.status_bar(ui));
+        if self.clip_view.open {
+            egui::Panel::bottom("clip-view")
+                .exact_size(self.clip_view.height)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(th.panel))
+                .show(ui, |ui| crate::clip_view::show(self, ui));
+        }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(th.window)).show(ui, |ui| {
             let rect = ui.max_rect();
+            if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p))) {
+                self.view.focus = Context::Arrangement;
+            }
             crate::arrange::show(self, ui, rect);
         });
         if self.view.settings_open {
@@ -288,6 +306,14 @@ impl Nova {
             };
             ui.label(egui::RichText::new(msg).color(th.text2).font(theme::body(theme::SIZE_SMALL)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tip = match self.keymap.shortcut(Action::ToggleClipView) {
+                    Some(k) => format!("{} ({k})", strings::CLIP_VIEW_TIP),
+                    None => strings::CLIP_VIEW_TIP.to_owned(),
+                };
+                let text = egui::RichText::new(strings::CLIP_VIEW).font(theme::body(theme::SIZE_SMALL));
+                if ui.selectable_label(self.clip_view.open, text).on_hover_text(tip).clicked() {
+                    self.act(Action::ToggleClipView, 0.0);
+                }
                 let text = match self.audio.device() {
                     Some(d) => format!(
                         "{} · {} · {} {} · {} {}",

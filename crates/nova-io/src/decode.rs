@@ -179,7 +179,11 @@ pub fn peaks(path: &Path, data: &AudioData) -> Peaks {
     let peaks = Peaks::build(data);
     if let Some(p) = cached {
         let _ = std::fs::create_dir_all(p.parent().unwrap_or(Path::new(".")));
-        let _ = std::fs::write(p, peaks.to_bytes());
+        // Written aside then renamed: another reader never sees half a file.
+        let tmp = p.with_extension(format!("{}-{:?}.tmp", std::process::id(), std::thread::current().id()));
+        if std::fs::write(&tmp, peaks.to_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
     }
     peaks
 }

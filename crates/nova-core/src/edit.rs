@@ -359,6 +359,46 @@ pub fn resize(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: 
     place(p, tid, new);
 }
 
+/// File frames an audio clip plays: first and one past the last.
+pub fn source_region(p: &Project, c: &Placement) -> (i64, i64) {
+    let ClipContent::Audio { asset, offset } = c.clip.content;
+    (offset, offset + source_frames(p, asset, c.start, c.end()))
+}
+
+/// Moves the Start or End of a clip to `frame` of its file (Clip View). The audio keeps its
+/// place on the timeline: the clip's edge moves (`docs/decisions/0006-vue-clip.md`).
+pub fn set_source_edge(p: &mut Project, id: PlacementId, edge: Edge, frame: i64) {
+    let Some((_, c)) = find(p, id) else { return };
+    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let rate = p.assets.get(&asset).map_or(48_000, |a| a.rate);
+    let secs = p.tempo.seconds_at(c.start) + (frame - offset) as f64 / rate as f64;
+    let to = p.tempo.ticks_at_seconds(secs);
+    // At least one millisecond stays.
+    let a_ms = p.tempo.ticks_at_seconds(p.tempo.seconds_at(c.start) + 0.001) - c.start;
+    let min_len = a_ms.min(c.len).max(Ticks(1));
+    resize(p, id, edge, to, min_len);
+}
+
+/// Plays another file in a clip. The region is kept only when both files have the same
+/// length; otherwise the clip restarts at the new file's beginning, never longer than before.
+pub fn replace_asset(p: &mut Project, id: PlacementId, new: AssetId) {
+    let Some((tid, c)) = find(p, id) else { return };
+    let mut c = c.clone();
+    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let (Some(old), Some(a)) = (p.assets.get(&asset), p.assets.get(&new)) else { return };
+    let same = old.frames as i128 * a.rate as i128 == a.frames as i128 * old.rate as i128;
+    let offset = if same { (offset as f64 * a.rate as f64 / old.rate as f64).round() as i64 } else { 0 };
+    let end = c.end().min(audio_end_limit(p, new, c.start, offset));
+    if end <= c.start {
+        return;
+    }
+    Arc::make_mut(&mut c.clip).content = ClipContent::Audio { asset: new, offset };
+    let c = trim_end(&c, end);
+    if let Some(x) = track_mut(p, tid).and_then(|t| t.clips.iter_mut().find(|x| x.id == id)) {
+        *x = c;
+    }
+}
+
 /// Slides the audio inside a clip (`Ctrl+Shift+drag`), within the file.
 pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
     let Some((tid, c)) = find(p, id) else { return };
@@ -523,6 +563,36 @@ mod tests {
         resize(&mut p, id, Edge::Start, Ticks::ZERO, Ticks(1));
         let c = &p.track(t).unwrap().clips[0];
         assert_eq!((c.start, c.len), (Ticks::quarters(4), Ticks::quarters(20)));
+    }
+
+    #[test]
+    fn clip_view_start_and_end_trim_without_moving_the_audio() {
+        let (mut p, _, id) = project_with_clip();
+        set_source_edge(&mut p, id, Edge::Start, 48_000);
+        set_source_edge(&mut p, id, Edge::End, 240_000);
+        let c = find(&p, id).unwrap().1.clone();
+        // One second is two beats: the clip starts two beats later, on the same audio.
+        assert_eq!((c.start, c.end()), (Ticks::quarters(6), Ticks::quarters(14)));
+        assert_eq!(source_region(&p, &c), (48_000, 240_000));
+        // Start cannot pass End, nor leave the file.
+        set_source_edge(&mut p, id, Edge::Start, 1_000_000);
+        assert!(find(&p, id).unwrap().1.len > Ticks::ZERO);
+        set_source_edge(&mut p, id, Edge::Start, -5);
+        assert_eq!(source_region(&p, find(&p, id).unwrap().1).0, 0);
+        assert!(lanes_are_valid(&p));
+    }
+
+    #[test]
+    fn replacing_the_file_keeps_the_region_only_for_an_equal_length() {
+        let (mut p, _, id) = project_with_clip();
+        set_source_edge(&mut p, id, Edge::Start, 48_000);
+        let same = add_asset(&mut p, Asset { path: "b.wav".into(), rate: 96_000, channels: 1, frames: 960_000 });
+        replace_asset(&mut p, id, same);
+        assert_eq!(source_region(&p, find(&p, id).unwrap().1), (96_000, 960_000));
+        let short = add_asset(&mut p, Asset { path: "c.wav".into(), rate: 48_000, channels: 1, frames: 24_000 });
+        replace_asset(&mut p, id, short);
+        assert_eq!(source_region(&p, find(&p, id).unwrap().1), (0, 24_000));
+        assert!(lanes_are_valid(&p));
     }
 
     #[test]

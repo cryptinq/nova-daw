@@ -85,6 +85,13 @@ pub struct Clip {
     pub content: ClipContent,
 }
 
+impl Clip {
+    /// Linear gain; the bottom of the range is silence.
+    pub fn gain(&self) -> f32 {
+        if self.gain_db <= MIN_CLIP_GAIN_DB { 0.0 } else { 10f32.powf(self.gain_db / 20.0) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipContent {
     /// Unwarped audio: the file plays at its own speed from `offset`, its frame at the
@@ -94,5 +101,7 @@ pub enum ClipContent {
 
 /// Highest clip gain (`docs/spec/04-audio-warp.md` §2).
 pub const MAX_CLIP_GAIN_DB: f32 = 24.0;
+/// Bottom of the clip gain range: silence, shown as "-inf".
+pub const MIN_CLIP_GAIN_DB: f32 = -70.0;
 /// Fades the "Create Fades on Clip Edges" option puts on every clip edge: 4 ms.
 pub const EDGE_FADE_SECONDS: f64 = 0.004;

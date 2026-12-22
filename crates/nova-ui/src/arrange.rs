@@ -682,7 +682,7 @@ fn draw_clip(
     // Source frames per point, from the tempo at the clip (unwarped audio plays in seconds).
     let frames_per_px = asset_info
         .map_or(1.0, |a| project.tempo.seconds_between(c.start, c.end()) * a.rate as f64 / cr.width().max(1.0) as f64);
-    let gain = 10f32.powf(c.clip.gain_db / 20.0) * st.wave_zoom;
+    let gain = c.clip.gain() * st.wave_zoom;
     let on_gpu = match gpu {
         Some((list, upload, canvas)) => match (upload.index.get(&asset), asset_info) {
             (Some(&source), Some(a)) => {
@@ -755,7 +755,7 @@ fn draw_clip(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cpu_waveform(
+pub(crate) fn cpu_waveform(
     pp: &egui::Painter,
     peaks: &nova_engine::audio_data::Peaks,
     cr: Rect,
@@ -1064,6 +1064,13 @@ fn lane_input(
                 }
             }
         }
+    }
+    // Double-clicking a clip's title opens the Clip View.
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && matches!(hit(pos), Hit::Title(_))
+    {
+        nova.clip_view.open = true;
     }
     if resp.secondary_clicked()
         && let Some(pos) = resp.interact_pointer_pos()

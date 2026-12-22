@@ -295,7 +295,7 @@ pub fn run(nova: &mut Nova, action: Action) {
 }
 
 /// Clip ids touched by the selection.
-fn clips_in_selection(nova: &Nova) -> Vec<PlacementId> {
+pub fn clips_in_selection(nova: &Nova) -> Vec<PlacementId> {
     let p = nova.project();
     match &nova.arrange.selection {
         Selection::Clips(v) => v.clone(),
@@ -398,35 +398,80 @@ fn reverse(nova: &mut Nova) -> Result<(), String> {
             None => Vec::new(),
         },
     };
-    let dir = processed_dir(nova, "Reverse");
+    rewrite_samples(nova, p, &ids, SampleEdit::Reverse)
+}
+
+/// What [`edit_samples`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleEdit {
+    /// The part the clip plays, backwards.
+    Reverse,
+    /// The part the clip plays, alone.
+    Crop,
+}
+
+/// Reverses or crops the samples of whole clips (Clip View).
+pub fn edit_samples(nova: &mut Nova, ids: &[PlacementId], kind: SampleEdit) -> Result<(), String> {
+    let p = nova.project().clone();
+    rewrite_samples(nova, p, ids, kind)
+}
+
+/// Gives each clip a new file holding the part it plays, then makes `p` the document.
+fn rewrite_samples(nova: &mut Nova, mut p: Project, ids: &[PlacementId], kind: SampleEdit) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let (folder, suffix, label) = match kind {
+        SampleEdit::Reverse => ("Reverse", " R", s::UNDO_REVERSE),
+        SampleEdit::Crop => ("Crop", "", s::UNDO_CROP_SAMPLE),
+    };
+    let dir = processed_dir(nova, folder);
     let mut written: Vec<(nova_core::arrangement::AssetId, AudioData)> = Vec::new();
-    for id in ids {
+    for &id in ids {
         let Some((_, c)) = edit::find(&p, id) else { continue };
         let c = c.clone();
-        let ClipContent::Audio { asset, offset } = c.clip.content;
+        let ClipContent::Audio { asset, .. } = c.clip.content;
         let src = source_audio(nova, asset)?;
-        let used = edit::source_frames(&p, asset, c.start, c.end());
-        let (a, b) =
-            (offset.clamp(0, src.frames as i64) as usize, (offset + used).clamp(0, src.frames as i64) as usize);
-        let rev = AudioData {
-            rate: src.rate,
-            frames: b - a,
-            channels: src.channels.iter().map(|ch| ch[a..b].iter().rev().copied().collect()).collect(),
-        };
-        let path = unique_path(&dir, &format!("{} R", c.clip.name));
-        nova_io::decode::write_wav(&path, &rev)?;
-        let aid = edit::add_asset(&mut p, asset_for(&path, &rev));
+        let region = edit::source_region(&p, &c);
+        let clamp = |f: i64| f.clamp(0, src.frames as i64) as usize;
+        let (a, b) = (clamp(region.0), clamp(region.1));
+        let channels = src
+            .channels
+            .iter()
+            .map(|ch| match kind {
+                SampleEdit::Reverse => ch[a..b].iter().rev().copied().collect(),
+                SampleEdit::Crop => ch[a..b].to_vec(),
+            })
+            .collect();
+        let new = AudioData { rate: src.rate, frames: b - a, channels };
+        let path = unique_path(&dir, &format!("{}{suffix}", c.clip.name));
+        nova_io::decode::write_wav(&path, &new)?;
+        let aid = edit::add_asset(&mut p, asset_for(&path, &new));
         edit::update_clips(&mut p, &[id], |clip, _| {
             clip.content = ClipContent::Audio { asset: aid, offset: 0 };
-            std::mem::swap(&mut clip.fades.fade_in, &mut clip.fades.fade_out);
-            std::mem::swap(&mut clip.fades.in_curve, &mut clip.fades.out_curve);
+            if kind == SampleEdit::Reverse {
+                std::mem::swap(&mut clip.fades.fade_in, &mut clip.fades.fade_out);
+                std::mem::swap(&mut clip.fades.in_curve, &mut clip.fades.out_curve);
+            }
         });
-        written.push((aid, rev));
+        written.push((aid, new));
     }
     for (aid, d) in &written {
         nova.media.insert(*aid, d);
     }
-    nova.history.edit(s::UNDO_REVERSE, |doc| *doc = p);
+    nova.history.edit(label, |doc| *doc = p);
+    Ok(())
+}
+
+/// Plays another file in these clips.
+pub fn replace_file(nova: &mut Nova, ids: &[PlacementId], path: &Path) -> Result<(), String> {
+    let asset = crate::media::probe_asset(path)?;
+    nova.history.edit(s::UNDO_REPLACE_FILE, |p| {
+        let aid = edit::add_asset(p, asset);
+        for &id in ids {
+            edit::replace_asset(p, id, aid);
+        }
+    });
     Ok(())
 }
 

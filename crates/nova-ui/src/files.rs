@@ -24,6 +24,7 @@ fn view_json(nova: &Nova) -> Value {
         "heights": heights,
         "folded": folded,
         "insert": nova.view.insert.0,
+        "clip_view": { "open": nova.clip_view.open, "height": nova.clip_view.height },
         "grid": { "adaptive": a.grid.adaptive, "level": a.grid.level, "triplet": a.grid.triplet, "snap": a.grid.snap },
     })
 }
@@ -50,6 +51,10 @@ fn apply_view(nova: &mut Nova, v: &Value) {
         a.grid.snap = g["snap"].as_bool().unwrap_or(true);
     }
     nova.arrange = a;
+    let c = &v["clip_view"];
+    nova.clip_view.open = c["open"].as_bool().unwrap_or(false);
+    let (lo, hi) = (crate::clip_view::MIN_HEIGHT, crate::clip_view::MAX_HEIGHT);
+    nova.clip_view.height = c["height"].as_f64().map_or(crate::clip_view::DEFAULT_HEIGHT, |h| h as f32).clamp(lo, hi);
     nova.view.insert = Ticks(v["insert"].as_i64().unwrap_or(0));
 }
 
@@ -59,6 +64,7 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     nova.history = History::new(project);
     nova.arrange = ArrangeState::default();
     nova.arrange.selection = Selection::None;
+    nova.clip_view = Default::default();
     nova.view.insert = Ticks::ZERO;
     nova.view.file = file;
     nova.saved_revision = nova.history.revision();
