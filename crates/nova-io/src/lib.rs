@@ -1,0 +1,2 @@
+//! Audio and MIDI devices, decoding, disk streaming, analysis, peak files.
+#![forbid(unsafe_code)]

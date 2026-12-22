@@ -27,7 +27,8 @@ egui est retenu parce qu'un DAW est surtout fait de canevas sur mesure avec des 
 
 - **VST3** : le SDK est sous licence MIT depuis la version 3.8. « VST » reste une marque de Steinberg, avec ses règles d'usage.
 - **VST2** : Steinberg ne délivre plus de licence. L'option `vst2` est désactivée par défaut et ne part jamais dans un binaire distribué sans mon accord explicite.
-- **ASIO** : GPLv3 ou licence propriétaire Steinberg. Option `asio` désactivée par défaut, même règle.
+- **ASIO** : GPLv3 ou licence propriétaire Steinberg. Nova étant sous GPL-3.0-or-later, l'option `asio` peut partir dans les binaires Windows (voir `decisions/0001`). Elle reste désactivée par défaut dans les compilations locales.
+- **Nova** : GPL-3.0-or-later. Les crates du workspace sont privées et ignorées par `cargo deny`.
 - `cargo deny` autorise MIT, Apache-2.0, BSD, ISC, Zlib, BSL-1.0, CC0-1.0, Unlicense, Unicode-3.0 et MPL-2.0. Toute la stack ci-dessus y tient sous Linux.
 
 ## Banc d'essai déjà réalisé

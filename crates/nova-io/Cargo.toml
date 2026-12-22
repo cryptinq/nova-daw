@@ -1,0 +1,11 @@
+[package]
+name = "nova-io"
+description = "Audio and MIDI devices, decoding, disk streaming, analysis, peak files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
