@@ -126,6 +126,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
             });
             let combo = egui::ComboBox::from_id_salt(s::OUTPUT_DEVICE)
                 .selected_text(shown)
+                .truncate()
                 .width(theme::GRID * 64.0)
                 .show_ui(ui, |ui| {
                     if ui.selectable_label(choice.output.is_none(), s::DEFAULT_DEVICE).clicked()
@@ -136,7 +137,9 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
                     for o in &cache.outputs {
                         let sel = choice.output.as_ref() == Some(o);
                         if ui.selectable_label(sel, o).clicked() && !sel {
+                            // The name only means something to this driver.
                             apply = Some(AudioChoice {
+                                host: Some(current_host.clone()).filter(|h| !h.is_empty()),
                                 output: Some(o.clone()),
                                 rate: None,
                                 buffer: None,
@@ -158,13 +161,15 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
             };
             let combo = egui::ComboBox::from_id_salt(s::INPUT_DEVICE)
                 .selected_text(named(&choice.input))
+                .truncate()
                 .width(theme::GRID * 64.0)
                 .show_ui(ui, |ui| {
                     let devices = cache.inputs.iter().cloned().map(InputDevice::Named);
                     for d in [InputDevice::Default, InputDevice::None].into_iter().chain(devices) {
                         let on = choice.input == d;
                         if ui.selectable_label(on, named(&d)).clicked() && !on {
-                            apply = Some(AudioChoice { input: d, ..choice.clone() });
+                            let host = Some(current_host.clone()).filter(|h| !h.is_empty());
+                            apply = Some(AudioChoice { host, input: d, ..choice.clone() });
                         }
                     }
                 });

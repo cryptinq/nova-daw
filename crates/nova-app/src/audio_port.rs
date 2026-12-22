@@ -46,9 +46,15 @@ impl LiveAudio {
 
     pub fn open(choice: AudioChoice, plan: &dyn Fn(u32) -> PlanUpdate) -> LiveAudio {
         let mut a = LiveAudio { choice, ..Default::default() };
-        if let Err(e) = a.start(&Status::default(), plan) {
-            a.error = Some(e);
+        let Err(e) = a.start(&Status::default(), plan) else { return a };
+        // The device may be gone, or saved when another driver was the default one.
+        let named = a.choice.output.is_some();
+        if named {
+            a.choice = AudioChoice { host: a.choice.host.take(), ..Default::default() };
         }
+        let other = named && a.start(&Status::default(), plan).is_ok();
+        // Without a driver, the name was not one the user chose from this list.
+        a.error = (!other || a.choice.host.is_some()).then_some(e);
         a
     }
 
@@ -230,5 +236,33 @@ impl AudioPort for LiveAudio {
 
     fn feedback(&mut self, channel: u8, m: nova_core::midi::Message) {
         self.midi.feedback(channel, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nova_engine::plan::RenderPlan;
+    use nova_io::audio::InputDevice;
+
+    /// Needs a sound server: run by hand.
+    #[test]
+    #[ignore = "needs a sound server"]
+    fn a_device_that_is_gone_is_replaced_by_the_default_one() {
+        let plan = |rate| PlanUpdate::fresh(RenderPlan::compile(&nova_core::project::Project::default(), rate));
+        let gone = |host: Option<&str>| AudioChoice {
+            host: host.map(Into::into),
+            output: Some("PipeWire Sound Server".into()),
+            input: InputDevice::None,
+            ..Default::default()
+        };
+        // Saved without a driver, when another one was the default: nothing to tell.
+        let a = LiveAudio::open(gone(None), &plan);
+        assert_eq!(a.choice(), AudioChoice::default());
+        assert_eq!(a.device().expect("the default device plays").error, None);
+        // Chosen by name from this driver: the user is told.
+        let a = LiveAudio::open(gone(Some("PulseAudio")), &plan);
+        assert_eq!(a.choice().output, None);
+        assert!(a.device().expect("the default device plays").error.is_some());
     }
 }

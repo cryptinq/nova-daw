@@ -23,8 +23,9 @@ usage:
   nova-cli new PROJECT [--bpm N] [--metronome]
   nova-cli render PROJECT OUT.wav [--rate HZ] [--block FRAMES] [--bars N] [--no-edge-fades]
   nova-cli import PROJECT AUDIO_FILE [--bar N]
+  nova-cli audio-devices
   nova-cli audio-stress [--cycles N]
-  nova-cli audio-soak [--minutes N] [--buffer N]
+  nova-cli audio-soak [--minutes N] [--buffer N] [--driver NAME] [--output NAME] [--no-input]
   nova-cli audio-loopback [--rate HZ] [--wait SECONDS]
   nova-cli engine-bench [--tracks N] [--block FRAMES] [--mode N] [--cut BEATS]
   nova-cli plugins [--folder DIR] [--rescan] [--only NAME] [--smoke [--min N]] [--reload] [--editors [--cycles N]]";
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         Some("new") if args.len() >= 2 => new(&args[1], &args[2..]),
         Some("render") if args.len() >= 3 => render(&args[1], &args[2], &args[3..]),
         Some("import") if args.len() >= 3 => import(&args[1], &args[2], &args[3..]),
+        Some("audio-devices") => audio_devices(),
         Some("audio-stress") => audio_stress(&args[1..]),
         Some("audio-soak") => audio_soak(&args[1..]),
         Some("audio-loopback") => audio_loopback(&args[1..]),
@@ -129,6 +131,25 @@ fn render(project: &str, out: &str, args: &[String]) -> Result<(), String> {
     }
     w.finalize().map_err(|e| e.to_string())?;
     println!("{out}: {frames} frames at {rate} Hz ({bars} bars)");
+    Ok(())
+}
+
+/// What the audio settings offer, driver by driver.
+fn audio_devices() -> Result<(), String> {
+    use nova_io::audio;
+    println!("default driver: {}", audio::host_info(None)?.name);
+    for host in audio::hosts() {
+        let info = match audio::host_info(Some(&host)) {
+            Ok(i) => i,
+            Err(e) => {
+                println!("{host}: {e}");
+                continue;
+            }
+        };
+        println!("{host}");
+        println!("  outputs, default {:?}: {:#?}", info.default_output, info.outputs);
+        println!("  inputs, default {:?}: {:#?}", info.default_input, info.inputs);
+    }
     Ok(())
 }
 
@@ -282,12 +303,18 @@ fn big_song(rate: u32) -> (Project, nova_engine::plan::Library) {
 fn audio_soak(args: &[String]) -> Result<(), String> {
     use nova_engine::plan::{PlanUpdate, RenderOptions, RenderPlan};
     use nova_engine::realtime::{Command, engine};
-    use nova_io::audio::{self, AudioSettings};
+    use nova_io::audio::{self, AudioSettings, InputDevice};
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
 
     let minutes = opt::<u64>(args, "--minutes")?.unwrap_or(60);
-    let settings = AudioSettings { buffer: Some(opt(args, "--buffer")?.unwrap_or(512)), ..Default::default() };
+    let settings = AudioSettings {
+        host: opt(args, "--driver")?,
+        output: opt(args, "--output")?,
+        input: if args.iter().any(|a| a == "--no-input") { InputDevice::None } else { InputDevice::Default },
+        buffer: Some(opt(args, "--buffer")?.unwrap_or(512)),
+        ..Default::default()
+    };
     let mut slot = None;
     let out = audio::open(&settings, |rate| {
         let (p, lib) = big_song(rate);
@@ -302,12 +329,16 @@ fn audio_soak(args: &[String]) -> Result<(), String> {
     let before = out.xruns.load(Relaxed);
     let (start, clock) = (Instant::now(), h.status().clock);
     println!("{} at {} Hz, blocks of {}, {minutes} min", out.device, out.rate, out.frames.load(Relaxed));
+    println!("output latency {:.1} ms", f64::from(out.declared_latency_us.load(Relaxed)) / 1e3);
     let mut most = 0;
     for m in 1..=minutes {
         let (mut top, mut sum, mut n) = (0, 0u64, 0u64);
         while start.elapsed() < Duration::from_secs(m * 60) {
             std::thread::sleep(Duration::from_millis(5));
             let load = out.load.load(Relaxed);
+            if load > 1000 && load != top {
+                eprintln!("at {:.2} s: a block took {:.0} %", start.elapsed().as_secs_f64(), f64::from(load) / 10.0);
+            }
             (top, sum, n) = (load.max(top), sum + u64::from(load), n + 1);
             h.collect();
         }

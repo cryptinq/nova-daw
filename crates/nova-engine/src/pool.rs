@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::graph::{Chunk, GraphState};
 use crate::plan::RenderPlan;
@@ -68,6 +68,7 @@ impl Shared {
     }
 
     fn help(&self) {
+        let mut wait = Wait::default();
         while self.running.load(Acquire) {
             match self.take() {
                 Some(k) => {
@@ -80,9 +81,32 @@ impl Shared {
                         debug_assert!(false, "a node was taken outside of a block");
                     }
                     self.done.fetch_add(1, Release);
+                    wait = Wait::default();
                 }
-                None => std::hint::spin_loop(),
+                None => wait.turn(),
             }
+        }
+    }
+}
+
+/// Waiting for another thread: a spin, since it lasts microseconds. Past a millisecond the
+/// other thread has most likely lost its core, maybe to this very spin, and the system kills a
+/// real-time thread that never sleeps: short sleeps then, which give the core back.
+#[derive(Debug, Default)]
+struct Wait {
+    turns: u32,
+    since: Option<Instant>,
+}
+
+const SPIN: Duration = Duration::from_millis(1);
+const NAP: Duration = Duration::from_micros(20);
+
+impl Wait {
+    fn turn(&mut self) {
+        self.turns = self.turns.wrapping_add(1);
+        std::hint::spin_loop();
+        if self.turns.is_multiple_of(64) && self.since.get_or_insert_with(Instant::now).elapsed() > SPIN {
+            std::thread::sleep(NAP);
         }
     }
 }
@@ -172,8 +196,9 @@ impl Pool {
                 run_node(plan, state, &chunk, graph.order[k]);
                 mine += 1;
             }
+            let mut wait = Wait::default();
             while s.done.load(Acquire) + mine < end - start {
-                std::hint::spin_loop();
+                wait.turn();
             }
             start = end;
         }
