@@ -56,7 +56,7 @@ impl ParameterTransfer {
     ///
     /// The changed parameters are reported in increasing index order, and the same
     /// parameter is never reported more than once in the same iteration.
-    pub fn iterate(&self, acquire: bool) -> ParameterTransferIterator {
+    pub fn iterate(&self, acquire: bool) -> ParameterTransferIterator<'_> {
         ParameterTransferIterator {
             pt: self,
             word: 0,
