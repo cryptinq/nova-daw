@@ -2107,6 +2107,7 @@ name = "nova-engine"
 version = "0.1.0"
 dependencies = [
  "nova-core",
+ "nova-dsp",
  "rtrb",
  "triple_buffer",
 ]

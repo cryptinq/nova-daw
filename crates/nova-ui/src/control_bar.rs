@@ -188,7 +188,7 @@ fn metronome(nova: &mut Nova, ui: &mut Ui) {
 }
 
 /// Three fields showing bar.beat.sixteenth; returns the new position when one was edited.
-fn position_fields(
+pub(crate) fn position_fields(
     ui: &mut Ui,
     meter: &Meter,
     at: Ticks,

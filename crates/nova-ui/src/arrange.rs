@@ -684,14 +684,14 @@ fn draw_clip(
     let (title, body, wave) = clip_colors(&th, c.clip.color, c.clip.active, selected);
     let r = theme::RADIUS;
     let title_rect = Rect::from_min_max(cr.min, pos2(cr.right(), (cr.top() + TITLE_HEIGHT).min(cr.bottom())));
-    let ClipContent::Audio { asset, offset } = c.clip.content;
+    let ClipContent::Audio { asset, .. } = c.clip.content;
     let st = &nova.arrange;
     let rms_col = theme::mix(wave, Color32::WHITE, 0.25);
     let ppp = painter.ctx().pixels_per_point();
     let asset_info = project.assets.get(&asset);
-    // Source frames per point, from the tempo at the clip (unwarped audio plays in seconds).
-    let frames_per_px = asset_info
-        .map_or(1.0, |a| project.tempo.seconds_between(c.start, c.end()) * a.rate as f64 / cr.width().max(1.0) as f64);
+    // Source frames per point, from the part of the file the clip plays.
+    let (offset, region_end) = edit::source_region(project, c);
+    let frames_per_px = (region_end - offset).max(1) as f64 / cr.width().max(1.0) as f64;
     let gain = c.clip.gain() * st.wave_zoom;
     let on_gpu = match gpu {
         Some((list, upload, canvas)) => match (upload.index.get(&asset), asset_info) {
@@ -1001,11 +1001,9 @@ fn lane_input(
             }
             Some(Drag::Slide { id, base, grab_x }) => {
                 let Some((_, c)) = edit::find(&base, id) else { return };
-                let ClipContent::Audio { asset, .. } = c.clip.content;
-                let rate = base.assets.get(&asset).map_or(48_000, |a| a.rate);
-                let secs_per_px = base.tempo.seconds_between(c.start, c.end())
-                    / (c.len.as_quarters() * nova.arrange.px_per_quarter as f64).max(1.0);
-                let frames = ((grab_x - pos.x) as f64 * secs_per_px * rate as f64).round() as i64;
+                let (a, b) = edit::source_region(&base, c);
+                let width = (c.len.as_quarters() * nova.arrange.px_per_quarter as f64).max(1.0);
+                let frames = ((grab_x - pos.x) as f64 * (b - a) as f64 / width).round() as i64;
                 nova.history.edit(s::UNDO_SLIDE, |p| {
                     *p = (*base).clone();
                     edit::slide_content(p, id, frames);

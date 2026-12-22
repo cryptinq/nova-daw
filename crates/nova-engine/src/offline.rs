@@ -148,6 +148,102 @@ mod tests {
 
     const NO_FADES: RenderOptions = RenderOptions { edge_fades: false };
 
+    /// A two-bar click loop at 120 BPM (one-sample pulses on each beat) and a tone file.
+    fn warped(frames: Vec<f32>, bpm: f64) -> (Project, Library) {
+        use nova_core::arrangement::{Asset, TrackKind};
+        use nova_core::edit;
+        let mut p = Project::default();
+        let t = edit::add_track(&mut p, TrackKind::Audio, None);
+        let n = frames.len();
+        let asset = Asset { path: "loop.wav".into(), rate: 48_000, channels: 1, frames: n as i64 };
+        let id = edit::import_audio(&mut p, t, asset, Ticks::ZERO, "loop").unwrap();
+        // Warped at the song's 120 BPM: the file's own tempo.
+        edit::set_warp(&mut p, id, true);
+        p.tempo.bpm = bpm;
+        let aid = *p.assets.keys().next().unwrap();
+        let mut lib = Library { rate: 48_000, ..Default::default() };
+        lib.files
+            .insert(aid, Arc::new(crate::audio_data::AudioData { rate: 48_000, frames: n, channels: vec![frames] }));
+        (p, lib)
+    }
+
+    fn left(out: &[f32]) -> Vec<f32> {
+        out.iter().step_by(2).copied().collect()
+    }
+
+    /// Frequency of a tone, from its first and last rising zero crossings.
+    fn frequency(x: &[f32], rate: f64) -> f64 {
+        let ups: Vec<f64> = x
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0)
+            .map(|(i, w)| i as f64 + (-w[0] / (w[1] - w[0])) as f64)
+            .collect();
+        (ups.len() - 1) as f64 / (ups[ups.len() - 1] - ups[0]) * rate
+    }
+
+    #[test]
+    fn re_pitch_at_the_files_tempo_changes_nothing() {
+        let src = noise(96_000).channels[0].clone();
+        let (p, lib) = warped(src.clone(), 120.0);
+        let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 96_000));
+        let worst = out.iter().zip(&src).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        // The path is computed from ticks: far below what 16 bits can hold.
+        let db = 20.0 * worst.max(1e-12).log10();
+        assert!(db < -90.0, "{db}");
+    }
+
+    #[test]
+    fn re_pitch_from_120_to_90_drops_498_cents() {
+        let tone: Vec<f32> =
+            (0..192_000).map(|i| (std::f32::consts::TAU * 440.0 / 48_000.0 * i as f32).sin()).collect();
+        let (p, lib) = warped(tone, 90.0);
+        let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 256_000));
+        let cents = 1200.0 * (frequency(&out[1_000..250_000], 48_000.0) / 440.0).log2();
+        assert!((cents + 498.045).abs() < 0.1, "{cents}");
+    }
+
+    #[test]
+    fn re_pitch_follows_a_tempo_ramp() {
+        // A smooth pulse on every beat of a 120 BPM file.
+        let mut src = vec![0.0f32; 192_000];
+        for beat in 0..8usize {
+            for k in 0..200 {
+                let x = (k as f32 - 100.0) / 30.0;
+                if let Some(v) = (beat * 24_000 + k).checked_sub(100).and_then(|i| src.get_mut(i)) {
+                    *v += (-x * x).exp() * 0.8;
+                }
+            }
+        }
+        let (mut p, lib) = warped(src, 120.0);
+        p.tempo.points =
+            vec![TempoPoint { at: Ticks::ZERO, bpm: 120.0 }, TempoPoint { at: Ticks::quarters(8), bpm: 60.0 }];
+        let len = p.tempo.sample_at(Ticks::quarters(8), 48_000) as usize;
+        let out = left(&render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, len));
+        for beat in 1..8i64 {
+            let want = p.tempo.sample_at(Ticks::quarters(beat), 48_000);
+            let near = (want - 2_000).max(0) as usize..((want + 2_000) as usize).min(out.len());
+            let at = near.max_by(|&a, &b| out[a].total_cmp(&out[b])).unwrap() as i64;
+            // Within a millisecond.
+            assert!((at - want).abs() <= 48, "beat {beat}: {at} instead of {want}");
+        }
+    }
+
+    #[test]
+    fn splitting_a_warped_clip_changes_nothing() {
+        let (p, lib) = warped(noise(96_000).channels[0].clone(), 97.0);
+        let mut cut = p.clone();
+        let t = cut.tracks[0].id;
+        for i in 1..20 {
+            nova_core::edit::split(&mut cut, &[t], Ticks(i * 190_123));
+        }
+        let a = render_with(&p, &lib, NO_FADES, 512, Ticks::ZERO, 110_000);
+        let b = render_with(&cut, &lib, NO_FADES, 512, Ticks::ZERO, 110_000);
+        let worst = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let db = 20.0 * worst.max(1e-12).log10();
+        assert!(db < -90.0, "{db}");
+    }
+
     #[test]
     fn jumps_and_scrub_slices_are_sample_accurate() {
         let frames = 96_000;

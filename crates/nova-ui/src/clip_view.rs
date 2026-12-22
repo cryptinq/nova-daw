@@ -6,7 +6,8 @@ use egui_phosphor::regular as icon;
 use nova_core::arrangement::{COLORS, ClipContent, MAX_CLIP_GAIN_DB, MIN_CLIP_GAIN_DB, Placement, PlacementId};
 use nova_core::edit::{self, Edge};
 use nova_core::project::{Project, TickRange};
-use nova_core::time::Ticks;
+use nova_core::time::{Meter, SignatureChange, Ticks};
+use nova_core::warp::{MAX_CLIP_BPM, MIN_CLIP_BPM};
 
 use crate::app::Nova;
 use crate::arrange::Selection;
@@ -16,8 +17,8 @@ use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets::{NumField, icon_button, toggle};
 
-pub const DEFAULT_HEIGHT: f32 = 56.0 * theme::GRID;
-pub const MIN_HEIGHT: f32 = 46.0 * theme::GRID;
+pub const DEFAULT_HEIGHT: f32 = 60.0 * theme::GRID;
+pub const MIN_HEIGHT: f32 = 54.0 * theme::GRID;
 pub const MAX_HEIGHT: f32 = 140.0 * theme::GRID;
 const PANEL_WIDTH: f32 = 68.0 * theme::GRID;
 const LABEL_WIDTH: f32 = 10.0 * theme::GRID;
@@ -91,17 +92,9 @@ impl ClipViewState {
     }
 }
 
-/// Position on the timeline of a file frame of an unwarped clip.
-fn tick_of_frame(p: &Project, c: &Placement, frame: f64) -> Ticks {
-    let ClipContent::Audio { asset, offset } = c.clip.content;
-    let rate = p.assets.get(&asset).map_or(48_000, |a| a.rate);
-    p.tempo.ticks_at_seconds(p.tempo.seconds_at(c.start) + (frame - offset as f64) / rate as f64)
-}
-
 /// File frame an audio clip plays at `t`, when `t` lies in the clip.
 fn frame_at_tick(p: &Project, c: &Placement, t: Ticks) -> Option<i64> {
-    let ClipContent::Audio { asset, offset } = c.clip.content;
-    (t >= c.start && t <= c.end()).then(|| offset + edit::source_frames(p, asset, c.start, t))
+    (t >= c.start && t <= c.end()).then(|| edit::frame_at(p, c, t).round() as i64)
 }
 
 fn select_range(nova: &Nova) -> Option<TickRange> {
@@ -237,9 +230,14 @@ fn properties(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement]) {
 
     if clips.len() == 1 {
         let (a, b) = edit::source_region(p, first);
-        edge_row(nova, ui, p, first, Edge::Start, a);
-        edge_row(nova, ui, p, first, Edge::End, b);
+        for (edge, frame) in [(Edge::Start, a), (Edge::End, b)] {
+            match &first.clip.warp {
+                Some(w) => beat_edge_row(nova, ui, p, first, edge, w.start),
+                None => edge_row(nova, ui, p, first, edge, frame),
+            }
+        }
     }
+    warp_row(nova, ui, p, clips, &ids);
     gain_row(nova, ui, clips, &ids);
 
     ui.horizontal(|ui| {
@@ -345,14 +343,92 @@ fn edge_row(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge: Edge
                 nova.history.end_gesture();
             }
         }
-        // "Set": the edge goes to the playback position, or to the insert marker when stopped.
-        let at = frame_at_tick(p, c, nova.shown_position());
-        let b = egui::Button::new(s::SET).min_size(vec2(0.0, theme::CONTROL_HEIGHT));
-        if ui.add_enabled(at.is_some(), b).on_hover_text(s::SET_TIP).clicked()
-            && let Some(f) = at
-        {
-            nova.history.edit(s::UNDO_CLIP_REGION, |p| edit::set_source_edge(p, c.id, edge, f));
+        set_button(nova, ui, p, c, edge);
+    });
+}
+
+/// "Set": the edge goes to the playback position, or to the insert marker when stopped.
+fn set_button(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge: Edge) {
+    let at = frame_at_tick(p, c, nova.shown_position());
+    let b = egui::Button::new(s::SET).min_size(vec2(0.0, theme::CONTROL_HEIGHT));
+    if ui.add_enabled(at.is_some(), b).on_hover_text(s::SET_TIP).clicked()
+        && let Some(f) = at
+    {
+        nova.history.edit(s::UNDO_CLIP_REGION, |p| edit::set_source_edge(p, c.id, edge, f));
+    }
+}
+
+/// Bars and beats of a clip: the signature at its place in the song, from its own zero.
+fn clip_meter(p: &Project, c: &Placement) -> Meter {
+    Meter { changes: vec![SignatureChange { at: Ticks::ZERO, signature: p.meter.signature_at(c.start) }] }
+}
+
+/// Start or End of a warped clip, in bars, beats and sixteenths of its own time.
+fn beat_edge_row(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge: Edge, start: Ticks) {
+    let (title, names, at) = match edge {
+        Edge::Start => (s::CLIP_START, s::CLIP_START_BEATS, start),
+        Edge::End => (s::CLIP_END, s::CLIP_END_BEATS, start + c.len),
+    };
+    ui.horizontal(|ui| {
+        row_label(ui, title);
+        let (new, began, ended) = crate::control_bar::position_fields(ui, &clip_meter(p, c), at, names, true);
+        if began {
+            nova.history.begin_gesture(s::UNDO_CLIP_REGION);
         }
+        if let Some(t) = new {
+            let to = c.start + (t - start);
+            let min = Ticks::beat(16).min(c.len);
+            nova.history.edit(s::UNDO_CLIP_REGION, |p| edit::resize(p, c.id, edge, to, min));
+        }
+        if ended {
+            nova.history.end_gesture();
+        }
+        set_button(nova, ui, p, c, edge);
+    });
+}
+
+/// Warp switch and, for a warped clip, its tempo and mode.
+fn warp_row(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids: &[PlacementId]) {
+    let th = Theme::current(ui.ctx());
+    let on = clips.iter().all(|c| c.clip.warp.is_some());
+    ui.horizontal(|ui| {
+        let b = egui::Button::selectable(on, s::WARP)
+            .frame_when_inactive(true)
+            .min_size(vec2(LABEL_WIDTH, theme::CONTROL_HEIGHT));
+        if ui.add(b).on_hover_text(s::WARP_TIP).clicked() {
+            nova.history.edit(s::UNDO_WARP, |p| ids.iter().for_each(|id| edit::set_warp(p, *id, !on)));
+        }
+        let first = &clips[0];
+        let ClipContent::Audio { asset, .. } = first.clip.content;
+        let (Some(w), Some(a), true) = (&first.clip.warp, p.assets.get(&asset), on) else { return };
+        let bpm = w.map.bpm(a.rate);
+        let set = |nova: &mut Nova, bpm: f64| {
+            nova.history.edit(s::UNDO_CLIP_BPM, |p| ids.iter().for_each(|id| edit::set_clip_bpm(p, *id, bpm)));
+        };
+        let out = NumField::new(s::CLIP_BPM_LABEL, bpm, MIN_CLIP_BPM, MAX_CLIP_BPM)
+            .default_value(p.tempo.bpm_at(first.start))
+            .decimals(2)
+            .chars(6)
+            .show(ui);
+        if out.began {
+            nova.history.begin_gesture(s::UNDO_CLIP_BPM);
+        }
+        if let Some(v) = out.value {
+            set(nova, v);
+        }
+        if out.ended {
+            nova.history.end_gesture();
+        }
+        let _ = out.response.on_hover_text(s::CLIP_BPM);
+        for (text, name, k) in [("÷2", s::HALVE_BPM, 0.5), ("×2", s::DOUBLE_BPM, 2.0)] {
+            let r = ui.add(egui::Button::new(text).min_size(vec2(0.0, theme::CONTROL_HEIGHT)));
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+            if r.on_hover_text(name).clicked() {
+                set(nova, bpm * k);
+            }
+        }
+        // The only mode for now: a label, not a menu with one entry.
+        ui.label(egui::RichText::new(s::WARP_MODE_RE_PITCH).color(th.text2));
     });
 }
 
@@ -414,29 +490,12 @@ fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placeme
     let region = edit::source_region(&now, c);
     let v = &nova.clip_view;
 
-    // Seconds of the file.
-    let px_per_sec = rate / v.frames_per_px;
-    let step = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0]
-        .into_iter()
-        .find(|x| x * px_per_sec >= 20.0 * theme::GRID as f64)
-        .unwrap_or(600.0);
-    let last = v.frame_of(r, r.right()).min(file_frames) / rate;
-    let mut k = (v.scroll.max(0.0) / rate / step).ceil();
-    while k * step <= last {
-        let sec = k * step;
-        let x = v.x_of(r, sec * rate);
+    for (frame, label) in ruler_lines(&now, c, v, r, rate, file_frames) {
+        let x = v.x_of(r, frame);
         painter.line_segment([pos2(x, ruler.top()), pos2(x, ruler.bottom())], Stroke::new(1.0, th.text3));
         painter.line_segment([pos2(x, wave.top()), pos2(x, wave.bottom())], Stroke::new(1.0, th.line));
-        let m = (sec / 60.0).floor();
-        let rest = sec - m * 60.0;
-        let label = match step {
-            x if x >= 1.0 => format!("{m}:{rest:02.0}"),
-            x if x >= 0.001 => format!("{m}:{rest:06.3}"),
-            _ => format!("{m}:{rest:07.4}"),
-        };
         let at = pos2(x + theme::GRID, ruler.center().y);
         painter.text(at, Align2::LEFT_CENTER, label, theme::mono(theme::SIZE_SMALL), th.text2);
-        k += 1.0;
     }
 
     // The whole file; what the clip does not play is dimmed.
@@ -479,6 +538,64 @@ fn sample_editor(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placeme
     }
 }
 
+/// Ruler lines (file frame and label): minutes and seconds of the file, or bars and beats of
+/// the clip when it is warped.
+fn ruler_lines(
+    p: &Project,
+    c: &Placement,
+    v: &ClipViewState,
+    r: Rect,
+    rate: f64,
+    file_frames: f64,
+) -> Vec<(f64, String)> {
+    let min_px = 20.0 * theme::GRID as f64;
+    let (first, last) = (v.scroll.max(0.0), v.frame_of(r, r.right()).min(file_frames));
+    let mut out = Vec::new();
+    if let Some(w) = &c.clip.warp {
+        let meter = clip_meter(p, c);
+        let sig = meter.signature_at(Ticks::ZERO);
+        let bar = sig.bar_len();
+        let frames_per_tick = file_frames / (w.map.time_at(file_frames) - w.map.time_at(0.0)).0.max(1) as f64;
+        let step = [Ticks::beat(16), Ticks::beat(sig.denominator), bar]
+            .into_iter()
+            .chain((1..12).map(|k| Ticks(bar.0 << k)))
+            .find(|t| t.0 as f64 * frames_per_tick / v.frames_per_px >= min_px)
+            .unwrap_or(Ticks(bar.0 << 12));
+        let end = w.map.time_at(last);
+        let mut t = Ticks(w.map.time_at(first).0.div_euclid(step.0) * step.0);
+        while t <= end {
+            let bb = meter.to_bar_beat(t);
+            let label = match step {
+                x if x >= bar => bb.bar.to_string(),
+                x if x == Ticks::beat(16) => bb.to_string(),
+                _ => format!("{}.{}", bb.bar, bb.beat),
+            };
+            out.push((w.map.frame_at(t), label));
+            t = t + step;
+        }
+        return out;
+    }
+    let px_per_sec = rate / v.frames_per_px;
+    let step = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0]
+        .into_iter()
+        .find(|x| x * px_per_sec >= min_px)
+        .unwrap_or(600.0);
+    let mut k = (first / rate / step).ceil();
+    while k * step <= last / rate {
+        let sec = k * step;
+        let m = (sec / 60.0).floor();
+        let rest = sec - m * 60.0;
+        let label = match step {
+            x if x >= 1.0 => format!("{m}:{rest:02.0}"),
+            x if x >= 0.001 => format!("{m}:{rest:06.3}"),
+            _ => format!("{m}:{rest:07.4}"),
+        };
+        out.push((sec * rate, label));
+        k += 1.0;
+    }
+    out
+}
+
 /// Ruler: vertical drag zooms, horizontal drag scrolls, a click plays from there.
 fn ruler_input(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placement, file_frames: f64) {
     let resp = ui.interact(r, ui.scope_id().with("clip-ruler"), Sense::click_and_drag());
@@ -500,7 +617,7 @@ fn ruler_input(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Placement
         nova.clip_view.drag = None;
     }
     if resp.clicked() {
-        let t = tick_of_frame(p, c, nova.clip_view.frame_of(r, pos.x));
+        let t = edit::tick_of_frame(p, c, nova.clip_view.frame_of(r, pos.x));
         if t >= c.start && t < c.end() {
             nova.audio.send(nova_engine::realtime::Command::Play(t));
         }

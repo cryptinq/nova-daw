@@ -40,6 +40,7 @@ pub struct Renderer {
     left: Vec<f64>,
     right: Vec<f64>,
     peak: [f32; 2],
+    sinc: nova_dsp::sinc::Sinc,
     /// Quantized jump: when the position reaches the first sample, it moves to the second.
     jump: Option<(i64, i64)>,
     /// Range repeated while the scrub area is held.
@@ -58,6 +59,7 @@ impl Renderer {
             left: vec![0.0; max_frames],
             right: vec![0.0; max_frames],
             peak: [0.0; 2],
+            sinc: nova_dsp::sinc::Sinc::new(),
             jump: None,
             slice: None,
         }
@@ -215,6 +217,23 @@ impl Renderer {
                 let b = ev.end.min(s1);
                 let frames = ev.data.frames as i64;
                 let (cl, cr) = (ev.data.channel(0), ev.data.channel(1));
+                if let Some(path) = &ev.path {
+                    let mut seg = path.partition_point(|p| p.0 <= a - ev.start).clamp(1, path.len() - 1);
+                    for s in a..b {
+                        let i = s - ev.start;
+                        while seg + 1 < path.len() && path[seg].0 <= i {
+                            seg += 1;
+                        }
+                        let ((i0, f0), (i1, f1)) = (path[seg - 1], path[seg]);
+                        let speed = (f1 - f0) / (i1 - i0) as f64;
+                        let pos = f0 + (i - i0) as f64 * speed;
+                        let g = (ev.gain * ev.envelope(i)) as f64;
+                        let o = offset + (s - s0) as usize;
+                        self.left[o] += self.sinc.read(cl, pos, speed) * g;
+                        self.right[o] += self.sinc.read(cr, pos, speed) * g;
+                    }
+                    continue;
+                }
                 for s in a..b {
                     let i = s - ev.start;
                     let src = ev.src_start + i;

@@ -45,6 +45,56 @@ pub struct ClipEvent {
     pub fade_out: i64,
     pub in_curve: f32,
     pub out_curve: f32,
+    /// Warped clips: (samples from `start`, frame of `data`), linear between points, first at
+    /// zero and last at the end. `src_start` is then unused.
+    pub path: Option<Arc<[(i64, f64)]>>,
+}
+
+/// Largest error allowed between the warp path and the exact position, in frames.
+const PATH_ERROR: f64 = 0.05;
+
+/// Reads a warped clip along the tempo map: straight between markers and tempo points, cut
+/// finer on tempo ramps.
+fn warp_path(tempo: &TempoMap, rate: u32, pl: &Placement, warp: &nova_core::warp::Warp, k: f64) -> Arc<[(i64, f64)]> {
+    let s0 = tempo.sample_at(pl.start, rate);
+    let s1 = tempo.sample_at(pl.end(), rate);
+    let frame = |s: i64| {
+        let q = tempo.quarters_at_seconds(s as f64 / rate as f64);
+        // Fractional ticks: whole ones would shake the position by a fortieth of a sample.
+        let t = q * nova_core::time::PPQ as f64 - (pl.start - warp.start).0 as f64;
+        let whole = Ticks(t.floor() as i64);
+        let (a, b) = (warp.map.frame_at(whole), warp.map.frame_at(whole + Ticks(1)));
+        (a + (b - a) * t.fract().abs()) * k
+    };
+    let mut cuts: Vec<i64> = warp
+        .map
+        .markers()
+        .iter()
+        .map(|m| pl.start - warp.start + m.at)
+        .chain(tempo.points.iter().map(|p| p.at))
+        .filter(|&t| t > pl.start && t < pl.end())
+        .map(|t| tempo.sample_at(t, rate))
+        .filter(|&s| s > s0 && s < s1)
+        .collect();
+    cuts.extend([s0, s1]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = vec![(0, frame(s0))];
+    // Pieces still to check, nearest first.
+    let mut todo: Vec<(i64, i64)> = cuts.windows(2).rev().map(|w| (w[0], w[1])).collect();
+    while let Some((a, b)) = todo.pop() {
+        let (fa, fb) = (frame(a), frame(b));
+        let off = |s: i64| (fa + (fb - fa) * (s - a) as f64 / (b - a) as f64 - frame(s)).abs();
+        let quarter = (b - a) / 4;
+        if b - a > 64 && [1, 2, 3].iter().any(|i| off(a + i * quarter) > PATH_ERROR) {
+            let mid = a + (b - a) / 2;
+            todo.push((mid, b));
+            todo.push((a, mid));
+        } else {
+            out.push((b - s0, fb));
+        }
+    }
+    out.into()
 }
 
 impl ClipEvent {
@@ -143,6 +193,7 @@ fn clip_event(
         fade_out: fade_out.min(len),
         in_curve: f.in_curve,
         out_curve: f.out_curve,
+        path: pl.clip.warp.as_ref().map(|w| warp_path(tempo, rate, pl, w, rate as f64 / file_rate as f64)),
     })
 }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::time::Ticks;
+use crate::warp::Warp;
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -83,6 +84,9 @@ pub struct Clip {
     pub gain_db: f32,
     pub fades: Fades,
     pub content: ClipContent,
+    /// Audio only: follows the song's tempo when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warp: Option<Warp>,
 }
 
 impl Clip {
@@ -94,8 +98,8 @@ impl Clip {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipContent {
-    /// Unwarped audio: the file plays at its own speed from `offset`, its frame at the
-    /// placement's start.
+    /// The file plays from `offset`, its frame at the placement's start. Unwarped, at its own
+    /// speed; warped, [`Clip::warp`] rules and `offset` is the nearest whole frame.
     Audio { asset: AssetId, offset: i64 },
 }
 

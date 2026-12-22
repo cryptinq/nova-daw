@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 nova-core = { path = "../nova-core" }
+nova-dsp = { path = "../nova-dsp" }
 rtrb = "0.4"
 triple_buffer = "9"
 

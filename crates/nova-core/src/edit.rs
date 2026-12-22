@@ -9,6 +9,7 @@ use crate::arrangement::{
 };
 use crate::project::{Locator, Project, TickRange};
 use crate::time::{Meter, Signature, SignatureChange, Ticks};
+use crate::warp::{Warp, WarpMap, WarpMode};
 
 /// Source frames played between `a` and `b` by an unwarped clip of `asset`.
 pub fn source_frames(p: &Project, asset: AssetId, a: Ticks, b: Ticks) -> i64 {
@@ -31,11 +32,34 @@ fn clamp_fades(f: Fades, len: Ticks) -> Fades {
     Fades { fade_in, fade_out, ..f }
 }
 
+/// Frame of the file that an audio clip plays at `t` (beyond its edges too).
+pub fn frame_at(p: &Project, c: &Placement, t: Ticks) -> f64 {
+    let ClipContent::Audio { asset, offset } = c.clip.content;
+    match &c.clip.warp {
+        Some(w) => w.map.frame_at(t - c.start + w.start),
+        None => (offset + source_frames(p, asset, c.start, t)) as f64,
+    }
+}
+
+/// Position where an audio clip plays, or would play, a frame of its file.
+pub fn tick_of_frame(p: &Project, c: &Placement, frame: f64) -> Ticks {
+    let ClipContent::Audio { asset, offset } = c.clip.content;
+    match &c.clip.warp {
+        Some(w) => c.start - w.start + w.map.time_at(frame),
+        None => {
+            let rate = p.assets.get(&asset).map_or(48_000, |a| a.rate);
+            p.tempo.ticks_at_seconds(p.tempo.seconds_at(c.start) + (frame - offset as f64) / rate as f64)
+        }
+    }
+}
+
 /// The placement with its start moved to `t`; the content stays where it was in time.
 pub fn trim_start(p: &Project, pl: &Placement, t: Ticks) -> Placement {
     let mut clip = (*pl.clip).clone();
-    match &mut clip.content {
-        ClipContent::Audio { asset, offset } => *offset += source_frames(p, *asset, pl.start, t),
+    let ClipContent::Audio { asset, .. } = clip.content;
+    clip.content = ClipContent::Audio { asset, offset: frame_at(p, pl, t).round() as i64 };
+    if let Some(w) = &mut clip.warp {
+        w.start = w.start + (t - pl.start);
     }
     let len = pl.end() - t;
     clip.fades = clamp_fades(clip.fades, len);
@@ -156,6 +180,7 @@ pub fn new_audio_placement(p: &Project, track: TrackId, asset: AssetId, start: T
         gain_db: 0.0,
         fades: Fades::default(),
         content: ClipContent::Audio { asset, offset: 0 },
+        warp: None,
     };
     Some(Placement { id: PlacementId(0), start, len: end - start, clip: Arc::new(clip) })
 }
@@ -337,21 +362,29 @@ pub enum Edge {
 pub fn resize(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: Ticks) {
     let Some((tid, c)) = find(p, id) else { return };
     let c = c.clone();
+    // A clip already shorter than the minimum is not stretched, maybe past its file.
+    let min_len = min_len.min(c.len);
     let ClipContent::Audio { asset, offset } = c.clip.content;
+    let frames = p.assets.get(&asset).map_or(0, |a| a.frames);
     let new = match edge {
         Edge::Start => {
             // Earliest start: where the file begins.
-            let rate = p.assets.get(&asset).map_or(48_000, |a| a.rate);
-            let file_start_secs = p.tempo.seconds_at(c.start) - offset as f64 / rate as f64;
-            let mut earliest = p.tempo.ticks_at_seconds(file_start_secs).max(Ticks::ZERO);
-            if source_frames(p, asset, earliest, c.start) > offset {
-                earliest = earliest + Ticks(1);
+            let earliest = match &c.clip.warp {
+                Some(w) => c.start - w.start + w.map.time_ceil(0.0),
+                None => {
+                    let t = tick_of_frame(p, &c, 0.0);
+                    if source_frames(p, asset, t.max(Ticks::ZERO), c.start) > offset { t + Ticks(1) } else { t }
+                }
             }
+            .max(Ticks::ZERO);
             let t = to.max(earliest).min(c.end() - min_len);
             trim_start(p, &c, t)
         }
         Edge::End => {
-            let limit = audio_end_limit(p, asset, c.start, offset);
+            let limit = match &c.clip.warp {
+                Some(w) => c.start - w.start + w.map.time_floor(frames as f64),
+                None => audio_end_limit(p, asset, c.start, offset),
+            };
             trim_end(&c, to.min(limit).max(c.start + min_len))
         }
     };
@@ -363,18 +396,69 @@ pub fn resize(p: &mut Project, id: PlacementId, edge: Edge, to: Ticks, min_len: 
 
 /// File frames an audio clip plays: first and one past the last.
 pub fn source_region(p: &Project, c: &Placement) -> (i64, i64) {
-    let ClipContent::Audio { asset, offset } = c.clip.content;
-    (offset, offset + source_frames(p, asset, c.start, c.end()))
+    (frame_at(p, c, c.start).round() as i64, frame_at(p, c, c.end()).round() as i64)
+}
+
+/// Gives a clip a new warp (or none), playing the same part of its file from the same start.
+fn rewarp(p: &mut Project, id: PlacementId, map: Option<(WarpMap, WarpMode)>) {
+    let Some((tid, c)) = find(p, id) else { return };
+    let mut c = c.clone();
+    let (a, b) = (frame_at(p, &c, c.start), frame_at(p, &c, c.end()));
+    let old_len = c.len;
+    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let frames = p.assets.get(&asset).map_or(0, |x| x.frames);
+    let clip = Arc::make_mut(&mut c.clip);
+    clip.warp = map.map(|(map, mode)| Warp { start: map.time_at(a), map, mode });
+    // From the new map: its ticks may round a half frame the other way.
+    let a = clip.warp.as_ref().map_or(a, |w| w.map.frame_at(w.start));
+    clip.content = ClipContent::Audio { asset, offset: a.round() as i64 };
+    let mut end = tick_of_frame(p, &c, b);
+    // Rounding may not reach past the file.
+    end = match &c.clip.warp {
+        Some(w) => end.min(c.start - w.start + w.map.time_floor(frames as f64)),
+        None => end.min(audio_end_limit(p, asset, c.start, a.round() as i64)),
+    };
+    if end <= c.start {
+        return;
+    }
+    // Fades keep their share of the clip.
+    let k = |t: Ticks| Ticks((t.0 as f64 * (end - c.start).0 as f64 / old_len.0 as f64).round() as i64);
+    let f = c.clip.fades;
+    Arc::make_mut(&mut c.clip).fades = Fades { fade_in: k(f.fade_in), fade_out: k(f.fade_out), ..f };
+    let c = trim_end(&c, end);
+    if let Some(t) = track_mut(p, tid) {
+        t.clips.retain(|x| x.id != id);
+    }
+    place(p, tid, c);
+}
+
+/// Warp switch. A clip warped for the first time is taken to be at the song's tempo, so
+/// nothing moves until its BPM is corrected.
+pub fn set_warp(p: &mut Project, id: PlacementId, on: bool) {
+    let Some((_, c)) = find(p, id) else { return };
+    if c.clip.warp.is_some() == on {
+        return;
+    }
+    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let Some(a) = p.assets.get(&asset) else { return };
+    let map = on.then(|| (WarpMap::constant(a.frames, a.rate, p.tempo.bpm_at(c.start)), WarpMode::RePitch));
+    rewarp(p, id, map);
+}
+
+/// Tempo of a warped clip's file. The clip gets longer or shorter in beats.
+pub fn set_clip_bpm(p: &mut Project, id: PlacementId, bpm: f64) {
+    let Some((_, c)) = find(p, id) else { return };
+    let ClipContent::Audio { asset, .. } = c.clip.content;
+    let (Some(w), Some(a)) = (&c.clip.warp, p.assets.get(&asset)) else { return };
+    let map = (w.map.with_bpm(a.rate, bpm), w.mode);
+    rewarp(p, id, Some(map));
 }
 
 /// Moves the Start or End of a clip to `frame` of its file (Clip View). The audio keeps its
 /// place on the timeline: the clip's edge moves (`docs/decisions/0006-vue-clip.md`).
 pub fn set_source_edge(p: &mut Project, id: PlacementId, edge: Edge, frame: i64) {
     let Some((_, c)) = find(p, id) else { return };
-    let ClipContent::Audio { asset, offset } = c.clip.content;
-    let rate = p.assets.get(&asset).map_or(48_000, |a| a.rate);
-    let secs = p.tempo.seconds_at(c.start) + (frame - offset) as f64 / rate as f64;
-    let to = p.tempo.ticks_at_seconds(secs);
+    let to = tick_of_frame(p, c, frame as f64);
     // At least one millisecond stays.
     let a_ms = p.tempo.ticks_at_seconds(p.tempo.seconds_at(c.start) + 0.001) - c.start;
     let min_len = a_ms.min(c.len).max(Ticks(1));
@@ -389,12 +473,25 @@ pub fn replace_asset(p: &mut Project, id: PlacementId, new: AssetId) {
     let ClipContent::Audio { asset, offset } = c.clip.content;
     let (Some(old), Some(a)) = (p.assets.get(&asset), p.assets.get(&new)) else { return };
     let same = old.frames as i128 * a.rate as i128 == a.frames as i128 * old.rate as i128;
+    let warp = c.clip.warp.as_ref().filter(|_| same);
+    if let Some(w) = warp.and_then(|w| Some(Warp { map: w.map.resampled(old.rate, a.rate)?, ..w.clone() })) {
+        let offset = w.map.frame_at(w.start).round() as i64;
+        let clip = Arc::make_mut(&mut c.clip);
+        clip.content = ClipContent::Audio { asset: new, offset };
+        clip.warp = Some(w);
+        if let Some(x) = track_mut(p, tid).and_then(|t| t.clips.iter_mut().find(|x| x.id == id)) {
+            *x = c;
+        }
+        return;
+    }
     let offset = if same { (offset as f64 * a.rate as f64 / old.rate as f64).round() as i64 } else { 0 };
     let end = c.end().min(audio_end_limit(p, new, c.start, offset));
     if end <= c.start {
         return;
     }
-    Arc::make_mut(&mut c.clip).content = ClipContent::Audio { asset: new, offset };
+    let clip = Arc::make_mut(&mut c.clip);
+    clip.content = ClipContent::Audio { asset: new, offset };
+    clip.warp = None;
     let c = trim_end(&c, end);
     if let Some(x) = track_mut(p, tid).and_then(|t| t.clips.iter_mut().find(|x| x.id == id)) {
         *x = c;
@@ -406,12 +503,24 @@ pub fn slide_content(p: &mut Project, id: PlacementId, frames: i64) {
     let Some((tid, c)) = find(p, id) else { return };
     let ClipContent::Audio { asset, offset } = c.clip.content;
     let Some(a) = p.assets.get(&asset) else { return };
+    let moved = c.clip.warp.as_ref().map(|w| {
+        // In clip time, so that the clip keeps its length in beats.
+        let last = w.map.time_floor(a.frames as f64) - c.len;
+        let first = w.map.time_ceil(0.0);
+        let start = w.map.time_at((offset + frames) as f64).min(last).max(first);
+        (Warp { start, ..w.clone() }, w.map.frame_at(start).round() as i64)
+    });
     let used = source_frames(p, asset, c.start, c.end());
-    let new = (offset + frames).clamp(0, (a.frames - used).max(0));
+    let new = match &moved {
+        Some((_, frame)) => *frame,
+        None => (offset + frames).clamp(0, (a.frames - used).max(0)),
+    };
     if let Some(t) = track_mut(p, tid)
         && let Some(x) = t.clips.iter_mut().find(|x| x.id == id)
     {
-        Arc::make_mut(&mut x.clip).content = ClipContent::Audio { asset, offset: new };
+        let clip = Arc::make_mut(&mut x.clip);
+        clip.content = ClipContent::Audio { asset, offset: new };
+        clip.warp = moved.map(|(w, _)| w);
     }
 }
 
@@ -702,6 +811,30 @@ mod tests {
         assert!(lanes_are_valid(&p));
     }
 
+    #[test]
+    fn warping_keeps_the_region_and_bpm_scales_the_length() {
+        let q = Ticks::quarters;
+        let (mut p, t, id) = project_with_clip();
+        set_source_edge(&mut p, id, Edge::Start, 48_000);
+        let before = find(&p, id).unwrap().1.clone();
+        set_warp(&mut p, id, true);
+        let c = find(&p, id).unwrap().1.clone();
+        assert_eq!((c.start, c.len, source_region(&p, &c)), (before.start, before.len, (48_000, 480_000)));
+        // Taken as 60 BPM instead of 120: half as many beats for the same audio.
+        set_clip_bpm(&mut p, id, 60.0);
+        let c = find(&p, id).unwrap().1.clone();
+        assert_eq!((c.start, c.len, source_region(&p, &c)), (before.start, q(9), (48_000, 480_000)));
+        // Two beats of the clip are two seconds of the file.
+        split(&mut p, &[t], before.start + q(2));
+        let right = p.track(t).unwrap().clips[1].clone();
+        assert_eq!(source_region(&p, &right), (144_000, 480_000));
+        // Without warp, the right part keeps its audio: seven seconds, fourteen beats at 120.
+        set_warp(&mut p, right.id, false);
+        let c = find(&p, right.id).unwrap().1;
+        assert_eq!((c.len, source_region(&p, c)), (q(14), (144_000, 480_000)));
+        assert!(lanes_are_valid(&p));
+    }
+
     fn sig(n: u8, d: u8) -> Signature {
         Signature::new(n, d).unwrap()
     }
@@ -762,6 +895,9 @@ mod tests {
         DeleteTime(i64, i64),
         Fade(usize, bool, i64),
         AddTrack,
+        Warp(usize, bool),
+        Bpm(usize, i64),
+        Slide(usize, i64),
     }
 
     fn op() -> impl Strategy<Value = Op> {
@@ -777,6 +913,9 @@ mod tests {
             (q.clone(), 1i64..8).prop_map(|(a, l)| Op::DeleteTime(a, l)),
             (0usize..8, any::<bool>(), 0i64..8).prop_map(|(c, i, l)| Op::Fade(c, i, l)),
             Just(Op::AddTrack),
+            (0usize..8, any::<bool>()).prop_map(|(c, on)| Op::Warp(c, on)),
+            (0usize..8, 40i64..240).prop_map(|(c, b)| Op::Bpm(c, b)),
+            (0usize..8, -100_000i64..100_000).prop_map(|(c, f)| Op::Slide(c, f)),
         ]
     }
 
@@ -827,6 +966,21 @@ mod tests {
                     set_fade(p, id, i, q(l), 0.0);
                 }
             }
+            Op::Warp(c, on) => {
+                if let Some(id) = nth_clip(p, c) {
+                    set_warp(p, id, on);
+                }
+            }
+            Op::Bpm(c, b) => {
+                if let Some(id) = nth_clip(p, c) {
+                    set_clip_bpm(p, id, b as f64);
+                }
+            }
+            Op::Slide(c, f) => {
+                if let Some(id) = nth_clip(p, c) {
+                    slide_content(p, id, f);
+                }
+            }
             Op::AddTrack => {
                 add_track(p, TrackKind::Audio, None);
             }
@@ -852,6 +1006,7 @@ mod tests {
                 h.edit("op", |p| apply(p, op));
                 prop_assert!(lanes_are_valid(h.project()), "after {op:?}");
                 prop_assert!(fades_are_valid(h.project()), "fades after {op:?}");
+                prop_assert!(regions_are_in_files(h.project()), "region after {op:?}");
                 if h.revision() != before {
                     steps += 1;
                 }
@@ -866,6 +1021,15 @@ mod tests {
             }
             prop_assert_eq!(h.project(), &last);
         }
+    }
+
+    fn regions_are_in_files(p: &Project) -> bool {
+        p.tracks.iter().flat_map(|t| t.clips.iter()).all(|c| {
+            let ClipContent::Audio { asset, offset } = c.clip.content;
+            let (a, b) = source_region(p, c);
+            // An unwarped clip may be off by the rounding of one frame when it is moved.
+            a >= -1 && b <= p.assets[&asset].frames + 1 && a == offset
+        })
     }
 
     fn fades_are_valid(p: &Project) -> bool {

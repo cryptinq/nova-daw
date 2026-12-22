@@ -419,3 +419,43 @@ fn a_locator_jump_waits_for_the_quantization() {
     assert!(last > Ticks::quarters(3) && last < Ticks::quarters(4), "{last:?}");
     assert!(now >= Ticks::quarters(9) && now < Ticks::quarters(10), "{now:?}");
 }
+
+#[test]
+fn warped_clip_view() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = clip_view_harness(scale);
+        h.get_by_label("Warp").click();
+        h.run_steps(2);
+        h.get_by_label("Halve the clip tempo").click();
+        h.run_steps(3);
+        // One second at 60 BPM instead of 120: one beat instead of two.
+        let c = h.state().project().tracks[1].clips[1].clone();
+        assert_eq!((c.start, c.len), (Ticks::quarters(6), Ticks::quarters(1)));
+        h.snapshot(format!("clip_view_warped_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn reversing_a_warped_clip_twice_gives_the_same_sound() {
+    use nova_engine::plan::RenderOptions;
+    let mut h = clip_view_harness(1.0);
+    h.state_mut().view.file = Some(test_dir().join("reverse").join("test.nova"));
+    let render = |h: &Harness<'static, Nova>| {
+        let n = h.state();
+        let from = Ticks::quarters(6);
+        nova_engine::offline::render_with(n.project(), n.media.library(), RenderOptions::default(), 512, from, 40_000)
+    };
+    h.get_by_label("Warp").click();
+    h.run_steps(2);
+    h.state_mut().history.edit("tempo", |p| p.tempo.bpm = 101.0);
+    let before = render(&h);
+    for _ in 0..2 {
+        h.get_by_label("Reverse").click();
+        h.run_steps(2);
+    }
+    let worst = before.iter().zip(&render(&h)).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    // The two ends of the region are whole frames: the rest is interpolation rounding.
+    assert!(worst < 1e-3, "{worst}");
+}
