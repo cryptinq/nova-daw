@@ -15,7 +15,7 @@ use crate::keymap::Action;
 use crate::strings as s;
 
 pub fn run(nova: &mut Nova, action: Action) {
-    if crate::nav::run(nova, action) {
+    if crate::nav::run(nova, action) || crate::automation_lane::run(nova, action, None) {
         return;
     }
     let p = nova.project().clone();
@@ -49,7 +49,7 @@ pub fn run(nova: &mut Nova, action: Action) {
                     for id in &ids {
                         if let Some((t, c)) = edit::find(p, *id) {
                             let r = TickRange { start: c.start, len: c.len };
-                            edit::clear(p, t, r);
+                            edit::delete(p, &[t], r);
                         }
                     }
                 });
@@ -110,6 +110,7 @@ pub fn run(nova: &mut Nova, action: Action) {
         Action::Copy | Action::Cut => {
             if let Some((range, tracks)) = span.filter(|(r, _)| !r.is_empty()) {
                 nova.arrange.clipboard = Some(edit::copy(&p, &tracks, range));
+                nova.automation.copied = None;
                 if action == Action::Cut {
                     nova.history.edit(s::UNDO_CUT, |p| edit::delete(p, &tracks, range));
                 }
@@ -132,6 +133,7 @@ pub fn run(nova: &mut Nova, action: Action) {
         Action::CutTime | Action::CopyTime => {
             if let Some((range, _)) = span.filter(|(r, _)| !r.is_empty()) {
                 nova.arrange.clipboard = Some(edit::copy_time(&p, range));
+                nova.automation.copied = None;
                 if action == Action::CutTime {
                     nova.history.edit(s::UNDO_CUT_TIME, |p| edit::delete_time(p, range));
                 }
@@ -175,7 +177,7 @@ pub fn run(nova: &mut Nova, action: Action) {
                 nova.history.edit(s::UNDO_DEACTIVATE, |p| edit::update_clips(p, &ids, |c, _| c.active = any_off));
             } else if let Selection::Tracks(ts) = &nova.arrange.selection {
                 let ts = ts.clone();
-                nova.history.edit(s::UNDO_TRACK_ACTIVATOR, |p| {
+                crate::automation::control(nova, s::UNDO_TRACK_ACTIVATOR, |p| {
                     for t in p.all_tracks_mut().filter(|t| ts.contains(&t.id) && t.kind != TrackKind::Main) {
                         Arc::make_mut(t).active = !t.active;
                     }
@@ -363,6 +365,7 @@ pub fn clips_in_selection(nova: &Nova) -> Vec<PlacementId> {
     let p = nova.project();
     match &nova.arrange.selection {
         Selection::Clips(v) => v.clone(),
+        Selection::Envelope { .. } => Vec::new(),
         sel => match sel.span(p) {
             Some((range, tracks)) => p
                 .tracks

@@ -28,7 +28,8 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let tools = Rect::from_min_size(rect.min, vec2(TOOLS, rect.height()));
     sections(nova, ui, tools);
 
-    let p = nova.project().clone();
+    // What is heard, wherever automation puts it.
+    let p = crate::automation::shown(nova);
     let mut fixed: Vec<_> = if nova.mixer.returns { p.returns.clone() } else { Vec::new() };
     fixed.push(p.main.clone());
     // The strips on the right leave at least one for the tracks.

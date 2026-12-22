@@ -83,6 +83,10 @@ pub enum Action {
     NextEdge,
     PrevEdge,
     ToggleClipView,
+    AutomationMode,
+    ClearEnvelope,
+    /// Held in Automation Mode: the fades of the clips can be edited.
+    ShowFades,
     // Notes.
     DrawMode,
     FoldNotes,
@@ -214,6 +218,7 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Continue, SHIFT, Key::Space),
         bind(Action::Metronome, NONE, Key::O),
         bind(Action::ComputerKeyboard, NONE, Key::M),
+        bind(Action::AutomationMode, NONE, Key::A),
         bind(Action::Record, NONE, Key::F9),
         bind(Action::RecordOther, SHIFT, Key::F9),
         bind(Action::CaptureMidi, CMD_SHIFT, Key::C),
@@ -317,6 +322,9 @@ pub fn default_table() -> Vec<Binding> {
         clip(Action::Down, NONE, Key::ArrowDown),
         clip(Action::ExtendUp, SHIFT, Key::ArrowUp),
         clip(Action::ExtendDown, SHIFT, Key::ArrowDown),
+        arr(Action::DrawMode, NONE, Key::B),
+        arr(Action::ShowFades, NONE, Key::F),
+        arr(Action::ClearEnvelope, CMD, Key::Backspace),
         arr(Action::Split, CMD, Key::E),
         arr(Action::Consolidate, CMD, Key::J),
         arr(Action::Duplicate, CMD, Key::D),

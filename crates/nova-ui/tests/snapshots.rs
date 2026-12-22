@@ -824,7 +824,7 @@ fn compare_switches_between_two_settings() {
     let (mut h, _) = device_harness(1.0);
     let id = h.state().project().tracks[0].chain[0].id;
     let set = |h: &mut Harness<'static, Nova>, v| {
-        nova_ui::device_view::set_parameter(h.state_mut(), id, 0, v);
+        nova_ui::device_view::set_parameters(h.state_mut(), id, &[(0, v)]);
         h.run_steps(2);
     };
     let swap = |h: &mut Harness<'static, Nova>| {
@@ -845,7 +845,7 @@ fn a_saved_project_keeps_the_state_of_its_plugins() {
     let (mut h, hands) = device_harness(1.0);
     let id = h.state().project().tracks[0].chain[0].id;
     let missing = h.state().project().tracks[0].chain[2].clone();
-    nova_ui::device_view::set_parameter(h.state_mut(), id, 0, 0.35);
+    nova_ui::device_view::set_parameters(h.state_mut(), id, &[(0, 0.35)]);
     h.run_steps(2);
     let path = test_dir().join(format!("states-{}.nova", std::process::id()));
     nova_ui::files::save_to(h.state_mut(), &path);
@@ -863,7 +863,7 @@ fn a_saved_project_keeps_the_state_of_its_plugins() {
 fn duplicating_a_track_copies_its_devices() {
     let (mut h, _) = device_harness(1.0);
     let id = h.state().project().tracks[0].chain[0].id;
-    nova_ui::device_view::set_parameter(h.state_mut(), id, 0, 0.35);
+    nova_ui::device_view::set_parameters(h.state_mut(), id, &[(0, 0.35)]);
     h.state_mut().view.focus = nova_ui::keymap::Context::Arrangement;
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::D);
@@ -1480,4 +1480,326 @@ fn a_midi_clip_goes_to_a_file_and_back() {
     assert!(nova_ui::files::import_midi(n, &path, None, Ticks::ZERO, || true).is_err());
     h.run_steps(3);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// Automation.
+
+use nova_core::automation::{self, Envelope, ParamId, Point};
+
+/// The arrangement in Automation Mode: a volume envelope on the first track.
+fn automation_harness(scale: f32) -> Harness<'static, Nova> {
+    let mut h = arrangement_harness(scale);
+    h.set_size(egui::vec2(1280.0, 560.0));
+    let n = h.state_mut();
+    n.automation.on = true;
+    n.arrange.selection = nova_ui::arrange::Selection::None;
+    let tracks: Vec<_> = n.project().tracks.iter().map(|t| t.id).collect();
+    let q = Ticks::quarters;
+    n.history.edit("setup", |p| {
+        let mut bent = Point::new(q(4), 0.2);
+        bent.curve = 4.0;
+        let points = vec![Point::new(q(0), 0.7), Point::new(q(2), 0.7), bent, Point::new(q(8), 0.9)];
+        automation::set_envelope(p, tracks[0], ParamId::Volume, Envelope::new(points, false));
+    });
+    for t in tracks {
+        n.arrange.heights.insert(t, 120.0);
+    }
+    h.run_steps(3);
+    h
+}
+
+fn points(h: &Harness<'static, Nova>, id: ParamId) -> Vec<(f64, f64)> {
+    let t = &h.state().project().tracks[0];
+    t.automation.get(&id).map_or(vec![], |e| e.points.iter().map(|p| (p.at.as_quarters(), p.value)).collect())
+}
+
+/// On screen: a time and a value on the envelope at a row.
+fn on_lane(h: &Harness<'static, Nova>, row: usize, quarters: f64, value: f64) -> egui::Pos2 {
+    let n = h.state();
+    let r = n.automation.rows[row];
+    let x = r.rect.left() + ((quarters - n.arrange.scroll) * n.arrange.px_per_quarter as f64) as f32;
+    egui::pos2(x, r.y(value))
+}
+
+fn click(h: &mut Harness<'static, Nova>, at: egui::Pos2) {
+    // Far enough in time from the last one not to be a double-click.
+    h.run_steps(30);
+    h.drag_at(at);
+    h.run_steps(1);
+    h.drop_at(at);
+    h.run_steps(2);
+}
+
+#[test]
+fn automation_mode() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for scale in [1.0, 2.0] {
+        let mut h = automation_harness(scale);
+        let n = h.state_mut();
+        let t = n.project().tracks[0].id;
+        n.automation.add_lane(t, ParamId::Pan);
+        n.automation.set_main(nova_core::project::MAIN, Some(ParamId::Tempo));
+        n.arrange.heights.insert(nova_core::project::MAIN, 96.0);
+        let range = nova_core::project::TickRange { start: Ticks::quarters(3), len: Ticks::quarters(4) };
+        n.arrange.selection = nova_ui::arrange::Selection::Range { range, tracks: vec![t] };
+        h.run_steps(2);
+        let over = on_lane(&h, 0, 5.0, 0.5);
+        h.hover_at(over);
+        h.run_steps(2);
+        assert_named(&h);
+        h.snapshot(format!("automation_x{scale}"));
+        results.extend_harness(&mut h);
+    }
+}
+
+#[test]
+fn points_are_added_moved_bent_and_deleted_with_the_mouse() {
+    let mut h = automation_harness(1.0);
+    let volume = ParamId::Volume;
+    // On the line: a point where it passes.
+    let at = on_lane(&h, 0, 1.0, 0.7);
+    click(&mut h, at);
+    assert_eq!(points(&h, volume)[1], (1.0, 0.7));
+    // A point again: it goes.
+    click(&mut h, at);
+    assert_eq!(points(&h, volume).len(), 4);
+    // Dragged, on the grid.
+    let (a, b) = (on_lane(&h, 0, 2.0, 0.7), on_lane(&h, 0, 3.02, 0.4));
+    drag(&mut h, a, b);
+    let p = points(&h, volume)[1];
+    assert!(p.0 == 3.0 && (p.1 - 0.4).abs() < 0.02, "{p:?}");
+    // A segment goes up with both its ends.
+    let (a, b) = (on_lane(&h, 0, 10.0, 0.9), on_lane(&h, 0, 10.0, 0.6));
+    drag(&mut h, a, b);
+    let last = points(&h, volume)[3];
+    assert!(last.0 == 8.0 && (last.1 - 0.6).abs() < 0.02, "{last:?}");
+    // Every one of them can be undone.
+    for _ in 0..4 {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(1);
+    }
+    assert_eq!(points(&h, volume), [(0.0, 0.7), (2.0, 0.7), (4.0, 0.2), (8.0, 0.9)]);
+    // Off the line, twice.
+    let at = on_lane(&h, 0, 10.0, 0.3);
+    double_click(&mut h, at);
+    let p = points(&h, volume)[4];
+    assert!(p.0 == 10.0 && (p.1 - 0.3).abs() < 0.02, "{p:?}");
+}
+
+#[test]
+fn a_time_selection_moves_and_stretches_a_part_of_an_envelope() {
+    let mut h = automation_harness(1.0);
+    let t = h.state().project().tracks[0].id;
+    let q = Ticks::quarters;
+    let select = |h: &mut Harness<'static, Nova>, a, b| {
+        let range = nova_core::project::TickRange::new(q(a), q(b));
+        h.state_mut().arrange.selection = nova_ui::arrange::Selection::Range { range, tracks: vec![t] };
+        h.run_steps(1);
+    };
+    let value = |h: &Harness<'static, Nova>, at: f64| {
+        h.state().project().tracks[0].automation[&ParamId::Volume].value_at(Ticks::from_quarters(at))
+    };
+    select(&mut h, 9, 11);
+    let (a, b) = (on_lane(&h, 0, 10.0, 0.9), on_lane(&h, 0, 10.0, 0.5));
+    drag(&mut h, a, b);
+    let v = [8.9, 9.1, 10.9, 11.1].map(|t| (value(&h, t) * 10.0).round() / 10.0);
+    assert_eq!(v, [0.9, 0.5, 0.5, 0.9]);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    // The handle on the right: half as long.
+    select(&mut h, 0, 4);
+    let (a, b) = (on_lane(&h, 0, 4.0, 0.5), on_lane(&h, 0, 2.0, 0.5));
+    drag(&mut h, a, b);
+    let p = points(&h, ParamId::Volume);
+    assert!(p.iter().any(|p| p.0 == 1.0 && p.1 == 0.7), "{p:?}");
+    assert_eq!(h.state().arrange.selection.span(h.state().project()).unwrap().0.len, q(2));
+}
+
+#[test]
+fn drawing_makes_steps_and_commands_act_on_lanes() {
+    use nova_ui::arrange::Selection;
+    let mut h = automation_harness(1.0);
+    let t = h.state().project().tracks[0].id;
+    let n = h.state_mut();
+    n.automation.add_lane(t, ParamId::Pan);
+    n.arrange.grid = nova_ui::grid::Grid { adaptive: false, level: 5, ..Default::default() };
+    h.run_steps(2);
+    assert_eq!(h.state().automation.rows[1].param, ParamId::Pan);
+    h.key_press(egui::Key::B);
+    h.run_steps(2);
+    let (a, b) = (on_lane(&h, 1, 1.5, 0.9), on_lane(&h, 1, 2.5, 0.9));
+    drag(&mut h, a, b);
+    let pan = |h: &Harness<'static, Nova>, at: f64| {
+        let e = &h.state().project().tracks[0].automation[&ParamId::Pan];
+        (e.value_at(Ticks::from_quarters(at)) * 10.0).round() / 10.0
+    };
+    assert_eq!([0.5, 1.5, 2.5, 3.5].map(|t| pan(&h, t)), [0.5, 0.9, 0.9, 0.5]);
+    h.key_press(egui::Key::B);
+    h.run_steps(2);
+    assert!(!h.state().notes.draw);
+    // Selected in the lane, copied and pasted; clips are left alone.
+    let clips = h.state().project().tracks[0].clips.clone();
+    let (a, b) = (on_lane(&h, 1, 0.98, 0.1), on_lane(&h, 1, 3.02, 0.1));
+    drag(&mut h, a, b);
+    let Selection::Envelope { range, lanes } = h.state().arrange.selection.clone() else { panic!() };
+    assert_eq!((range.start, range.len, lanes), (Ticks::quarters(1), Ticks::quarters(2), vec![(t, ParamId::Pan)]));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::D);
+    h.run_steps(2);
+    assert_eq!([2.5, 3.5, 4.5, 5.5].map(|t| pan(&h, t)), [0.9, 0.9, 0.9, 0.5]);
+    h.key_press(egui::Key::Delete);
+    h.run_steps(2);
+    assert_eq!([2.5, 3.5, 4.5, 5.5].map(|t| pan(&h, t)), [0.9, 0.8, 0.6, 0.5]);
+    assert_eq!(h.state().project().tracks[0].clips, clips);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Backspace);
+    h.run_steps(2);
+    assert!(points(&h, ParamId::Pan).is_empty() && !points(&h, ParamId::Volume).is_empty());
+}
+
+#[test]
+fn a_moved_control_leaves_its_automation_until_it_is_enabled_again() {
+    let mut h = automation_harness(1.0);
+    let id = h.state().project().tracks[0].id;
+    let before = h.state().project().clone();
+    let name = nova_ui::strings::of(nova_ui::strings::VOLUME, &h.state().project().tracks[0].name);
+    let field = h.get_by_label(&name).rect().center();
+    drag(&mut h, field, field - egui::vec2(0.0, 24.0));
+    assert!(automation::is_suspended(h.state().project(), id, ParamId::Volume));
+    assert_eq!(points(&h, ParamId::Volume).len(), 4);
+    let r = h.get_by_label("Re-Enable Automation").rect().center();
+    click(&mut h, r);
+    assert!(!automation::any_suspended(h.state().project()));
+    assert_eq!(h.state().project().tracks[0].automation, before.tracks[0].automation);
+}
+
+#[test]
+fn moves_are_recorded_and_the_old_automation_comes_back() {
+    let mut h = automation_harness(1.0);
+    let n = h.state_mut();
+    n.automation.arm = true;
+    n.view.insert = Ticks::quarters(9);
+    let name = nova_ui::strings::of(nova_ui::strings::VOLUME, &n.project().tracks[0].name.clone());
+    let doc = n.project().tracks[0].mixer.volume_db;
+    h.run_steps(1);
+    h.key_press(egui::Key::F9);
+    h.run_steps(10);
+    assert!(h.state().status.recording && h.state().status.playing);
+    let from = h.state().status.position;
+    let field = h.get_by_label(&name).rect().center();
+    h.drag_at(field);
+    for i in 1..=30 {
+        h.hover_at(field + egui::vec2(0.0, 4.0 * i as f32));
+        h.run_steps(1);
+    }
+    // Heard while it is held, before anything is written.
+    assert_eq!(h.state().automation.held().len(), 1);
+    assert_eq!(points(&h, ParamId::Volume).len(), 4);
+    let to = h.state().status.position;
+    h.drop_at(field + egui::vec2(0.0, 120.0));
+    h.run_steps(5);
+    h.key_press(egui::Key::Space);
+    h.run_steps(5);
+    let track = &h.state().project().tracks[0];
+    let e = &track.automation[&ParamId::Volume];
+    assert!(to > from && !automation::any_suspended(h.state().project()));
+    assert_eq!(track.mixer.volume_db, doc);
+    assert_eq!((e.value_at(from - Ticks(1)), e.value_at(to + Ticks::quarters(1))), (0.9, 0.9));
+    assert!(e.value_at(to - Ticks(1_000)) < 0.8, "{:?}", e.points);
+    assert!(e.points.len() < 20, "{:?}", e.points.len());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(points(&h, ParamId::Volume).len(), 4);
+}
+
+#[test]
+fn parameters_of_plugins_are_automated_from_their_menu_and_their_window() {
+    let (mut h, hands) = device_harness(1.0);
+    let (track, d) = (h.state().project().tracks[0].id, h.state().project().tracks[0].chain[0].id);
+    let gain = ParamId::Device(d, 0);
+    nova_ui::automation::show_automation(h.state_mut(), track, gain, false);
+    h.state_mut().history.edit("setup", |p| {
+        let line = vec![Point::new(Ticks::ZERO, 0.25), Point::new(Ticks::quarters(8), 0.75)];
+        automation::set_envelope(p, track, gain, Envelope::new(line, false));
+    });
+    h.state_mut().view.insert = Ticks::quarters(4);
+    h.run_steps(3);
+    h.snapshot("automation_device_x1");
+    // Moved in the panel: out of its automation, and the plug-in follows.
+    let bar = h.get_by_role_and_label(Role::Slider, "Gain").rect().center();
+    drag(&mut h, bar, bar - egui::vec2(24.0, 0.0));
+    assert!(automation::is_suspended(h.state().project(), track, gain));
+    let left = gain_of(&h);
+    assert!((0.2..0.4).contains(&left), "{left}");
+    nova_ui::automation::re_enable(h.state_mut(), None);
+    h.run_steps(2);
+    // In its own window, while recording: the move is written.
+    h.state_mut().automation.arm = true;
+    h.key_press(egui::Key::F9);
+    h.run_steps(6);
+    use nova_plugins::instance::Gesture;
+    let send = |g| hands.borrow_mut().push(("Color Box".to_owned(), g));
+    send(Gesture::Begin(0));
+    send(Gesture::Value(0, 0.05));
+    h.run_steps(8);
+    let (at, now) = (h.state().status.position, gain_of(&h));
+    assert!((now - 0.05).abs() < 1e-6, "{now}");
+    send(Gesture::End(0));
+    h.run_steps(3);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let e = &h.state().project().tracks[0].automation[&gain];
+    let back = e.value_at(at + Ticks::quarters(1));
+    assert!((e.value_at(at - Ticks(1_000)) - 0.05).abs() < 0.01 && back > 0.4, "{:?}", e.points);
+    // Values are typed the way they are written.
+    let n = h.state();
+    let read = |id, text| nova_ui::automation::parse(n, n.project(), id, text);
+    let text = |id, v| nova_ui::automation::text(n, n.project(), id, v);
+    assert_eq!(text(ParamId::Volume, read(ParamId::Volume, "-6 dB").unwrap()), "-6.0 dB");
+    assert_eq!(text(ParamId::Pan, read(ParamId::Pan, "25L").unwrap()), "25L");
+    assert_eq!(read(ParamId::TrackOn, "off"), Some(0.0));
+    assert!((read(gain, "30").unwrap() - 0.3).abs() < 1e-3);
+    assert_eq!(read(ParamId::Volume, "loud"), None);
+}
+
+#[test]
+fn the_menu_of_an_envelope_types_values_and_inserts_shapes() {
+    let mut h = automation_harness(1.0);
+    let t = h.state().project().tracks[0].id;
+    let range = nova_core::project::TickRange::new(Ticks::quarters(9), Ticks::quarters(11));
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::Range { range, tracks: vec![t] };
+    h.run_steps(2);
+    let secondary = |h: &mut Harness<'static, Nova>, pos| {
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            let modifiers = egui::Modifiers::NONE;
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers });
+            h.run_steps(1);
+        }
+        h.run_steps(2);
+    };
+    let at = on_lane(&h, 0, 10.0, 0.4);
+    secondary(&mut h, at);
+    h.snapshot("automation_menu_x1");
+    h.get_by_label_contains("Insert Shape").click();
+    h.run_steps(3);
+    h.get_by_label("Triangle").click();
+    h.run_steps(3);
+    let e = h.state().project().tracks[0].automation[&ParamId::Volume].clone();
+    assert_eq!([9.0, 10.0, 11.0, 12.0].map(|x| e.value_at(Ticks::from_quarters(x))), [0.0, 1.0, 0.9, 0.9]);
+    // On a point: its value, typed.
+    h.key_press(egui::Key::Escape);
+    h.state_mut().arrange.selection = nova_ui::arrange::Selection::None;
+    h.run_steps(3);
+    let at = on_lane(&h, 0, 2.0, 0.7);
+    secondary(&mut h, at);
+    let field = h.get_by_role_and_label(Role::TextInput, "Envelope value");
+    field.focus();
+    field.type_text("x");
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("-12 dB".into()));
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let v = h.state().project().tracks[0].automation[&ParamId::Volume].points[1].value;
+    let n = h.state();
+    assert_eq!(nova_ui::automation::text(n, n.project(), ParamId::Volume, v), "-12.0 dB");
 }

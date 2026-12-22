@@ -8,6 +8,7 @@ use std::sync::Arc;
 use egui::{Align2, CursorIcon, Rect, Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 use egui_phosphor::regular as icon;
 use nova_core::arrangement::{Device, DeviceId, DeviceKind, SideChain, TrackId, TrackKind};
+use nova_core::automation::ParamId;
 use nova_core::edit::{self, device_mut, find_device};
 use nova_core::mixer::{self, Tap};
 use nova_core::plugin::{Plugin, PluginFormat, PluginId};
@@ -15,6 +16,7 @@ use nova_core::project::Project;
 use nova_plugins::rack::Trouble;
 
 use crate::app::Nova;
+use crate::automation;
 use crate::keymap::{Action, Context};
 use crate::plugins::{self, edit_with_states};
 use crate::strings as s;
@@ -108,7 +110,25 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
             // A picked parameter goes first.
             if let (Some(id), Some(k)) = (nova.plugins.configure, nova.device_view.picked.take()) {
                 let left = plugins::panel(nova, id).into_iter().filter(|x| *x != k).collect();
-                set_panel(nova, id, left);
+                let which = ParamId::Device(id, k);
+                let automated = track.filter(|t| !automation::envelope(nova, nova.project(), *t, which).is_empty());
+                if let Some(t) = automated {
+                    // Its automation goes with it.
+                    let ask = rfd::MessageDialog::new()
+                        .set_title("Nova")
+                        .set_description(s::REMOVE_AUTOMATED)
+                        .set_buttons(rfd::MessageButtons::YesNo);
+                    if ask.show() == rfd::MessageDialogResult::Yes {
+                        nova.history.edit(s::UNDO_CONFIGURE, |p| {
+                            nova_core::automation::set_envelope(p, t, which, Default::default());
+                            if let Some(plugin) = device_mut(p, id).and_then(|d| d.plugin_mut()) {
+                                plugin.panel = Some(left);
+                            }
+                        });
+                    }
+                } else {
+                    set_panel(nova, id, left);
+                }
             } else {
                 delete(nova, &ids);
             }
@@ -193,10 +213,23 @@ fn set_panel(nova: &mut Nova, id: DeviceId, panel: Vec<u32>) {
     edit_plugin(nova, id, s::UNDO_CONFIGURE, |p| p.panel = Some(panel));
 }
 
-pub fn set_parameter(nova: &mut Nova, id: DeviceId, param: u32, value: f64) {
-    edit_plugin(nova, id, s::UNDO_PARAMETER, |p| {
-        p.now.values.insert(param, value);
+/// Moves controls of a plug-in.
+pub fn set_parameters(nova: &mut Nova, id: DeviceId, values: &[(u32, f64)]) {
+    automation::control(nova, s::UNDO_PARAMETER, |p| {
+        if let Some(plugin) = device_mut(p, id).and_then(|d| d.plugin_mut()) {
+            plugin.now.values.extend(values.iter().copied());
+        }
     });
+}
+
+/// A parameter as it is heard.
+fn value(nova: &Nova, id: DeviceId, param: u32) -> f64 {
+    let p = nova.project();
+    let which = ParamId::Device(id, param);
+    let held = nova.automation.held().into_iter().find(|m| m.param == which).map(|m| m.value);
+    let track = find_device(p, id).and_then(|(t, _)| p.track(t));
+    let driven = || Some(track?.active_envelope(which)?.value_at(nova.shown_position()));
+    held.or_else(driven).or_else(|| Some(nova.plugins.rack.get(id)?.value(param))).unwrap_or(0.0)
 }
 
 /// Switches between the two versions of a device's settings.
@@ -272,7 +305,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
         nova.device_view.input = MeterView::default();
     }
     read_meters(nova, track, ui.input(|i| i.stable_dt));
-    let project = nova.project().clone();
+    let project = automation::shown(nova);
     let Some(t) = project.track(track) else { return };
     let color = if t.kind == TrackKind::Main { th.text3 } else { theme::track_color(t.color) };
     if t.chain.is_empty() {
@@ -385,9 +418,13 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
 
     let activator = |nova: &mut Nova, ui: &mut Ui| {
         let label = s::of(s::DEVICE_ACTIVATOR, &plugin.id.name);
-        if widgets::toggle(ui, d.on, icon::POWER, &label, color, s::DEVICE_ACTIVATOR).clicked() {
-            let id = d.id;
-            nova.history.edit(s::UNDO_DEVICE_ACTIVATOR, |p| {
+        let r = widgets::toggle(ui, d.on, icon::POWER, &label, color, s::DEVICE_ACTIVATOR);
+        let id = d.id;
+        if let Some((track, _)) = find_device(p, id) {
+            automation::attach(nova, ui, &r, track, ParamId::DeviceOn(id));
+        }
+        if r.clicked() {
+            automation::control(nova, s::UNDO_DEVICE_ACTIVATOR, |p| {
                 if let Some(d) = device_mut(p, id) {
                     d.on = !d.on;
                 }
@@ -571,7 +608,7 @@ fn body_ui(nova: &mut Nova, ui: &mut Ui, mut body: Rect, p: &Project, d: &Arc<De
 }
 
 /// Many plug-ins write numbers with six decimals, more than the panel has room for.
-fn short(text: String) -> String {
+pub(crate) fn short(text: String) -> String {
     let long = text.split_once('.').is_some_and(|(_, d)| d.len() > 2);
     let Some(v) = text.trim().parse::<f64>().ok().filter(|v| long && v.is_finite()) else { return text };
     let decimals = match v.abs() {
@@ -605,10 +642,11 @@ fn params_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Pl
         let at = vec2((k / per_column) as f32 * CELL.x, (k % per_column) as f32 * CELL.y);
         Rect::from_min_size(area.min + at, CELL).shrink2(vec2(GAP / 2.0, 1.0))
     };
+    let track = find_device(nova.project(), id).map(|(t, _)| t);
     for (k, param) in panel.iter().enumerate() {
         let Some(instance) = nova.plugins.rack.get(id) else { return };
         let Some(info) = instance.params().iter().find(|p| p.id == *param).cloned() else { continue };
-        let value = instance.value(*param);
+        let value = value(nova, id, *param);
         let mut text = short(instance.text(*param, value));
         if !info.unit.is_empty() && !text.ends_with(&info.unit) {
             text = format!("{text} {}", info.unit);
@@ -630,8 +668,16 @@ fn params_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Pl
         if let (Some(pos), true) = (&mut out.pos, info.steps > 0) {
             *pos = (*pos * info.steps as f32).round() / info.steps as f32;
         }
-        gesture(nova, &out, s::UNDO_PARAMETER, |nova, pos| set_parameter(nova, id, *param, pos as f64));
+        gesture(nova, &out, s::UNDO_PARAMETER, |nova, pos| set_parameters(nova, id, &[(*param, pos as f64)]));
+        let which = ParamId::Device(id, *param);
+        if let Some(track) = track {
+            automation::mark(nova, &ui, &out.response, track, which);
+        }
         out.response.context_menu(|ui| {
+            if let (Some(track), true) = (track, info.automatable && !info.read_only) {
+                automation::menu_items(nova, ui, track, which);
+                ui.separator();
+            }
             for (axis, text) in [s::AXIS_X, s::AXIS_Y].into_iter().enumerate() {
                 if ui.radio(plugin.xy[axis] == Some(*param), text).clicked() {
                     edit_plugin(nova, id, s::UNDO_CONFIGURE, |p| p.xy[axis] = Some(*param));
@@ -710,7 +756,7 @@ fn xy_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Plugin
     let label = s::of(s::XY_PAD, &plugin.id.name);
     resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, &label));
     ui.painter().rect(pad, theme::RADIUS, th.lane, Stroke::new(1.0, th.line), StrokeKind::Inside);
-    let value = |k: Option<u32>| k.and_then(|k| Some(nova.plugins.rack.get(id)?.value(k) as f32));
+    let value = |k: Option<u32>| k.map(|k| value(nova, id, k) as f32);
     let (x, y) = (value(plugin.xy[0]), value(plugin.xy[1]));
     let inner = pad.shrink(theme::GRID);
     let at = pos2(
@@ -733,13 +779,8 @@ fn xy_ui(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, plugin: &Plugin
         {
             let px = ((pos.x - inner.left()) / inner.width()).clamp(0.0, 1.0) as f64;
             let py = ((inner.bottom() - pos.y) / inner.height()).clamp(0.0, 1.0) as f64;
-            edit_plugin(nova, id, s::UNDO_PARAMETER, |p| {
-                for (k, v) in plugin.xy.into_iter().zip([px, py]) {
-                    if let Some(k) = k {
-                        p.now.values.insert(k, v);
-                    }
-                }
-            });
+            let moved: Vec<_> = plugin.xy.into_iter().zip([px, py]).filter_map(|(k, v)| Some((k?, v))).collect();
+            set_parameters(nova, id, &moved);
         }
         if resp.drag_stopped() {
             nova.history.end_gesture();

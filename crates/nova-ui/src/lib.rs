@@ -3,6 +3,8 @@
 
 pub mod app;
 pub mod arrange;
+pub mod automation;
+pub mod automation_lane;
 pub mod clip_view;
 pub mod commands;
 pub mod control_bar;

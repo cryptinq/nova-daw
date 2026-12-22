@@ -115,6 +115,7 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     nova.history = History::new(project);
     nova.arrange = ArrangeState::default();
     nova.arrange.selection = Selection::None;
+    nova.automation.close_project();
     nova.clip_view = Default::default();
     let (pitch_lock, preview) = (nova.notes.pitch_lock, nova.notes.preview);
     nova.notes = Default::default();

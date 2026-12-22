@@ -2,6 +2,7 @@
 
 use egui::{Align, Layout, Ui};
 use egui_phosphor::regular as icon;
+use nova_core::automation::ParamId;
 use nova_core::project::{ClickDivision, CountIn, Project, RecordQuantization, TickRange};
 use nova_core::time::{MAX_BPM, MIN_BPM, Meter, Signature, Ticks};
 
@@ -31,7 +32,7 @@ fn edit(nova: &mut Nova, out: &NumOutput, label: &'static str, f: impl FnOnce(&m
         nova.history.begin_gesture(label);
     }
     if let Some(v) = out.value {
-        nova.history.edit(label, |p| f(p, v));
+        crate::automation::control(nova, label, |p| f(p, v));
     }
     if out.ended {
         nova.history.end_gesture();
@@ -63,11 +64,12 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
 }
 
 fn tempo(nova: &mut Nova, ui: &mut Ui) {
-    let bpm = nova.project().tempo.bpm_at(nova.shown_position());
+    let bpm = crate::automation::tempo(nova);
     let whole = bpm.trunc();
     let hundredths = ((bpm - whole) * 100.0).round();
     let out = NumField::new(s::TEMPO, whole, MIN_BPM, MAX_BPM).default_value(120.0).chars(3).show(ui);
     let out = out_on_hover(out, s::TEMPO);
+    crate::automation::attach(nova, ui, &out.response, nova_core::project::MAIN, ParamId::Tempo);
     edit(nova, &out, s::UNDO_TEMPO, |p, v| p.tempo.bpm = (v + hundredths / 100.0).clamp(MIN_BPM, MAX_BPM));
     let out =
         NumField::new(s::TEMPO_HUNDREDTHS, hundredths, 0.0, 99.0).chars(2).text(format!("{hundredths:02.0}")).show(ui);
@@ -97,7 +99,7 @@ pub fn tap(nova: &mut Nova, now: f64) {
         let avg = (taps[taps.len() - 1] - taps[0]) / (taps.len() - 1) as f64;
         if avg > 0.0 {
             let bpm = ((60.0 / avg) * 100.0).round() / 100.0;
-            nova.history.edit(s::UNDO_TEMPO, |p| p.tempo.bpm = bpm.clamp(MIN_BPM, MAX_BPM));
+            crate::automation::control(nova, s::UNDO_TEMPO, |p| p.tempo.bpm = bpm.clamp(MIN_BPM, MAX_BPM));
         }
     }
 }
@@ -278,6 +280,7 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
     if toggle(ui, overdub, icon::PLUS, s::OVERDUB, th.rec, s::OVERDUB).clicked() {
         nova.history.edit(s::UNDO_OVERDUB, |p| p.overdub = !overdub);
     }
+    crate::automation::control_buttons(nova, ui);
     let capture = tip(nova, s::CAPTURE_TIP, Action::CaptureMidi);
     if icon_button(ui, icon::CORNERS_OUT, s::CAPTURE_MIDI, None, &capture).clicked() {
         nova.act(Action::CaptureMidi, 0.0);
@@ -390,7 +393,9 @@ fn right_side(nova: &mut Nova, ui: &mut Ui) {
         nova.act(Action::Settings, 0.0);
     }
     let dev = nova.audio.device();
-    stereo_meter(ui, nova.status.peak, s::OUTPUT_METER, 24.0 * theme::GRID);
+    // In a narrow window, the meter gives its place first.
+    let width = (ui.available_width() - 14.0 * theme::GRID).clamp(4.0 * theme::GRID, 24.0 * theme::GRID);
+    stereo_meter(ui, nova.status.peak, s::OUTPUT_METER, width);
     let load = dev.as_ref().map(|d| d.load);
     let text = match load {
         Some(l) => format!("{:>3.0} %", l * 100.0),

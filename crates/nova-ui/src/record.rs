@@ -104,7 +104,7 @@ pub fn toggle(nova: &mut Nova, other: bool) {
         nova.audio.send(Command::Record(false));
         return;
     }
-    if !nova.project().tracks.iter().any(|t| t.kind == TrackKind::Midi && t.mixer.arm) {
+    if !nova.automation.arm && !nova.project().tracks.iter().any(|t| t.kind == TrackKind::Midi && t.mixer.arm) {
         nova.view.message = s::NOTHING_ARMED.to_owned();
     }
     nova.audio.send(Command::Record(true));

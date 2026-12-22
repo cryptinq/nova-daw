@@ -573,7 +573,7 @@ pub struct Move {
 
 /// The project with its controls where they are heard at `t`: where automation puts them, or
 /// where the user holds them.
-fn heard(p: &Project, t: Ticks, held: &[Move]) -> Project {
+pub fn heard(p: &Project, t: Ticks, held: &[Move]) -> Project {
     let mut out = p.clone();
     for track in out.all_tracks_mut() {
         let mine: Vec<&Move> = held.iter().filter(|m| m.track == track.id && m.param != ParamId::Tempo).collect();
@@ -653,25 +653,29 @@ pub fn with_held(p: &Project, held: &[Move]) -> Project {
     p
 }
 
+/// A parameter that is recorded.
+#[derive(Debug, Clone, Copy)]
+pub struct Target {
+    pub track: TrackId,
+    pub param: ParamId,
+    pub stepped: bool,
+    /// Its value until now, when the document does not hold it.
+    pub base: Option<f64>,
+}
+
 /// Writes recorded values, from the start of `r`, in the envelope of a parameter. Without
 /// one, the parameter had the document's value until then, and keeps the last one afterwards.
 /// `tolerance`: how far the envelope may pass from what was recorded.
-pub fn write_take(
-    p: &mut Project,
-    track: TrackId,
-    id: ParamId,
-    stepped: bool,
-    r: TickRange,
-    points: &[Point],
-    tolerance: f64,
-) {
+pub fn write_take(p: &mut Project, to: Target, r: TickRange, points: &[Point], tolerance: f64) {
+    let Target { track, param: id, stepped, base } = to;
     let Some(last) = points.last() else { return };
+    let first = base.unwrap_or(points[0].value);
     let mut e = envelope(p, track, id).unwrap_or_else(|| {
         let base = match id {
             ParamId::Tempo => Some(tempo_pos(p, p.tempo.bpm)),
             _ => p.track(track).and_then(|t| value(t, id)),
         };
-        let base = base.unwrap_or(points[0].value);
+        let base = base.unwrap_or(first);
         let end = Point::new(r.end(), base);
         // The step to the last value, which holds.
         let from = if stepped { Point::new(Ticks::ZERO, base) } else { end };
@@ -684,9 +688,12 @@ pub fn write_take(
         e = Envelope::new(kept.chain(new).collect(), true);
     } else {
         e.write(r, points);
-        e.simplify(r, tolerance);
+        if tolerance > 0.0 {
+            e.simplify(r, tolerance);
+        }
     }
     set_envelope(p, track, id, e);
+    re_enable(p, Some((track, id)));
 }
 
 /// Place of a tempo between the bounds shown.
@@ -1049,6 +1056,10 @@ mod tests {
         assert!(p.track(b).unwrap().automation.is_empty());
     }
 
+    fn target(track: TrackId, param: ParamId, stepped: bool) -> Target {
+        Target { track, param, stepped, base: None }
+    }
+
     #[test]
     fn a_recorded_move_ends_on_what_was_there_or_holds() {
         let mut p = Project::default();
@@ -1056,16 +1067,14 @@ mod tests {
         track_mut(&mut p, t).unwrap().mixer.volume_db = 0.0;
         let zero = level_pos(0.0, MAX_VOLUME_DB);
         let line: Vec<Point> = (0..=100).map(|i| Point::new(q(i as f64 / 50.0), 0.1 + i as f64 / 200.0)).collect();
-        write_take(&mut p, t, ParamId::Volume, false, range(4.0, 6.0), &line, 0.005);
+        write_take(&mut p, target(t, ParamId::Volume, false), range(4.0, 6.0), &line, 0.005);
         let e = p.track(t).unwrap().automation[&ParamId::Volume].clone();
         assert_eq!((e.value_at(q(3.9)), e.value_at(q(4.0)), e.value_at(q(9.0))), (zero, 0.1, 0.6));
         assert!(e.points.len() <= 4, "{:?}", e.points);
         // Over an envelope: back to it at the end.
         write_take(
             &mut p,
-            t,
-            ParamId::Volume,
-            false,
+            target(t, ParamId::Volume, false),
             range(8.0, 9.0),
             &[Point::new(q(0.0), 0.9), Point::new(q(1.0), 0.9)],
             0.005,
@@ -1074,7 +1083,7 @@ mod tests {
         assert_eq!((e.value_at(q(7.9)), e.value_at(q(8.5)), e.value_at(q(9.0))), (0.6, 0.9, 0.6));
         // A switch holds until the next point.
         for (at, v) in [(2.0, 0.0), (6.0, 1.0)] {
-            write_take(&mut p, t, ParamId::TrackOn, true, range(at, at), &[Point::new(q(0.0), v)], 0.0);
+            write_take(&mut p, target(t, ParamId::TrackOn, true), range(at, at), &[Point::new(q(0.0), v)], 0.0);
         }
         let e = &p.track(t).unwrap().automation[&ParamId::TrackOn];
         assert_eq!([1.0, 3.0, 5.9, 7.0].map(|t| e.value_at(q(t))), [1.0, 0.0, 0.0, 1.0]);

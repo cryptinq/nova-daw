@@ -10,6 +10,7 @@ use std::sync::Arc;
 use egui::{Ui, vec2};
 use egui_phosphor::regular as icon;
 use nova_core::arrangement::{DeviceId, Track, TrackId, TrackKind};
+use nova_core::automation::ParamId;
 use nova_core::edit::track_mut;
 use nova_core::mixer::{
     self, Input, MAX_DELAY_MS, MAX_DELAY_SAMPLES, MAX_SEND_DB, MAX_VOLUME_DB, MIN_DB, MidiSource, MidiTarget, Monitor,
@@ -19,6 +20,7 @@ use nova_core::project::Project;
 
 use crate::app::Nova;
 use crate::arrange::Selection;
+use crate::automation;
 use crate::strings as s;
 use crate::theme::{self, Theme};
 use crate::widgets::{self, MeterView, NumField, Slide, SlideOutput};
@@ -138,7 +140,7 @@ fn targets(nova: &Nova, id: TrackId) -> Vec<TrackId> {
 
 fn edit(nova: &mut Nova, id: TrackId, label: &'static str, f: impl Fn(&mut Track)) {
     let ids = targets(nova, id);
-    nova.history.edit(label, |p| {
+    automation::control(nova, label, |p| {
         for id in ids {
             if let Some(t) = track_mut(p, id) {
                 f(t);
@@ -176,6 +178,7 @@ pub fn volume_field(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         .chars(5)
         .text(level_text(db))
         .show(ui);
+    automation::attach(nova, ui, &out.response, t.id, ParamId::Volume);
     if out.began {
         nova.history.begin_gesture(s::VOLUME);
     }
@@ -198,6 +201,7 @@ pub fn fader(nova: &mut Nova, ui: &mut Ui, t: &Track, size: egui::Vec2) {
         enabled: true,
     };
     let out = slide.fader(ui, size, &nova.mixer.meter(t.id), clips(t));
+    automation::attach(nova, ui, &out.response, t.id, ParamId::Volume);
     gesture(nova, &out, s::VOLUME, |nova, pos| set_volume(nova, t, level_at(pos, MAX_VOLUME_DB)));
 }
 
@@ -230,7 +234,15 @@ pub fn pan(nova: &mut Nova, ui: &mut Ui, t: &Track) {
                 }
             });
         });
+        let id = match (split, i) {
+            (false, _) => ParamId::Pan,
+            (true, 0) => ParamId::PanLeft,
+            _ => ParamId::PanRight,
+        };
+        automation::mark(nova, ui, &out.response, t.id, id);
         out.response.context_menu(|ui| {
+            automation::menu_items(nova, ui, t.id, id);
+            ui.separator();
             for (name, on, value) in [(s::PAN_STEREO, !split, Pan::default()), (s::PAN_SPLIT, split, Pan::SPLIT)] {
                 if ui.radio(on, name).clicked() && !on {
                     edit(nova, t.id, s::PAN_MODE, |t| t.mixer.pan = value);
@@ -261,7 +273,7 @@ pub fn send(nova: &mut Nova, ui: &mut Ui, t: &Track, k: usize, ret: &Track) {
     gesture(nova, &out, s::SEND, |nova, pos| {
         let d = level_at(pos, MAX_SEND_DB) - db;
         let ids = targets(nova, t.id);
-        nova.history.edit(s::SEND, |p| {
+        automation::control(nova, s::SEND, |p| {
             for id in ids {
                 // Another selected track may not be allowed to send there.
                 mixer::try_edit(p, |p| {
@@ -281,8 +293,21 @@ pub fn send(nova: &mut Nova, ui: &mut Ui, t: &Track, k: usize, ret: &Track) {
             }
         });
     });
-    if is_return && possible {
+    let id = ParamId::Send(ret.id);
+    if enabled {
+        automation::mark(nova, ui, &out.response, t.id, id);
+    }
+    if possible {
         out.response.context_menu(|ui| {
+            if enabled {
+                automation::menu_items(nova, ui, t.id, id);
+            }
+            if !is_return {
+                return;
+            }
+            if enabled {
+                ui.separator();
+            }
             let name = if level.is_some() { s::DISABLE_SEND } else { s::ENABLE_SEND };
             if ui.button(name).clicked() {
                 nova.history.edit(name, |p| {
@@ -345,7 +370,9 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
     // Blue while the track only passes its input on.
     let lit = if t.routing.monitor == Monitor::In { th.solo } else { th.accent };
     let name = s::of(s::TRACK_ACTIVATOR, &t.name);
-    if widgets::toggle(ui, t.active, &label, &name, lit, s::TRACK_ACTIVATOR).clicked() {
+    let r = widgets::toggle(ui, t.active, &label, &name, lit, s::TRACK_ACTIVATOR);
+    automation::attach(nova, ui, &r, t.id, ParamId::TrackOn);
+    if r.clicked() {
         let on = !t.active;
         edit(nova, t.id, s::UNDO_TRACK_ACTIVATOR, |t| t.active = on);
     }

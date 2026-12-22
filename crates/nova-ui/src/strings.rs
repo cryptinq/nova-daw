@@ -180,6 +180,64 @@ pub const MINUS_INF: &str = "-inf";
 pub const VOLUME: &str = "Volume";
 pub const FADER: &str = "Fader";
 pub const PAN: &str = "Pan";
+pub const TRACK_VOLUME: &str = "Track Volume";
+pub const TRACK_PAN: &str = "Track Pan";
+pub const SONG_TEMPO: &str = "Song Tempo";
+pub const NONE: &str = "None";
+pub const ON: &str = "On";
+pub const OFF: &str = "Off";
+pub const AUTOMATION_MODE: &str = "Automation Mode";
+pub const LOCK_ENVELOPES: &str = "Lock Envelopes";
+pub const LOCK_ENVELOPES_TIP: &str = "Lock Envelopes: automation stays in place when clips move";
+pub const AUTOMATION_ARM: &str = "Automation Arm";
+pub const AUTOMATION_ARM_TIP: &str = "Automation Arm: recording writes the moves of the controls";
+pub const RE_ENABLE_AUTOMATION: &str = "Re-Enable Automation";
+pub const RE_ENABLE_TIP: &str = "Re-Enable Automation: lit when controls were moved out of their automation";
+pub const AUTOMATED_DEVICE: &str = "Automated device";
+pub const AUTOMATED_PARAMETER: &str = "Automated parameter";
+pub const ONLY_AUTOMATED: &str = "Show Automated Parameters Only";
+pub const SHOW_LANES: &str = "Show automation lanes";
+pub const ADD_LANE: &str = "Add automation lane";
+pub const ADD_LANE_TIP: &str =
+    "Moves the envelope to a lane of its own (Ctrl: adds a lane; Alt: one per automated parameter)";
+pub const REMOVE_LANE: &str = "Remove automation lane";
+pub const REMOVE_LANE_TIP: &str = "Removes this lane, not its automation (Alt: those below too)";
+pub const SHOW_AUTOMATION: &str = "Show Automation";
+pub const SHOW_AUTOMATION_LANE: &str = "Show Automation in New Lane";
+pub const DELETE_AUTOMATION: &str = "Delete Automation";
+pub const CLEAR_ENVELOPE: &str = "Clear Envelope";
+pub const SIMPLIFY_ENVELOPE: &str = "Simplify Envelope";
+pub const INSERT_SHAPE: &str = "Insert Shape";
+pub const ADD_VALUE: &str = "Add Value";
+pub const EDIT_VALUE: &str = "Edit Value";
+pub const ENVELOPE_VALUE: &str = "Envelope value";
+pub const DELETE_POINT: &str = "Delete Point";
+pub const NOT_A_VALUE: &str = "This parameter has no such value";
+pub const SHAPE_SINE: &str = "Sine";
+pub const SHAPE_TRIANGLE: &str = "Triangle";
+pub const SHAPE_SAW: &str = "Sawtooth Up";
+pub const SHAPE_INVERSE_SAW: &str = "Sawtooth Down";
+pub const SHAPE_SQUARE: &str = "Square";
+pub const SHAPE_RAMP_UP: &str = "Ramp to Maximum";
+pub const SHAPE_RAMP_DOWN: &str = "Ramp to Minimum";
+pub const SHAPE_FROM_TOP: &str = "Ramp from Maximum";
+pub const SHAPE_FROM_BOTTOM: &str = "Ramp from Minimum";
+pub const SHAPE_ADSR: &str = "ADSR";
+pub const TEMPO_MIN: &str = "Lowest tempo shown";
+pub const TEMPO_MAX: &str = "Highest tempo shown";
+pub const UNDO_TEMPO_RANGE: &str = "Change Tempo Range";
+pub const UNDO_RECORD_AUTOMATION: &str = "Record Automation";
+pub const UNDO_AUTOMATION: &str = "Change Automation";
+pub const UNDO_ADD_POINT: &str = "Add Point";
+pub const UNDO_DELETE_POINT: &str = "Delete Point";
+pub const UNDO_DRAW_AUTOMATION: &str = "Draw Automation";
+pub const UNDO_DELETE_AUTOMATION: &str = "Delete Automation";
+pub const REMOVE_AUTOMATED: &str = "This parameter is automated. Remove it with its automation?";
+
+pub fn parameter(id: u32) -> String {
+    format!("Parameter {id}")
+}
+
 pub const PAN_LEFT: &str = "Pan of the left channel";
 pub const PAN_RIGHT: &str = "Pan of the right channel";
 pub const PAN_MODE: &str = "Change Pan Mode";

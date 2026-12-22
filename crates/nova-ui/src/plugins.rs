@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use nova_core::arrangement::DeviceId;
+use nova_core::automation::ParamId;
 use nova_core::edit::{device_mut, find_device};
 use nova_core::plugin::{PluginFormat, Settings};
 use nova_plugins::catalog::{self, Catalog, Scan};
@@ -94,7 +95,7 @@ pub struct PluginHost {
     /// Frames before the first scan: time for `Alt`, which skips it, to be known.
     start_in: Option<u32>,
     catalog_version: u64,
-    synced: Option<(u64, u32, u64)>,
+    synced: Option<(u64, u32, u64, u64)>,
     /// Device whose parameter moves, time of the last value, whether its end will be told.
     gesture: Option<(DeviceId, f64, bool)>,
     /// Windows the user wants open, those that are, and where they were.
@@ -249,11 +250,17 @@ pub fn update(nova: &mut Nova, ctx: &egui::Context) {
 
 /// Passes the document on to the plug-ins.
 pub fn sync(nova: &mut Nova) {
-    let state = (nova.history.revision(), nova.rate(), nova.plugins.catalog_version);
+    let state = (nova.history.revision(), nova.rate(), nova.plugins.catalog_version, nova.automation.version());
+    let held = nova.automation.held();
     let h = &mut nova.plugins;
     if h.synced != Some(state) {
         h.synced = Some(state);
-        h.rack.sync(nova.history.project(), &h.catalog, state.1);
+        let p = nova.history.project();
+        if held.is_empty() {
+            h.rack.sync(p, &h.catalog, state.1);
+        } else {
+            h.rack.sync(&nova_core::automation::with_held(p, &held), &h.catalog, state.1);
+        }
     }
 }
 
@@ -286,7 +293,7 @@ fn apply(nova: &mut Nova, ctx: &egui::Context, change: Change, now: f64) {
             nova.plugins.gesture = Some((id, now, told));
             let touched = nova.plugins.configure == Some(id);
             let shown = if touched { panel(nova, id) } else { Vec::new() };
-            nova.history.edit(s::UNDO_PARAMETER, |p| {
+            crate::automation::control(nova, s::UNDO_PARAMETER, |p| {
                 if let Some(plugin) = device_mut(p, id).and_then(|d| d.plugin_mut()) {
                     plugin.now.values.insert(k, v);
                     if touched && !shown.contains(&k) {
@@ -342,13 +349,25 @@ pub fn panel(nova: &Nova, id: DeviceId) -> Vec<u32> {
     let p = nova.project();
     let chosen = find_device(p, id).and_then(|(t, i)| p.track(t)?.chain[i].plugin()?.panel.clone());
     let Some(instance) = nova.plugins.rack.get(id) else { return Vec::new() };
-    match chosen {
+    let mut v = match chosen {
         Some(v) => v.into_iter().filter(|k| instance.params().iter().any(|p| p.id == *k)).collect(),
         None => {
             let all: Vec<u32> = instance.params().iter().filter(|p| !p.read_only).map(|p| p.id).collect();
             if all.len() <= nova_core::plugin::MAX_AUTO_PANEL { all } else { Vec::new() }
         }
+    };
+    // Those that are automated are always there.
+    let track = find_device(p, id).and_then(|(t, _)| p.track(t));
+    for k in track.iter().flat_map(|t| t.automation.keys()) {
+        if let ParamId::Device(d, k) = k
+            && *d == id
+            && !v.contains(k)
+            && instance.params().iter().any(|p| p.id == *k)
+        {
+            v.push(*k);
+        }
     }
+    v
 }
 
 /// Opens and closes the plug-ins' windows to match what is wanted.

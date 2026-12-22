@@ -106,6 +106,11 @@ impl Rack {
         &self.hosted
     }
 
+    /// Value of a parameter the document says nothing of.
+    pub fn base(&self, id: DeviceId, param: u32) -> Option<f64> {
+        self.loaded.get(&id)?.base.get(&param).copied()
+    }
+
     pub fn get(&self, id: DeviceId) -> Option<&dyn Instance> {
         self.loaded.get(&id).map(|l| &*l.instance)
     }

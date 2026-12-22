@@ -271,6 +271,7 @@ pub fn corner_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     if crate::widgets::toggle(&mut ui, on, icon::CROSSHAIR, s::FOLLOW, color, &tip).clicked() {
         nova.act(Action::Follow, 0.0);
     }
+    crate::automation::view_buttons(nova, &mut ui);
 }
 
 /// Below the track headers: height of the waveforms on screen.

@@ -6,12 +6,15 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use nova_core::arrangement::{Placement, PlacementId, Track, TrackId, TrackKind};
+use nova_core::automation::ParamId;
 use nova_core::edit::{self, Clipboard, Edge};
 use nova_core::project::{Project, TickRange};
 use nova_core::time::{PPQ, Ticks};
 
 use crate::app::Nova;
+use crate::automation_lane as envelopes;
 use crate::grid::{Grid, magnets};
+use crate::keymap::Action;
 use crate::nav;
 use crate::strings as s;
 use crate::theme::{self, Theme};
@@ -49,6 +52,11 @@ pub enum Selection {
         tracks: Vec<TrackId>,
     },
     Tracks(Vec<TrackId>),
+    /// Time on envelopes alone.
+    Envelope {
+        range: TickRange,
+        lanes: Vec<(TrackId, ParamId)>,
+    },
 }
 
 impl Selection {
@@ -57,6 +65,11 @@ impl Selection {
         match self {
             Selection::None => None,
             Selection::Range { range, tracks } => Some((*range, tracks.clone())),
+            Selection::Envelope { range, lanes } => {
+                let mut tracks: Vec<TrackId> = lanes.iter().map(|l| l.0).collect();
+                tracks.dedup();
+                Some((*range, tracks))
+            }
             Selection::Clips(ids) => {
                 let found: Vec<(TrackId, &Placement)> = ids.iter().filter_map(|id| edit::find(p, *id)).collect();
                 let a = found.iter().map(|(_, c)| c.start).min()?;
@@ -177,6 +190,8 @@ pub struct ArrangeState {
     /// Where the headers and strips of the tracks were drawn, in the last frame and in this
     /// one: a device can be dropped on them.
     areas: [Vec<(TrackId, Rect)>; 2],
+    /// Height of the automation lanes under each track that has some.
+    under: HashMap<TrackId, f32>,
 }
 
 impl Default for ArrangeState {
@@ -194,6 +209,7 @@ impl Default for ArrangeState {
             wave_zoom: 1.0,
             gpu_upload: None,
             areas: Default::default(),
+            under: HashMap::new(),
             renaming: None,
             mark: Default::default(),
             mark_text: None,
@@ -231,6 +247,19 @@ impl ArrangeState {
     /// Returns and Main start low, at the bottom of the view.
     pub fn pinned_height(&self, id: TrackId) -> f32 {
         *self.heights.get(&id).unwrap_or(&FOLDED_HEIGHT)
+    }
+
+    /// Height of a track with the lanes under it.
+    fn block(&self, id: TrackId, h: f32) -> f32 {
+        h + self.under.get(&id).unwrap_or(&0.0)
+    }
+
+    /// Unfolds a track for its envelope to be seen.
+    pub fn make_room(&mut self, p: &Project, id: TrackId) {
+        self.folded.remove(&id);
+        if p.returns.iter().chain([&p.main]).any(|t| t.id == id) {
+            self.heights.entry(id).or_insert(DEFAULT_TRACK_HEIGHT);
+        }
     }
 
     /// In a closed group.
@@ -307,14 +336,16 @@ fn rows(st: &ArrangeState, p: &Project, top: f32) -> Vec<(usize, f32, f32)> {
         .map(|(i, t)| {
             let h = st.track_height(t.id);
             let r = (i, y, h);
-            y += h;
+            y += st.block(t.id, h);
             r
         })
         .collect()
 }
 
 fn row_at(rows: &[(usize, f32, f32)], y: f32) -> Option<usize> {
-    rows.iter().find(|(_, top, h)| y >= *top && y < top + h).map(|r| r.0)
+    // Lanes under a track are part of it.
+    let k = rows.iter().rposition(|r| y >= r.1)?;
+    (k + 1 < rows.len() || y < rows[k].1 + rows[k].2).then(|| rows[k].0)
 }
 
 /// Nearest row for a y position, clamped to the track list.
@@ -348,9 +379,10 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     let scrub = strip(signatures.bottom(), SCRUB_HEIGHT);
     let time_ruler =
         Rect::from_min_max(pos2(lanes_left, rect.bottom() - TIME_RULER_HEIGHT), pos2(lanes_right, rect.bottom()));
+    nova.arrange.under = nova.project().all_tracks().map(|t| (t.id, nova.automation.lanes_height(t.id))).collect();
     // Returns and Main stay at the bottom; the tracks keep at least half of the height.
     let all = nova.project().returns.iter().chain([&nova.project().main]);
-    let pinned_h: f32 = all.map(|t| nova.arrange.pinned_height(t.id)).sum();
+    let pinned_h: f32 = all.map(|t| nova.arrange.block(t.id, nova.arrange.pinned_height(t.id))).sum();
     let pinned_h = pinned_h.min((time_ruler.top() - scrub.bottom()).max(0.0) / 2.0);
     let split = time_ruler.top() - pinned_h;
     let lanes = Rect::from_min_max(pos2(lanes_left, scrub.bottom()), pos2(lanes_right, split));
@@ -372,10 +404,12 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, rect: Rect) {
     painter.rect_filled(lanes, 0.0, th.lane);
 
     // Keep the vertical scroll inside the content.
-    let content_h: f32 = rows(&nova.arrange, nova.project(), 0.0).iter().map(|r| r.2).sum();
+    let p = nova.project();
+    let content_h: f32 = rows(&nova.arrange, p, 0.0).iter().map(|r| nova.arrange.block(p.tracks[r.0].id, r.2)).sum();
     let max_scroll = (content_h - lanes.height() + DEFAULT_TRACK_HEIGHT).max(0.0);
     nova.arrange.scroll_y = nova.arrange.scroll_y.clamp(0.0, max_scroll);
 
+    nova.automation.rows.clear();
     lanes_ui(nova, ui, lanes);
     ruler_ui(nova, ui, ruler);
     nav::overview_ui(nova, ui, overview);
@@ -579,7 +613,7 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     let resp = ui.interact(lanes, ui.scope_id().with("lanes"), Sense::click_and_drag());
     let painter = ui.painter_at(lanes);
     // With the take in progress.
-    let project = nova.recorder.preview().map_or_else(|| nova.project().clone(), |p| (**p).clone());
+    let project = crate::automation::preview(nova);
     let st = &nova.arrange;
     let rws = rows(st, &project, lanes.top());
 
@@ -661,6 +695,7 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
         && let Some((_, c)) = edit::find(&project, id)
         && c.clip.audio().is_some()
         && cr.height() - TITLE_HEIGHT >= FADE_HANDLE_MIN_HEIGHT
+        && !covered(nova, ui, &project, id)
     {
         // MIDI clips have no fades.
         for (pos, _) in fade_handles(&nova.arrange.xform(), lanes, c, cr) {
@@ -674,11 +709,16 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
         }
     }
 
+    let shown: Vec<_> = rws.iter().map(|&(i, top, h)| (&*project.tracks[i], top, h)).collect();
+    let env = envelopes::rows(nova, &shown, lanes);
+    envelopes::draw(nova, &painter, &project, lanes, &env, hover);
+
     // Insert marker and playhead.
     let blink = (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
     let ins_x = nova.arrange.x_of(lanes, nova.view.insert);
     let sel_tracks = nova.arrange.selection.tracks(&project);
-    if blink && !nova.status.playing {
+    let on_tracks = !matches!(nova.arrange.selection, Selection::Envelope { .. });
+    if blink && on_tracks && !nova.status.playing {
         for &(i, top, h) in &rws {
             if sel_tracks.is_empty() || sel_tracks.contains(&project.tracks[i].id) {
                 painter.line_segment([pos2(ins_x, top), pos2(ins_x, top + h)], Stroke::new(1.0, th.text));
@@ -690,9 +730,18 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
         painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, th.play));
     }
 
-    lane_input(nova, ui, &resp, lanes, &rws, hovered_clip);
+    if !envelopes::input(nova, ui, &resp, lanes, &env) {
+        lane_input(nova, ui, &resp, lanes, &rws, hovered_clip);
+    }
+    nova.automation.rows.extend(env);
     wheel(nova, ui, &resp, lanes, &rws);
     clip_menu(nova, &resp);
+}
+
+/// The envelope of its track lies over a clip: only its title bar can be used.
+fn covered(nova: &Nova, ui: &Ui, p: &Project, id: PlacementId) -> bool {
+    let shown = |t| nova.automation.on && nova.automation.main_param(t).is_some();
+    edit::find(p, id).is_some_and(|(t, _)| shown(t)) && !nova.keymap.is_down(ui.ctx(), Action::ShowFades)
 }
 
 /// Fade handle positions: (fade-in end, fade-out start) on the top of the waveform band, and
@@ -935,24 +984,29 @@ fn lane_input(
         Body(PlacementId),
         Empty,
     }
+    let covered = hovered.is_some_and(|(id, _)| covered(nova, ui, &project, id));
     let hit = |pos: Pos2| -> Hit {
         let Some((id, cr)) = hovered.filter(|(_, cr)| cr.contains(pos)) else { return Hit::Empty };
         let Some((_, c)) = edit::find(&project, id) else { return Hit::Empty };
-        if c.clip.audio().is_some() && cr.height() - TITLE_HEIGHT >= FADE_HANDLE_MIN_HEIGHT {
+        if !covered && c.clip.audio().is_some() && cr.height() - TITLE_HEIGHT >= FADE_HANDLE_MIN_HEIGHT {
             for (hp, (fin, curve)) in fade_handles(&xf, lanes, c, cr) {
                 if hp.distance(pos) <= HANDLE {
                     return Hit::Fade(id, fin, curve);
                 }
             }
         }
-        if pos.y < cr.top() + TITLE_HEIGHT {
+        let title = pos.y < cr.top() + TITLE_HEIGHT;
+        // Under an envelope, the edges are those of the title bar.
+        if title == covered {
+            if pos.x - cr.left() <= EDGE_GRAB {
+                return Hit::Edge(id, Edge::Start);
+            }
+            if cr.right() - pos.x <= EDGE_GRAB {
+                return Hit::Edge(id, Edge::End);
+            }
+        }
+        if title {
             return Hit::Title(id);
-        }
-        if pos.x - cr.left() <= EDGE_GRAB {
-            return Hit::Edge(id, Edge::Start);
-        }
-        if cr.right() - pos.x <= EDGE_GRAB {
-            return Hit::Edge(id, Edge::End);
         }
         Hit::Body(id)
     };
@@ -1219,6 +1273,9 @@ fn wheel(nova: &mut Nova, ui: &mut Ui, resp: &egui::Response, lanes: Rect, rws: 
 
 fn clip_menu(nova: &mut Nova, resp: &egui::Response) {
     resp.context_menu(|ui| {
+        if envelopes::menu(nova, ui) {
+            return;
+        }
         use crate::keymap::Action as A;
         let items: [(&str, A); 9] = [
             (s::SPLIT, A::Split),
@@ -1258,20 +1315,24 @@ fn import_item(nova: &mut Nova, ui: &mut Ui) {
 
 fn headers_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let th = Theme::current(ui.ctx());
-    let project = nova.project().clone();
+    // The controls show what is heard.
+    let project = crate::automation::shown(nova);
     let rws = rows(&nova.arrange, &project, r.top());
     let painter = ui.painter_at(r);
     painter.rect_filled(r, 0.0, th.panel);
     painter.line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, th.line));
     for &(i, top, h) in &rws {
-        if top > r.bottom() || top + h < r.top() {
+        let t = &project.tracks[i];
+        if top > r.bottom() || top + nova.arrange.block(t.id, h) < r.top() {
             continue;
         }
         let row = Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), top + h));
-        header_row(nova, ui, &project, &project.tracks[i], row, r);
+        header_row(nova, ui, &project, t, row, r);
+        let left = r.left() + project.depth(t.id) as f32 * INDENT;
+        envelopes::headers(nova, ui, t, left, top + h, r, false);
     }
     // Empty area below the tracks: double-click adds an audio track.
-    let last = rws.last().map_or(r.top(), |(_, top, h)| top + h);
+    let last = rws.last().map_or(r.top(), |&(i, top, h)| top + nova.arrange.block(project.tracks[i].id, h));
     if last < r.bottom() {
         let empty = Rect::from_min_max(pos2(r.left(), last), r.max);
         let e = ui.interact(empty, ui.scope_id().with("headers-empty"), Sense::click());
@@ -1335,22 +1396,46 @@ fn move_headers(nova: &mut Nova, ui: &mut Ui, p: &Project, rws: &[(usize, f32, f
     }
 }
 
-/// Returns and Main: header on the right, empty lane on the left.
+/// Returns and Main: header on the right, their envelopes on the left.
 fn pinned_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let th = Theme::current(ui.ctx());
-    let p = nova.project().clone();
+    let p = crate::automation::shown(nova);
     ui.painter().rect_filled(r, 0.0, th.lane);
     let headers = Rect::from_min_max(pos2(r.right() - HEADER_WIDTH, r.top()), r.max);
+    let lanes = Rect::from_min_max(r.min, pos2(headers.left(), r.bottom()));
     let mut top = r.top();
+    let mut shown = Vec::new();
     for t in p.returns.iter().chain([&p.main]) {
         let h = nova.arrange.pinned_height(t.id);
         if top < r.bottom() {
             let row = Rect::from_min_max(pos2(headers.left(), top), pos2(headers.right(), top + h));
             header_row(nova, ui, &p, t, row, headers);
+            envelopes::headers(nova, ui, t, headers.left(), top + h, headers, true);
             let y = top + h;
             ui.painter_at(r).line_segment([pos2(r.left(), y), pos2(headers.left(), y)], Stroke::new(1.0, th.line));
+            shown.push((&**t, top, h));
         }
-        top += h;
+        top += nova.arrange.block(t.id, h);
+    }
+    let env = envelopes::rows(nova, &shown, lanes);
+    if !env.is_empty() {
+        let resp = ui.interact(lanes, ui.scope_id().with("pinned-lanes"), Sense::click_and_drag());
+        let painter = ui.painter_at(lanes);
+        let origin = resp.drag_started().then(|| ui.input(|i| i.pointer.press_origin())).flatten();
+        let doc = crate::automation::preview(nova);
+        envelopes::draw(nova, &painter, &doc, lanes, &env, origin.or(resp.hover_pos()));
+        if envelopes::input(nova, ui, &resp, lanes, &env) {
+            nova.arrange.mark = nav::Mark::None;
+        }
+        nova.automation.rows.extend(env);
+        wheel(nova, ui, &resp, lanes, &[]);
+        resp.context_menu(|ui| {
+            envelopes::menu(nova, ui);
+        });
+    }
+    if nova.status.playing {
+        let x = nova.arrange.x_of(lanes, nova.status.position);
+        ui.painter_at(lanes).line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, th.play));
     }
     ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, th.text3));
 }
@@ -1418,8 +1503,21 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
     });
     crate::strip::switches(nova, &mut child, t);
 
-    if shown(1) {
+    let mut next = 1;
+    if nova.automation.on && shown(1) {
         let mut ui = begin(ui, 1);
+        // Room for the two buttons on the right.
+        let width = ui.available_width() - 13.0 * theme::GRID;
+        crate::automation::choosers(nova, &mut ui, t, None, width);
+        crate::automation::lane_buttons(nova, &mut ui, t);
+        next = 2;
+        if nova.automation.main_param(t.id) == Some(ParamId::Tempo) && shown(2) {
+            crate::automation::tempo_range(nova, &mut begin(&mut ui, 2));
+            next = 3;
+        }
+    }
+    if shown(next) {
+        let mut ui = begin(ui, next);
         crate::strip::volume_field(nova, &mut ui, t);
         crate::strip::pan(nova, &mut ui, t);
         if t.kind == TrackKind::Return {
@@ -1429,8 +1527,8 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
             crate::strip::monitor(nova, &mut ui, t);
         }
     }
-    if shown(2) {
-        let mut ui = begin(ui, 2);
+    if shown(next + 1) {
+        let mut ui = begin(ui, next + 1);
         let w = ui.available_width();
         if t.kind.has_clips() {
             let half = (w - ui.spacing().item_spacing.x) / 2.0;
@@ -1440,14 +1538,14 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
             crate::strip::output_menu(nova, &mut ui, t, w);
         }
     }
-    if shown(3) && t.kind != TrackKind::Main {
-        let mut ui = begin(ui, 3);
+    if shown(next + 2) && t.kind != TrackKind::Main {
+        let mut ui = begin(ui, next + 2);
         for (k, ret) in project.returns.iter().enumerate() {
             crate::strip::send(nova, &mut ui, t, k, ret);
         }
     }
-    if shown(4) {
-        crate::strip::delay(nova, &mut begin(ui, 4), t);
+    if shown(next + 3) {
+        crate::strip::delay(nova, &mut begin(ui, next + 3), t);
     }
 
     // Bottom edge of a header resizes the track.

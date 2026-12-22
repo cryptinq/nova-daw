@@ -133,6 +133,7 @@ pub struct Nova {
     pub arrange: crate::arrange::ArrangeState,
     pub clip_view: crate::clip_view::ClipViewState,
     pub notes: crate::note_editor::NoteEditor,
+    pub automation: crate::automation::AutomationUi,
     pub live: crate::live::Live,
     pub recorder: crate::record::Recorder,
     pub mixer: crate::strip::MixerView,
@@ -149,6 +150,8 @@ pub struct Nova {
     sent_rack: u64,
     sent_ports: Arc<[String]>,
     sent_take: Option<u64>,
+    /// Version of the controls held while they are recorded.
+    sent_held: u64,
     styled: bool,
     /// History revision at the last save.
     pub saved_revision: u64,
@@ -169,6 +172,7 @@ impl Nova {
             arrange: crate::arrange::ArrangeState::default(),
             clip_view: crate::clip_view::ClipViewState::default(),
             notes: Default::default(),
+            automation: Default::default(),
             live: Default::default(),
             recorder: Default::default(),
             mixer: Default::default(),
@@ -185,6 +189,7 @@ impl Nova {
             sent_rack: 0,
             sent_ports: Default::default(),
             sent_take: None,
+            sent_held: 0,
             styled: false,
             saved_revision: 0,
         }
@@ -239,6 +244,7 @@ impl Nova {
             && self.sent_options == opts
             && self.sent_ports == ports
             && self.sent_take == self.recorder.version()
+            && self.sent_held == self.automation.version()
         {
             return;
         }
@@ -250,6 +256,8 @@ impl Nova {
         library.ports = ports.clone();
         let take = self.recorder.version();
         let project = self.recorder.preview().map_or(self.history.project(), |p| p);
+        let held = self.automation.held();
+        let project = if held.is_empty() { project } else { &nova_core::automation::with_held(project, &held) };
         let update = self.compiler.compile(project, rate, &library, opts);
         if self.audio.send(Command::Plan(update.clone())) || self.audio.device().is_none() {
             self.compiler.sent(&update);
@@ -261,6 +269,7 @@ impl Nova {
             self.sent_options = opts;
             self.sent_ports = ports;
             self.sent_take = take;
+            self.sent_held = self.automation.version();
         }
     }
 
@@ -270,8 +279,8 @@ impl Nova {
         if self.status.playing { self.status.position } else { self.view.insert }
     }
 
+    /// `now`: when the key was pressed, zero for a button.
     pub fn act(&mut self, action: Action, now: f64) {
-        let _ = now;
         match action {
             Action::PlayStop => {
                 if self.status.playing {
@@ -334,6 +343,9 @@ impl Nova {
             Action::RecordOther => crate::record::toggle(self, true),
             Action::CaptureMidi => crate::record::capture(self),
             Action::ComputerKeyboard => crate::live::toggle_keyboard(self),
+            Action::AutomationMode | Action::DrawMode => {
+                crate::automation_lane::run(self, action, Some(now).filter(|t| *t > 0.0));
+            }
             Action::PluginWindows => self.plugins.toggle_all_windows(),
             Action::ToggleMixer => self.mixer.open = !self.mixer.open,
             Action::MixerIo => self.mixer.io = !self.mixer.io,
@@ -379,6 +391,8 @@ impl Nova {
         self.audio.collect();
         self.status = self.audio.status();
         crate::record::update(self);
+        crate::automation::update(self);
+        crate::automation::draw_key(self, &ctx);
         crate::plugins::update(self, &ctx);
         self.arrange.start_frame();
         crate::strip::update(self, ctx.input(|i| i.stable_dt));

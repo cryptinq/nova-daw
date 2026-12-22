@@ -60,6 +60,10 @@ impl History {
         self.gesture = Some((label, false));
     }
 
+    pub fn in_gesture(&self) -> bool {
+        self.gesture.is_some()
+    }
+
     pub fn end_gesture(&mut self) {
         self.gesture = None;
     }
