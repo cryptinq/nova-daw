@@ -1,0 +1,15 @@
+[package]
+name = "nova-library"
+description = "Index of the files the browser shows: search, tags, colours, watched folders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+notify = "9"
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[lints]
+workspace = true

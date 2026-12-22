@@ -1521,6 +1521,21 @@ fn clip_menu(nova: &mut Nova, resp: &egui::Response) {
         }
         crate::takes::clip_items(nova, ui);
         crate::bounce::clip_items(nova, ui);
+        if let Selection::Clips(ids) = &nova.arrange.selection
+            && let [id] = ids[..]
+            && let Some((_, c)) = edit::find(nova.project(), id)
+        {
+            let (audio, name) = (c.clip.audio().is_some(), c.clip.name.clone());
+            ui.separator();
+            if nova.places.library.is_some() && ui.button(s::SAVE_TO_LIBRARY).clicked() {
+                nova.browser.naming = Some(crate::browser::Naming::Clip(id, name));
+                ui.close();
+            }
+            if audio && ui.button(s::SAVE_DEFAULT_CLIP).on_hover_text(s::SAVE_DEFAULT_CLIP_TIP).clicked() {
+                crate::browser::save_default_clip(nova, id);
+                ui.close();
+            }
+        }
         if let Some(id) = crate::slicing::target(nova)
             && ui.button(s::SLICE_TO_TRACK_MENU).clicked()
         {
@@ -2059,8 +2074,8 @@ impl ArrangeState {
 /// Files dropped from the system: one clip per file, on the track under the pointer and the
 /// ones below it, or on new tracks below the last one.
 fn drop_files(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
-    let (dropped, pos) = ui.input(|i| (i.raw.dropped_files.clone(), i.pointer.hover_pos()));
-    let hovering = ui.input(|i| !i.raw.hovered_files.is_empty());
+    let pos = ui.input(|i| i.pointer.hover_pos());
+    let (hovering, paths) = crate::drops::files(ui.ctx());
     let th = Theme::current(ui.ctx());
     if hovering
         && let Some(p) = pos
@@ -2068,15 +2083,30 @@ fn drop_files(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     {
         ui.painter().line_segment([pos2(p.x, lanes.top()), pos2(p.x, lanes.bottom())], Stroke::new(1.0, th.accent));
     }
-    let paths: Vec<std::path::PathBuf> =
-        dropped.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect();
-    if paths.is_empty() {
+    // The devices take theirs.
+    if paths.is_empty() || pos.is_some_and(|p| !lanes.contains(p)) {
         return;
     }
     let pos = pos.unwrap_or(lanes.center());
-    let project = nova.project().clone();
-    let t = nova.arrange.snap(&project, nova.arrange.t_of(lanes, pos.x), false, &[]);
-    let rws = rows(&nova.arrange, &project, lanes.top());
-    let first = row_at(&rws, pos.y).map(|r| r.lane);
-    crate::commands::import_files(nova, &paths, first, t);
+    if let Some((first, t)) = spot_at(nova, pos) {
+        crate::load::files(nova, &paths, first, t);
+    }
+}
+
+/// Where a lane is drawn.
+pub fn lane_rect(nova: &Nova, lane: TrackId) -> Option<Rect> {
+    let lanes = nova.arrange.lanes();
+    let r = rows(&nova.arrange, nova.project(), lanes.top()).into_iter().find(|r| r.lane == lane)?;
+    Some(Rect::from_x_y_ranges(lanes.x_range(), r.top..=r.top + r.h).intersect(lanes))
+}
+
+/// The lane and the time at a point of the lanes; no lane below the last track.
+pub fn spot_at(nova: &Nova, pos: Pos2) -> Option<(Option<TrackId>, Ticks)> {
+    let lanes = nova.arrange.lanes();
+    if !lanes.contains(pos) {
+        return None;
+    }
+    let p = nova.project();
+    let t = nova.arrange.snap(p, nova.arrange.t_of(lanes, pos.x), false, &[]);
+    Some((row_at(&rows(&nova.arrange, p, lanes.top()), pos.y).map(|r| r.lane), t))
 }

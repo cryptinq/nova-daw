@@ -16,6 +16,7 @@ use nova_ui::app::{AudioChoice, AudioPort, DeviceCaps, DeviceStatus, Nova};
 /// back to its input one block later.
 struct StepPort {
     renderer: Renderer,
+    cue: nova_engine::cue::Cue,
     sent: Vec<String>,
     log: std::collections::VecDeque<nova_engine::capture::Entry>,
     tape: rtrb::Consumer<nova_engine::capture::Packet>,
@@ -42,6 +43,7 @@ impl StepPort {
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         StepPort {
             renderer,
+            cue: nova_engine::cue::Cue::new(48_000),
             sent: Vec::new(),
             log: Default::default(),
             tape,
@@ -55,12 +57,19 @@ impl StepPort {
 impl AudioPort for StepPort {
     fn send(&mut self, cmd: Command) -> bool {
         self.sent.push(format!("{cmd:?}").split('(').next().unwrap_or_default().to_owned());
-        cmd.run(&mut self.renderer);
+        match cmd {
+            Command::Listen(l) => _ = self.cue.listen(l),
+            Command::Hush => _ = self.cue.stop(),
+            Command::CueGain(g) => self.cue.set_gain(g),
+            cmd => _ = cmd.run(&mut self.renderer),
+        }
         true
     }
     fn status(&mut self) -> Status {
         let mut buf = vec![0.0f32; 2048];
+        self.cue.prepare(&self.renderer);
         self.renderer.process_duplex(&self.played, 2, &mut buf, 2);
+        self.cue.add(&mut buf, 2);
         self.played = buf;
         while let Ok(p) = self.tape.pop() {
             self.writer.push(&p);
@@ -69,7 +78,7 @@ impl AudioPort for StepPort {
             self.log.push_back(e);
             true
         });
-        self.renderer.take_status()
+        Status { cue: self.cue.position(), ..self.renderer.take_status() }
     }
     fn collect(&mut self) {}
     fn device(&self) -> Option<DeviceStatus> {
@@ -3031,7 +3040,7 @@ fn finish(h: &mut Harness<'static, Nova>) {
         assert!(start.elapsed().as_secs() < 60);
         h.step();
         let n = h.state();
-        let busy = n.work.is_some() || n.missing.searching() || n.media.busy() > 0;
+        let busy = n.work.is_some() || n.missing.searching() || n.media.busy() > 0 || n.browser.busy();
         idle = if busy { 0 } else { idle + 1 };
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -3262,4 +3271,309 @@ fn tracks_freeze_and_bounce() {
     results.add(h.try_snapshot("bounced"));
     h.state_mut().history.undo();
     assert_eq!(h.state().project().track(t).unwrap().kind, TrackKind::Midi);
+}
+
+/// The browser on a User Library of its own, with sounds, a preset, a clip and a project.
+fn browser_harness(name: &str) -> (Harness<'static, Nova>, std::path::PathBuf) {
+    use nova_core::native::Model;
+    let dir = test_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    let lib = dir.join("User Library");
+    let files = test_files();
+    for (k, f) in ["Drums/Kick 01.wav", "Drums/Snare Dirty.wav", "Bass Loop.wav", "Vocal Hit.wav"].iter().enumerate() {
+        let to = lib.join("Samples").join(f);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(&files[k % 2], to).unwrap();
+    }
+    let mut h = native_harness(1.0, &[Model::Delay]);
+    h.set_size(egui::vec2(1440.0, 760.0));
+    let n = h.state_mut();
+    n.browser = nova_ui::browser::Browser::in_memory();
+    n.browser.open = true;
+    n.browser.prefs.preview = false;
+    n.places.library = Some(lib.clone());
+    // Out of the way: it blinks.
+    n.view.insert = Ticks::quarters(4_000);
+    nova_project::save(n.project(), &lib.join("Other Song.nova")).unwrap();
+    finish(&mut h);
+    (h, lib)
+}
+
+fn row_names(h: &Harness<'static, Nova>) -> Vec<String> {
+    h.state().browser.rows.iter().map(|r| r.node.name()).collect()
+}
+
+fn double_row(h: &mut Harness<'static, Nova>, name: &str) {
+    let at = h.get_by_role_and_label(Role::TreeItem, name).rect().center();
+    double_click(h, at);
+}
+
+fn row_center(h: &Harness<'static, Nova>, name: &str) -> egui::Pos2 {
+    h.get_by_role_and_label(Role::TreeItem, name).rect().center()
+}
+
+#[test]
+fn the_browser_finds_and_loads() {
+    use nova_core::arrangement::TrackKind;
+    use nova_core::native::Model;
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, lib) = browser_harness("browser");
+    click_on(&mut h, "Browse User Library");
+    assert_eq!(row_names(&h), ["Samples", "Other Song"]);
+    // Unfolded with the keyboard.
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(1);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    assert_eq!(row_names(&h), ["Samples", "Drums", "Bass Loop", "Vocal Hit", "Other Song"]);
+    double_row(&mut h, "Drums");
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    let song = h.get_by_role_and_label(Role::TreeItem, "Other Song").rect();
+    h.hover_at(song.left_center() + egui::vec2(6.0, 0.0));
+    h.drag_at(song.left_center() + egui::vec2(6.0, 0.0));
+    h.drop_at(song.left_center() + egui::vec2(6.0, 0.0));
+    finish(&mut h);
+    assert_eq!(h.state().browser.rows.len(), 9, "{:?}", row_names(&h));
+    for pressed in [true, false] {
+        h.event(key_event(egui::Key::Num3, pressed, egui::Modifiers::NONE));
+    }
+    finish(&mut h);
+    let kick = |h: &Harness<'static, Nova>| h.state().browser.picked()[0].item().unwrap().colors;
+    assert_eq!(kick(&h), 1 << 2);
+    assert_named(&h);
+    results.add(h.try_snapshot("browser_folders"));
+
+    // Looked for from anywhere, with a tag.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    h.run_steps(2);
+    h.event(egui::Event::Text("dr".into()));
+    h.run_steps(2);
+    assert_eq!(row_names(&h), ["Drum Rack", "Kick 01", "Snare Dirty"]);
+    click_on(&mut h, "Filters");
+    click_on(&mut h, "Filter Kick");
+    assert_eq!(row_names(&h), ["Kick 01"]);
+    click_on(&mut h, "Filter Snare");
+    assert_eq!(row_names(&h), ["Kick 01", "Snare Dirty"]);
+    results.add(h.try_snapshot("browser_search"));
+    click_on(&mut h, "Previous Search");
+    assert_eq!(row_names(&h), ["Kick 01"]);
+    click_on(&mut h, "Next Search");
+    assert_eq!(row_names(&h).len(), 2);
+
+    // A sound on the lanes: a clip where it is dropped. Below the tracks: on a new one.
+    let tracks = h.state().project().tracks.len();
+    let clips = |h: &Harness<'static, Nova>| h.state().project().tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+    let before = clips(&h);
+    let lanes = h.state().arrange.lanes();
+    let from = row_center(&h, "Kick 01");
+    drag_from(&mut h, from, lanes.left_top() + egui::vec2(700.0, 30.0));
+    assert_eq!((clips(&h), h.state().project().tracks.len()), (before + 1, tracks));
+    drag_from(&mut h, from, lanes.left_bottom() + egui::vec2(100.0, -20.0));
+    assert_eq!((clips(&h), h.state().project().tracks.len()), (before + 2, tracks + 1));
+    finish(&mut h);
+
+    // Instruments make a track of their own when they have to; a sound goes in the sampler.
+    click_on(&mut h, "Browse Instruments");
+    double_row(&mut h, "Synth");
+    let t = h.state().project().tracks.last().unwrap().clone();
+    assert_eq!((t.kind, t.chain[0].native().unwrap().model), (TrackKind::Midi, Model::Synth));
+    h.state_mut().history.undo();
+    assert_eq!(h.state().project().tracks.len(), tracks + 1, "one step");
+    h.state_mut().history.redo();
+    double_row(&mut h, "Sampler");
+    click_on(&mut h, "Browse Samples");
+    double_row(&mut h, "Bass Loop");
+    let t = h.state().project().tracks.last().unwrap().clone();
+    let models: Vec<_> = t.chain.iter().map(|d| d.native().unwrap().model).collect();
+    let sample = |p: &Project| {
+        let t = p.tracks.last().unwrap();
+        let a = t.chain.iter().find_map(|d| d.native()?.sample.as_ref().map(|s| s.asset))?;
+        Some(p.assets[&a].path.clone())
+    };
+    assert_eq!(sample(h.state().project()), Some(lib.join("Samples/Bass Loop.wav").to_string_lossy().into_owned()));
+    assert!(models.contains(&Model::Sampler), "{models:?}");
+
+    // An effect goes on the track it is dropped on.
+    click_on(&mut h, "Browse Audio Effects");
+    let first = h.state().project().tracks[1].id;
+    let (from, lane) = (row_center(&h, "Reverb"), h.state().arrange.lanes());
+    let y = lane.top() + h.state().arrange.track_height(h.state().project().tracks[0].id) + 20.0;
+    drag_from(&mut h, from, egui::pos2(lane.left() + 50.0, y));
+    let t = h.state().project().track(first).unwrap().clone();
+    assert_eq!(t.chain.last().and_then(|d| d.native()).map(|n| n.model), Some(Model::Reverb));
+    drop(h);
+    results.unwrap();
+}
+
+#[test]
+fn presets_clips_and_other_songs_come_from_the_browser() {
+    use nova_core::native::Model;
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, lib) = browser_harness("presets");
+    let n = h.state_mut();
+    let delay = n.project().tracks[0].chain[0].id;
+    n.history.edit("set", |p| {
+        nova_core::edit::device_mut(p, delay).unwrap().native_mut().unwrap().set(0, 0.0);
+    });
+    let set = n.project().tracks[0].chain[0].kind.clone();
+    nova_ui::browser::keep(n, &nova_ui::browser::Naming::Preset(delay, "Slap".into()));
+    let clip = n.project().tracks[1].clips[0].clone();
+    nova_ui::browser::keep(n, &nova_ui::browser::Naming::Clip(clip.id, "Noise".into()));
+    assert!(lib.join("Presets/Delay/Slap.novapreset").is_file(), "{}", n.view.message);
+    // Written while the folders are followed.
+    h.state_mut().view.message.clear();
+    let start = std::time::Instant::now();
+    while h.state().browser.snapshot().items.len() < 7 {
+        assert!(start.elapsed().as_secs() < 20);
+        finish(&mut h);
+    }
+
+    // In place of a device: its presets are shown, and are loaded one after the other.
+    let n = h.state_mut();
+    n.history.edit("reset", |p| {
+        let d = nova_core::edit::device_mut(p, delay).unwrap();
+        d.kind = nova_core::arrangement::DeviceKind::Native(Box::new(nova_core::native::Native::new(Model::Delay)));
+    });
+    n.device_view.selected = vec![delay];
+    n.view.focus = nova_ui::keymap::Context::Device;
+    h.key_press(egui::Key::Q);
+    h.run_steps(3);
+    assert_eq!(h.state().browser.swap, Some(delay));
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(2);
+    results.add(h.try_snapshot("browser_swap"));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(
+        (h.state().project().tracks[0].chain[0].id, &h.state().project().tracks[0].chain[0].kind),
+        (delay, &set)
+    );
+    double_row(&mut h, "Reverb");
+    let there = h.state().project().tracks[0].chain[0].clone();
+    assert_eq!((there.native().unwrap().model, h.state().browser.swap), (Model::Reverb, Some(there.id)));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(1);
+    assert_eq!(h.state().browser.swap, None);
+
+    // The clip, then a track of the other song.
+    click_on(&mut h, "Browse Clips");
+    let lanes = h.state().arrange.lanes();
+    let y = lanes.top() + h.state().arrange.track_height(h.state().project().tracks[0].id) + 30.0;
+    let from = row_center(&h, "Noise");
+    drag_from(&mut h, from, egui::pos2(lanes.left() + 600.0, y));
+    let new = h.state().project().tracks[1].clips.last().unwrap().clone();
+    assert_eq!((&new.clip.content, new.len), (&clip.clip.content, clip.len));
+    click_on(&mut h, "Browse User Library");
+    let tracks = h.state().project().tracks.len();
+    let from = row_center(&h, "Other Song");
+    drag_from(&mut h, from, lanes.left_bottom() + egui::vec2(100.0, -20.0));
+    assert_eq!(h.state().project().tracks.len(), 2 * tracks);
+    let files = h.state().project().assets.len();
+    assert_eq!(files, 2, "the same files");
+    drop(h);
+    results.unwrap();
+}
+
+#[test]
+fn sounds_are_heard_before_they_are_loaded() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, _) = browser_harness("preview");
+    click_on(&mut h, "Browse Samples");
+    click_on(&mut h, "Preview Items");
+    let at = row_center(&h, "Bass Loop");
+    h.hover_at(at);
+    h.drag_at(at);
+    h.drop_at(at);
+    finish(&mut h);
+    let v = h.state().browser.preview.shown.clone().unwrap();
+    assert_eq!((v.name.as_str(), v.seconds), ("Bass Loop", 4.0));
+    // It is heard for its four seconds, then no more.
+    let blocks = (0..200).take_while(|_| {
+        h.step();
+        h.state().status.cue.is_some()
+    });
+    let n = blocks.count();
+    assert!((165..=188).contains(&n), "{n}");
+    h.state_mut().browser.tagging = true;
+    h.run_steps(3);
+    click_on(&mut h, "Tag Bright");
+    finish(&mut h);
+    let tags = h.state().browser.snapshot().items.iter().find(|i| i.name == "Bass Loop").unwrap().tags.clone();
+    assert_eq!(tags, ["Character/Bright", "Sounds/Bass", "Type/Loop"]);
+    assert_named(&h);
+    results.add(h.try_snapshot("browser_preview"));
+    drop(h);
+    results.unwrap();
+}
+
+#[test]
+fn plugins_are_sorted_by_maker_and_sounds_keep_their_settings() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let (mut h, lib) = browser_harness("plugins");
+    h.state_mut().plugins.set_catalog(fake::catalog());
+    click_on(&mut h, "Browse Plug-Ins");
+    let groups = row_names(&h);
+    assert!(groups.contains(&"Effects".to_owned()), "{groups:?}");
+    double_row(&mut h, "Effects");
+    let makers = row_names(&h);
+    let maker = makers[makers.iter().position(|n| n == "Effects").unwrap() + 1].clone();
+    double_row(&mut h, &maker);
+    click_on(&mut h, "Filters");
+    results.add(h.try_snapshot("browser_plugins"));
+    click_on(&mut h, "Filters");
+
+    // A search that is kept.
+    h.state_mut().browser.go(nova_library::Place::All);
+    h.state_mut().browser.type_text("kick".into());
+    nova_ui::browser::keep(h.state_mut(), &nova_ui::browser::Naming::Label("My Kicks".into()));
+    finish(&mut h);
+    click_on(&mut h, "Browse Samples");
+    click_on(&mut h, "Browse My Kicks");
+    assert_eq!(row_names(&h), ["Kick 01"]);
+
+    // The settings of a clip come back with its file.
+    let file = lib.join("Samples/Vocal Hit.wav");
+    let n = h.state_mut();
+    nova_ui::commands::import_files(n, std::slice::from_ref(&file), None, Ticks::ZERO);
+    let id = n.project().tracks.last().unwrap().clips[0].id;
+    n.history.edit("set", |p| {
+        nova_core::edit::update_clips(p, &[id], |c, _| c.gain_db = -7.0);
+    });
+    nova_ui::browser::save_default_clip(n, id);
+    nova_ui::commands::import_files(n, std::slice::from_ref(&file), None, Ticks::quarters(4));
+    let new = n.project().tracks.last().unwrap().clips[0].clone();
+    assert_eq!((new.clip.gain_db, new.start, new.id == id), (-7.0, Ticks::quarters(4), false));
+    finish(&mut h);
+    assert!(!h.state().browser.snapshot().items.iter().any(|i| i.name.contains(".wav")), "not a clip of its own");
+    drop(h);
+    results.unwrap();
+}
+
+/// Run by hand: `cargo test --release -p nova-ui --test snapshots -- --ignored --nocapture fifty`.
+#[test]
+#[ignore = "a measure"]
+fn fifty_thousand_files_do_not_hold_the_window() {
+    let (mut h, lib) = browser_harness("many");
+    for k in 0..50_000 {
+        let dir = lib.join(format!("Samples/Pack {}", k / 250));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{} {k}.wav", ["Kick", "Snare Loop", "Bass"][k % 3])), []).unwrap();
+    }
+    h.state_mut().browser.go(nova_library::Place::All);
+    let start = std::time::Instant::now();
+    let mut worst = std::time::Duration::ZERO;
+    while h.state().browser.snapshot().items.len() < 50_000 || h.state().browser.busy() {
+        let frame = std::time::Instant::now();
+        h.step();
+        worst = worst.max(frame.elapsed());
+        assert!(start.elapsed().as_secs() < 120);
+    }
+    println!("indexed in {:?}, longest frame {worst:?}", start.elapsed());
+    for text in ["k", "kick 12", "#loop snare", "nothing"] {
+        h.state_mut().browser.type_text(text.into());
+        let frame = std::time::Instant::now();
+        h.step();
+        println!("{text:?}: {} in {:?}", h.state().browser.rows.len(), frame.elapsed());
+    }
 }

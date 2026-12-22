@@ -202,10 +202,18 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
     let i = p.track_index(id)?;
     let end = p.subtree_end(i);
     let mut copies: Vec<Track> = p.tracks[i..end].iter().map(|t| (**t).clone()).collect();
+    renew(p, &mut copies);
+    let new = copies[0].id;
+    p.tracks.splice(end..end, copies.into_iter().map(Arc::new));
+    Some(new)
+}
+
+/// Gives copied tracks, and all they have, ids of their own.
+pub(crate) fn renew(p: &mut Project, copies: &mut [Track]) {
     let ids: Vec<(TrackId, TrackId)> = copies.iter().map(|t| (t.id, TrackId(p.alloc_id()))).collect();
     let renamed = |id: TrackId| ids.iter().find(|(old, _)| *old == id).map_or(id, |(_, new)| *new);
     let mut devices = BTreeMap::new();
-    for t in &mut copies {
+    for t in copies.iter_mut() {
         t.id = renamed(t.id);
         t.parent = t.parent.map(renamed);
         t.mixer.solo = false;
@@ -240,7 +248,7 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
             d.sidechain.iter_mut().for_each(|s| s.track = renamed(s.track));
         });
     }
-    for t in &mut copies {
+    for t in copies.iter_mut() {
         let new = |d: DeviceId| devices.get(&d).copied().unwrap_or(d);
         if let Input::Track { tap: Tap::Aux { device, .. }, .. } = &mut t.routing.input {
             *device = new(*device);
@@ -268,9 +276,6 @@ pub fn duplicate_track(p: &mut Project, id: TrackId) -> Option<TrackId> {
             clip.envelopes.all = all.map(|(k, e)| (to(k), e)).collect();
         }
     }
-    let new = copies[0].id;
-    p.tracks.splice(end..end, copies.into_iter().map(Arc::new));
-    Some(new)
 }
 
 /// Where devices are: on a track, or in a chain of a rack.

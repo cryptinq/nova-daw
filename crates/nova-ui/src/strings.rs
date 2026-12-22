@@ -1320,3 +1320,102 @@ pub const TRACK_IS_TIED: &str = "Other tracks take their signal or notes from in
 pub fn bounced(name: &str) -> String {
     format!("{name} (Bounce)").trim_start().to_owned()
 }
+
+// The browser.
+pub const BROWSER: &str = "Browser";
+pub const BROWSER_TIP: &str = "Show or hide the browser";
+pub const BROWSER_BACK: &str = "Previous Search";
+pub const BROWSER_FORWARD: &str = "Next Search";
+pub const BROWSER_MENU: &str = "Browser Options";
+pub const SEARCH_BROWSER: &str = "Search";
+pub const FILTERS: &str = "Filters";
+pub const FILTERS_TIP: &str = "Filter by tags. Tags of one group add up; tags of different groups narrow the list.";
+pub const FILTER: &str = "Filter";
+pub const NO_TAGS: &str = "Nothing here has tags.";
+pub const COLLECTIONS: &str = "Collections";
+pub const ALL: &str = "All";
+pub const SOUNDS: &str = "Sounds";
+pub const DRUMS: &str = "Drums";
+pub const INSTRUMENTS: &str = "Instruments";
+pub const AUDIO_EFFECTS: &str = "Audio Effects";
+pub const MIDI_EFFECTS: &str = "MIDI Effects";
+pub const EFFECTS: &str = "Effects";
+pub const PLUGINS: &str = "Plug-Ins";
+pub const CLIPS: &str = "Clips";
+pub const SAMPLE_FILES: &str = "Samples";
+pub const PLACES: &str = "Places";
+pub const CURRENT_PROJECT: &str = "Current Project";
+pub const ADD_FOLDER: &str = "Add Folder…";
+pub const REMOVE_FOLDER: &str = "Remove from Sidebar";
+pub const BROWSE: &str = "Browse";
+pub const EMPTY_COLLECTION: &str = "Nothing has this color yet. Pick items and press its number, from 1 to 7.";
+pub const NOTHING_FOUND: &str = "Nothing here.";
+pub const UNKNOWN_VENDOR: &str = "Unknown";
+pub const SORT_BY: &str = "Sort by";
+pub const SORT_NAME: &str = "Name";
+pub const SORT_TYPE: &str = "Type";
+pub const SORT_LENGTH: &str = "Length";
+pub const SORT_MODIFIED: &str = "Date Modified";
+pub const TAG_EDITOR: &str = "Tag Editor";
+pub const TAG: &str = "Tag";
+pub const TAGS_OF_USER: &str = "User";
+pub const TAG_MIDI_CLIP: &str = "Clip/MIDI";
+pub const TAG_AUDIO_CLIP: &str = "Clip/Audio";
+pub const NEW_TAG: &str = "New tag";
+pub const ADD_TAG: &str = "Add Tag";
+pub const EDIT_TAGS: &str = "Edit Tags";
+pub const PICK_TO_TAG: &str = "Pick items to see and change their tags.";
+pub const ADD_LABEL: &str = "Add Label…";
+pub const RENAME_COLLECTION: &str = "Rename Collection";
+pub const LOAD: &str = "Load";
+pub const IMPORT_TRACKS: &str = "Import Tracks";
+pub const SHOW_IN_BROWSER: &str = "Show in Its Folder";
+pub const HOT_SWAP: &str = "Hot-Swap";
+pub const STOP_SWAPPING: &str = "Leave Hot-Swap";
+pub const CANNOT_SWAP: &str = "This cannot take the place of the device.";
+pub const NOT_A_PRESET: &str = "not a preset";
+pub const NOT_A_CLIP: &str = "there is no clip in it";
+pub const SAVE_TO_LIBRARY: &str = "Save to User Library…";
+pub const SAVE_PRESET_AS: &str = "Name of the preset";
+pub const SAVE_CLIP_AS: &str = "Name of the clip";
+pub const SAVE_DEFAULT_CLIP: &str = "Save Default Clip";
+pub const SAVE_DEFAULT_CLIP_TIP: &str = "New clips of this file will start with these settings";
+pub const REPLACE: &str = "Replace";
+pub const BROWSER_PREVIEW: &str = "Preview Items";
+pub const BROWSER_PREVIEW_TIP: &str = "Hear sounds and clips when they are picked";
+pub const RAW: &str = "Raw";
+pub const RAW_TIP: &str = "Preview at the original tempo, at once";
+pub const PREVIEW_VOLUME: &str = "Preview Volume";
+pub const SILENT: &str = "-inf dB";
+pub const NOTHING_HEARD: &str = "Preview Waveform";
+pub const UNDO_ADD_CLIP: &str = "Add Clip";
+pub const UNDO_IMPORT_TRACKS: &str = "Import Tracks";
+
+pub fn collection(c: u8) -> &'static str {
+    ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink"][usize::from(c.min(6))]
+}
+
+pub fn items(n: usize) -> String {
+    format!("{n} items")
+}
+
+pub fn decibels(db: f32) -> String {
+    format!("{db:.1} dB")
+}
+
+pub fn swapping(device: &str) -> String {
+    format!("Hot-Swap: {device}")
+}
+
+pub fn format_tag(format: &str) -> String {
+    format!("Format/{format}")
+}
+
+pub fn plugin_tag(category: &str) -> String {
+    format!("Plug-In/{category}")
+}
+
+/// An action, or a kind of thing, and its name.
+pub fn called(what: &str, name: &str) -> String {
+    format!("{what} {name}")
+}

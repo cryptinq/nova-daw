@@ -47,6 +47,7 @@ fn main() -> eframe::Result {
             nova.plugins = nova_ui::plugins::PluginHost::from_disk();
             nova.live = nova_ui::live::Live::from_disk();
             nova.places = nova_ui::places::Places::from_disk();
+            nova.browser = nova_ui::browser::Browser::from_disk();
             match &asked {
                 Some(path) => nova_ui::files::open(&mut nova, path),
                 None => nova_ui::files::start(&mut nova),

@@ -707,7 +707,11 @@ pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<TrackId>, 
         }
     }
     if !assets.is_empty() {
-        let mut placed = Vec::new();
+        let (mut placed, mut to_warp) = (Vec::new(), Vec::new());
+        // Settings that were kept for these files.
+        let kept = |a: &Asset| nova_project::load(&crate::load::default_clip(Path::new(&a.path))).ok();
+        let saved: std::collections::HashMap<String, Project> =
+            assets.iter().filter_map(|(a, _)| Some((a.path.clone(), kept(a)?))).collect();
         nova.history.edit(s::UNDO_IMPORT, |p| {
             // The track whose take lanes are written to.
             let owner = first.and_then(|f| p.lane(f)).map(|(t, _)| t.id).filter(|t| Some(*t) != first);
@@ -720,12 +724,18 @@ pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<TrackId>, 
                 let there = below.next().filter(|l| p.lane(*l).is_some_and(|(t, _)| t.kind == TrackKind::Audio));
                 let new = |p: &mut Project| owner.and_then(|t| comp::insert_lane(p, t));
                 let lane = there.or_else(|| new(p)).unwrap_or_else(|| edit::add_track(p, TrackKind::Audio, None));
+                let kept = saved.get(&asset.path);
                 if let Some(id) = edit::import_audio(p, lane, asset, at, &name) {
+                    if let Some(kept) = kept {
+                        nova_core::import::as_saved(p, id, kept);
+                    } else {
+                        to_warp.push(id);
+                    }
                     placed.push(id);
                 }
             }
         });
-        nova.view.to_warp.extend(&placed);
+        nova.view.to_warp.extend(to_warp);
         nova.arrange.selection = Selection::Clips(placed);
     }
     let first = first.and_then(|f| nova.project().lane(f)).map(|(t, _)| t.id);

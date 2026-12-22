@@ -40,6 +40,8 @@ pub struct Status {
     /// What is left of the count-in.
     pub count_in: Option<Ticks>,
     pub recording: bool,
+    /// Samples of what is pre-listened to that were heard.
+    pub cue: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +221,14 @@ impl Renderer {
         self.state.heard(node, tap, to);
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.running()
+    }
+
+    pub fn song_sample(&self) -> i64 {
+        self.song_sample
+    }
+
     pub fn plan(&self) -> &RenderPlan {
         &self.plan
     }
@@ -371,6 +381,7 @@ impl Renderer {
             late: self.late(),
             count_in: self.count_in.map(|c| Ticks((c.len.0 as f64 * c.left as f64 / c.of as f64).ceil() as i64)),
             recording: self.recording,
+            cue: None,
         };
         self.peak = [0.0; 2];
         s

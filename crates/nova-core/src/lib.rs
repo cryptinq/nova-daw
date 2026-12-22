@@ -9,6 +9,7 @@ pub mod drum_edit;
 pub mod edit;
 pub mod freeze;
 pub mod history;
+pub mod import;
 pub mod lead;
 pub mod midi;
 pub mod mixer;

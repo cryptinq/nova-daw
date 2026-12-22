@@ -40,6 +40,7 @@ fn view_json(nova: &Nova) -> Value {
             "compact": nova.device_view.compact.iter().map(|d| d.0).collect::<Vec<u64>>(),
         },
         "windows": nova.plugins.positions.iter().map(|(d, at)| (d.0.to_string(), *at)).collect::<HashMap<_, _>>(),
+        "browser": { "open": nova.browser.open, "width": nova.browser.width },
         "follow": a.follow.on,
         "export": nova.export.settings,
         "wave_zoom": a.wave_zoom,
@@ -107,6 +108,12 @@ fn apply_view(nova: &mut Nova, v: &Value) {
         let at = |v: &Value| Some((v[0].as_i64()? as i32, v[1].as_i64()? as i32));
         nova.plugins.positions = w.iter().filter_map(|(k, v)| Some((DeviceId(k.parse().ok()?), at(v)?))).collect();
     }
+    let b = &v["browser"];
+    if let Some(open) = b["open"].as_bool() {
+        let (lo, hi) = (crate::browser::MIN_WIDTH, crate::browser::MAX_WIDTH);
+        nova.browser.open = open;
+        nova.browser.width = b["width"].as_f64().map_or(crate::browser::DEFAULT_WIDTH, |w| w as f32).clamp(lo, hi);
+    }
     nova.export.settings = serde_json::from_value(v["export"].clone()).unwrap_or_default();
     nova.view.insert = Ticks(v["insert"].as_i64().unwrap_or(0));
 }
@@ -125,6 +132,8 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     nova.device_view = Default::default();
     nova.export = Default::default();
     nova.missing = Default::default();
+    nova.browser.swap = None;
+    crate::preview::stop(nova);
     nova.plugins.close_project();
     nova.media.close_project();
     nova.view.insert = Ticks::ZERO;
@@ -184,6 +193,13 @@ pub fn open_dialog(nova: &mut Nova) {
     }
     if let Some(path) = rfd::FileDialog::new().add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION]).pick_file() {
         open(nova, &path);
+    }
+}
+
+/// The same for a file that is known.
+pub fn open_asking(nova: &mut Nova, path: &Path) {
+    if confirm_discard(nova) {
+        open(nova, path);
     }
 }
 

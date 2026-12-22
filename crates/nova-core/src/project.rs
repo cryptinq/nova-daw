@@ -215,6 +215,14 @@ impl Project {
         (self.punch_in.then_some(b.start), self.punch_out.then_some(b.end()))
     }
 
+    /// Files that it plays.
+    pub fn used_assets(&self) -> std::collections::BTreeSet<AssetId> {
+        let clips = self.tracks.iter().flat_map(|t| t.all_lanes()).flat_map(|l| l.1);
+        let sampled = self.all_tracks().flat_map(|t| t.devices()).filter_map(|d| d.native()?.sample.as_ref());
+        let frozen = self.tracks.iter().filter_map(|t| Some(t.frozen.as_ref()?.asset));
+        clips.filter_map(|c| c.clip.audio()).map(|a| a.0).chain(sampled.map(|s| s.asset)).chain(frozen).collect()
+    }
+
     pub fn alloc_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id

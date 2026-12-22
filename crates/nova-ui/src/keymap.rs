@@ -48,6 +48,20 @@ pub enum Action {
     UngroupTracks,
     Solo,
     Arm,
+    ToggleBrowser,
+    /// Gives it the keyboard.
+    FocusBrowser,
+    SearchBrowser,
+    BrowserBack,
+    BrowserForward,
+    /// Puts in the song what is picked.
+    BrowserLoad,
+    BrowserListen,
+    BrowserEscape,
+    /// Collections, from 1; 0 takes out of all of them.
+    ItemColor(u8),
+    /// The browser looks for another device in place of this one.
+    HotSwap,
     ToggleDeviceView,
     /// From the Clip View to the Device View and back.
     SwapDetail,
@@ -159,6 +173,8 @@ pub enum Context {
     Clip,
     /// The Device View has it.
     Device,
+    /// The browser has it.
+    Browser,
 }
 
 /// How the key is matched.
@@ -204,6 +220,10 @@ const PAD_ROW: Modifiers = if cfg!(target_os = "macos") { CMD } else { Modifiers
 
 const fn dev(action: Action, mods: Modifiers, key: Key) -> Binding {
     Binding { action, context: Context::Device, key, mods, by: Match::Logical }
+}
+
+const fn brw(action: Action, mods: Modifiers, key: Key) -> Binding {
+    Binding { action, context: Context::Browser, key, mods, by: Match::Logical }
 }
 
 const fn quantize(key: Key, q: Quantization) -> Binding {
@@ -280,6 +300,23 @@ pub fn default_table() -> Vec<Binding> {
         bind(Action::Export, CMD_SHIFT, Key::R),
         Binding { by: Match::Physical, ..bind(Action::ToggleClipView, CMD_ALT, Key::Num3) },
         Binding { by: Match::Physical, ..bind(Action::ToggleDeviceView, CMD_ALT, Key::Num4) },
+        bind(Action::ToggleBrowser, CMD_ALT, Key::B),
+        Binding { by: Match::Physical, ..bind(Action::FocusBrowser, ALT, Key::Num5) },
+        bind(Action::SearchBrowser, CMD, Key::F),
+        bind(Action::BrowserBack, CMD, Key::OpenBracket),
+        bind(Action::BrowserForward, CMD, Key::CloseBracket),
+        brw(Action::BrowserLoad, NONE, Key::Enter),
+        brw(Action::BrowserListen, SHIFT, Key::Enter),
+        brw(Action::BrowserEscape, NONE, Key::Escape),
+        brw(Action::HotSwap, NONE, Key::Q),
+        brw(Action::SelectAll, CMD, Key::A),
+        brw(Action::Up, NONE, Key::ArrowUp),
+        brw(Action::Down, NONE, Key::ArrowDown),
+        brw(Action::ExtendUp, SHIFT, Key::ArrowUp),
+        brw(Action::ExtendDown, SHIFT, Key::ArrowDown),
+        brw(Action::Left, NONE, Key::ArrowLeft),
+        brw(Action::Right, NONE, Key::ArrowRight),
+        dev(Action::HotSwap, NONE, Key::Q),
         bind(Action::SwapDetail, SHIFT, Key::Tab),
         bind(Action::PluginWindows, CMD_ALT, Key::P),
         dev(Action::Delete, NONE, Key::Delete),
@@ -427,6 +464,9 @@ pub fn default_table() -> Vec<Binding> {
         arr(Action::ExtendUp, SHIFT, Key::ArrowUp),
         arr(Action::ExtendDown, SHIFT, Key::ArrowDown),
     ]);
+    let digits = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7];
+    let color = |(k, key)| Binding { by: Match::Physical, ..brw(Action::ItemColor(k), NONE, key) };
+    t.extend((0u8..).zip(digits).map(color));
     t
 }
 

@@ -79,12 +79,11 @@ pub fn put(n: &mut Native, asset: AssetId, frames: i64) {
 
 /// Files dropped from the system on this area, once.
 pub fn dropped(ui: &Ui, area: Rect) -> Vec<PathBuf> {
-    let (files, pos) = ui.input(|i| (i.raw.dropped_files.clone(), i.pointer.hover_pos()));
+    let (files, pos) = (crate::drops::files(ui.ctx()).1, ui.input(|i| i.pointer.hover_pos()));
     if files.is_empty() || !pos.is_some_and(|p| area.contains(p)) {
         return Vec::new();
     }
-    let paths = files.iter().map(|f| f.path().to_path_buf());
-    paths.filter(|p| nova_io::decode::is_audio_file(p)).collect()
+    files.into_iter().filter(|p| nova_io::decode::is_audio_file(p)).collect()
 }
 
 fn pick_file() -> Option<PathBuf> {

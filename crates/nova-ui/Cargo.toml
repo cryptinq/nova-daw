@@ -14,6 +14,7 @@ nova-engine = { path = "../nova-engine" }
 nova-dsp = { path = "../nova-dsp" }
 nova-io = { path = "../nova-io" }
 nova-plugins = { path = "../nova-plugins" }
+nova-library = { path = "../nova-library" }
 nova-project = { path = "../nova-project" }
 serde = { version = "1", features = ["derive"] }
 rfd = "0.18"

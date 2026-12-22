@@ -91,6 +91,14 @@ pub struct DeviceViewState {
 /// A list of chains: the rack, where it is, and where each chain is.
 pub type ChainList = (DeviceId, Rect, Vec<(DeviceId, Rect)>);
 
+/// What is put there.
+#[derive(Debug, Clone)]
+pub enum New {
+    Kind(DeviceKind),
+    /// The device of a preset, with its files.
+    Preset(Box<Project>),
+}
+
 /// Where devices go.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Spot {
@@ -382,6 +390,11 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
                 }
             }
         }
+        Action::HotSwap => {
+            if let Some(id) = ids.last() {
+                crate::browser::hot_swap(nova, *id);
+            }
+        }
         Action::GroupTracks => group(nova, &ids, false),
         Action::UngroupTracks => ungroup(nova, &ids),
         Action::Rename => {
@@ -412,9 +425,13 @@ pub fn add_native(nova: &mut Nova, model: Model) {
 }
 
 pub fn add_device(nova: &mut Nova, kind: DeviceKind) {
-    let Some(track) = shown_track(nova) else { return };
-    let spot = insertion(nova, track);
-    add_at(nova, spot, kind);
+    add_new(nova, &New::Kind(kind));
+}
+
+/// On the shown track, after what is selected.
+pub fn add_new(nova: &mut Nova, new: &New) -> Option<DeviceId> {
+    let spot = insertion(nova, shown_track(nova)?);
+    add_at(nova, spot, new)
 }
 
 /// The track a place is on.
@@ -426,9 +443,20 @@ fn track_at(p: &Project, spot: Spot) -> Option<TrackId> {
 }
 
 /// Adds a device somewhere, and selects it.
-fn add_at(nova: &mut Nova, spot: Spot, kind: DeviceKind) {
-    let Some(track) = track_at(nova.project(), spot) else { return };
-    let (instrument, window) = (kind.is_instrument(), matches!(kind, DeviceKind::Plugin(_)));
+pub fn add_at(nova: &mut Nova, spot: Spot, what: &New) -> Option<DeviceId> {
+    let track = track_at(nova.project(), spot)?;
+    let first = match what {
+        New::Kind(k) => k,
+        New::Preset(p) => &p.tracks.first()?.chain.first()?.kind,
+    };
+    let (instrument, window) = (first.role() == Kind::Instrument, matches!(first, DeviceKind::Plugin(_)));
+    let put = |p: &mut Project, home: Home, at: usize| match what {
+        New::Kind(k) => edit::insert_device(p, home, at, k.clone()),
+        New::Preset(q) => {
+            let devices = nova_core::import::devices(p, q);
+            edit::paste_devices(p, &devices, home, at).first().copied()
+        }
+    };
     let mut new = None;
     let alone = nova.mixer.exclusive_arm;
     nova.history.edit(s::UNDO_ADD_DEVICE, |p| {
@@ -438,16 +466,16 @@ fn add_at(nova: &mut Nova, spot: Spot, kind: DeviceKind) {
         };
         let arm = alone && instrument && p.track(track).as_ref().is_some_and(empty);
         new = match spot {
-            Spot::In(home, at) => edit::insert_device(p, home, at, kind),
+            Spot::In(home, at) => put(p, home, at),
             Spot::Pad(r, note) => pad_chain(p, r, note).and_then(|(c, made)| {
-                let new = edit::insert_device(p, Home::Chain(c), usize::MAX, kind);
+                let new = put(p, Home::Chain(c), usize::MAX);
                 if new.is_none() && made {
                     rack_edit::delete_chains(p, &[c]);
                 }
                 new
             }),
             Spot::NewChain(r) => rack_edit::add_chain(p, r, false).and_then(|c| {
-                let new = edit::insert_device(p, Home::Chain(c), 0, kind);
+                let new = put(p, Home::Chain(c), 0);
                 if new.is_none() {
                     rack_edit::delete_chains(p, &[c]);
                 }
@@ -464,6 +492,15 @@ fn add_at(nova: &mut Nova, spot: Spot, kind: DeviceKind) {
         if window && nova.plugins.prefs.auto_open {
             nova.plugins.want_window(new, false);
         }
+    }
+    new
+}
+
+/// Where a device would go at a point of the window, with the line or the frame that shows it.
+pub fn spot_at(nova: &Nova, ui: &Ui, pos: egui::Pos2) -> Option<Spot> {
+    match drop_at(nova, ui, pos, false)? {
+        Drop::Devices(spot) => Some(spot),
+        Drop::Chains(..) => None,
     }
 }
 
@@ -629,7 +666,7 @@ fn drop_files(nova: &mut Nova, ui: &Ui, area: Rect) {
         let Some(Drop::Devices(spot)) = drop_at(nova, ui, pos, false) else { return };
         for path in paths {
             let before = nova.device_view.selected.clone();
-            add_at(nova, spot, DeviceKind::Native(Box::new(Native::new(Model::Sampler))));
+            add_at(nova, spot, &New::Kind(DeviceKind::Native(Box::new(Native::new(Model::Sampler)))));
             let new = nova.device_view.selected.first().copied().filter(|_| nova.device_view.selected != before);
             match new.map(|id| crate::sampler_view::load(nova, id, &path)) {
                 Some(Err(e)) => nova.view.message = e,
@@ -698,7 +735,7 @@ fn title(p: &Project, d: &Device) -> String {
     d.native().and_then(|n| crate::sampler_view::sample_name(p, n)).unwrap_or_else(|| name(d))
 }
 
-fn name(d: &Device) -> String {
+pub fn name(d: &Device) -> String {
     params::device_name(d)
 }
 
@@ -869,6 +906,17 @@ fn title_menu(nova: &mut Nova, back: &egui::Response, id: DeviceId) {
                 run(nova, action);
                 ui.close();
             }
+        }
+        ui.separator();
+        let swap = nova.keymap.shortcut(Action::HotSwap).unwrap_or_default();
+        if ui.add(egui::Button::new(s::HOT_SWAP).shortcut_text(swap)).clicked() {
+            crate::browser::hot_swap(nova, id);
+            ui.close();
+        }
+        if nova.places.library.is_some() && ui.button(s::SAVE_TO_LIBRARY).clicked() {
+            let name = find_device(nova.project(), id).map(|(_, d)| name(d)).unwrap_or_default();
+            nova.browser.naming = Some(crate::browser::Naming::Preset(id, name));
+            ui.close();
         }
         let drums = selected(nova);
         let role = |d: &DeviceId| find_device(nova.project(), *d).map(|(_, d)| d.kind.role());
@@ -1410,7 +1458,7 @@ fn add_button(nova: &mut Nova, ui: &mut Ui, spot: Spot, chain: &str) {
                 (Spot::In(home, _), Some(Spot::In(h, i))) if home == h => Spot::In(home, i),
                 _ => spot,
             };
-            add_at(nova, spot, kind);
+            add_at(nova, spot, &New::Kind(kind));
             ui.close();
         }
     });

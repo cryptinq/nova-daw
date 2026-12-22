@@ -62,10 +62,15 @@ pub fn ready(data: &AudioData, rate: u32) -> Result<Decoded, String> {
 }
 
 fn run(j: &Job) -> Result<Decoded, String> {
-    let d = nova_io::decode::decode(&j.path)?;
-    let peaks = Arc::new(nova_io::decode::peaks(&j.path, &d));
-    let data = Arc::new(nova_io::decode::resample(&d, j.rate)?);
-    let sounds = Arc::new(nova_io::decode::analysis(&j.path, &d));
+    read(&j.path, j.rate)
+}
+
+/// Reads a file, for the engine at `rate`.
+pub fn read(path: &Path, rate: u32) -> Result<Decoded, String> {
+    let d = nova_io::decode::decode(path)?;
+    let peaks = Arc::new(nova_io::decode::peaks(path, &d));
+    let data = Arc::new(nova_io::decode::resample(&d, rate)?);
+    let sounds = Arc::new(nova_io::decode::analysis(path, &d));
     Ok((data, peaks, sounds))
 }
 

@@ -172,6 +172,11 @@ impl PluginHost {
         self.rack.retry();
     }
 
+    /// Changes with the catalog.
+    pub fn catalog_version(&self) -> u64 {
+        self.catalog_version
+    }
+
     pub fn window_open(&self, id: DeviceId) -> bool {
         self.shown.contains(&id)
     }

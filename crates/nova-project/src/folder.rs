@@ -10,7 +10,7 @@ use nova_core::project::Project;
 pub const SAMPLES: &str = "Samples";
 pub const IMPORTED: &str = "Imported";
 pub const BACKUP: &str = "Backup";
-const SUFFIX: &str = " Project";
+pub const SUFFIX: &str = " Project";
 /// Earlier versions kept.
 const KEPT: usize = 10;
 
@@ -46,10 +46,7 @@ pub fn absolute(p: &mut Project, dir: &Path) {
 
 /// Files the project plays. Those that were removed stay known until it is saved.
 pub fn used(p: &Project) -> BTreeSet<AssetId> {
-    let clips = p.tracks.iter().flat_map(|t| t.all_lanes()).flat_map(|l| l.1);
-    let sampled = p.all_tracks().flat_map(|t| t.devices()).filter_map(|d| d.native()?.sample.as_ref());
-    let frozen = p.tracks.iter().filter_map(|t| Some(t.frozen.as_ref()?.asset));
-    clips.filter_map(|c| c.clip.audio()).map(|a| a.0).chain(sampled.map(|s| s.asset)).chain(frozen).collect()
+    p.used_assets()
 }
 
 /// Files it plays that are not there.

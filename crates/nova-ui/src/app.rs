@@ -197,6 +197,7 @@ pub struct Nova {
     pub media: crate::media::Media,
     pub export: crate::export::Export,
     pub places: crate::places::Places,
+    pub browser: crate::browser::Browser,
     pub missing: crate::missing::Missing,
     /// What is being done apart: nothing else is, meanwhile.
     pub work: Option<crate::work::Work>,
@@ -241,6 +242,7 @@ impl Nova {
             media: crate::media::Media::default(),
             export: Default::default(),
             places: Default::default(),
+            browser: Default::default(),
             missing: Default::default(),
             work: None,
             audio,
@@ -290,6 +292,7 @@ impl Nova {
     /// The device was reopened with a new engine, which knows nothing of the last plans.
     pub fn engine_replaced(&mut self) {
         crate::record::engine_replaced(self);
+        crate::preview::engine_replaced(self);
         self.compiler.engine_replaced();
         self.sent_revision = None;
     }
@@ -398,6 +401,20 @@ impl Nova {
             Action::SaveDefault => crate::places::save_template(self, None),
             Action::SaveTemplate => self.view.template = Some(String::new()),
             Action::Export => crate::export::ask(self),
+            Action::ToggleBrowser => {
+                self.browser.open = !self.browser.open;
+                self.view.focus = if self.browser.open { Context::Browser } else { Context::Arrangement };
+            }
+            Action::FocusBrowser => (self.browser.open, self.view.focus) = (true, Context::Browser),
+            Action::SearchBrowser => {
+                (self.browser.open, self.browser.to_search) = (true, true);
+                self.view.focus = Context::Browser;
+                // A search that starts looks everywhere.
+                if self.browser.query.is_open() {
+                    self.browser.go(nova_library::Place::All);
+                }
+            }
+            Action::BrowserBack | Action::BrowserForward => self.browser.step(action == Action::BrowserBack),
             Action::ToggleClipView => {
                 self.clip_view.open = !self.clip_view.open;
                 self.view.focus = Context::Arrangement;
@@ -425,6 +442,7 @@ impl Nova {
             Action::MixerReturns => self.mixer.returns = !self.mixer.returns,
             other if self.view.focus == Context::Clip && crate::clip_view::run(self, other) => {}
             other if self.view.focus == Context::Device && crate::device_view::run(self, other) => {}
+            other if self.view.focus == Context::Browser && crate::browser::run(self, other) => {}
             other => crate::commands::run(self, other),
         }
     }
@@ -469,6 +487,7 @@ impl Nova {
         crate::plugins::update(self, &ctx);
         crate::missing::update(self, &ctx);
         crate::places::update(self);
+        crate::browser::update(self, &ctx);
         self.title(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !crate::files::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -486,6 +505,14 @@ impl Nova {
             .exact_size(theme::STATUS_BAR_HEIGHT)
             .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
             .show(ui, |ui| self.status_bar(ui));
+        if self.browser.open {
+            egui::Panel::left("browser")
+                .exact_size(self.browser.width)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(th.panel))
+                .show(ui, |ui| crate::browser_view::show(self, ui));
+        }
         if self.device_view.open {
             egui::Panel::bottom("device-view")
                 .exact_size(self.device_view.height)
@@ -524,6 +551,9 @@ impl Nova {
             }
             crate::arrange::show(self, ui, rect);
         });
+        crate::browser::drop(self, ui);
+        crate::browser_view::ghost(self, ui);
+        crate::browser_view::window(self, &ctx);
         if self.view.settings_open {
             settings::window(self, &ctx);
         }
@@ -535,7 +565,7 @@ impl Nova {
         crate::work::window(self, &ctx);
         crate::live::update(self, &ctx);
         self.sync_plan();
-        if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 {
+        if self.status.playing || self.audio.device().is_some() || self.media.busy() > 0 || self.browser.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
@@ -569,6 +599,7 @@ impl Nova {
                     (Action::ToggleDeviceView, self.device_view.open, strings::DEVICE_VIEW, strings::DEVICE_VIEW_TIP),
                     (Action::ToggleClipView, self.clip_view.open, strings::CLIP_VIEW, strings::CLIP_VIEW_TIP),
                     (Action::ToggleMixer, self.mixer.open, strings::MIXER, strings::MIXER_TIP),
+                    (Action::ToggleBrowser, self.browser.open, strings::BROWSER, strings::BROWSER_TIP),
                 ] {
                     let tip = match self.keymap.shortcut(action) {
                         Some(k) => format!("{tip} ({k})"),

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use nova_core::time::Ticks;
 
 use crate::capture::{Entry, Packet};
+use crate::cue::{Cue, Listen};
 use crate::live::{LiveEvent, OutEvent};
 use crate::plan::PlanUpdate;
 use crate::render::{InputPeaks, Renderer, Status};
@@ -36,6 +37,11 @@ pub enum Command {
     /// Counts this long before the song starts; follows [`Command::Play`].
     CountIn(Ticks),
     Record(bool),
+    /// Pre-listens to something.
+    Listen(Listen),
+    /// Stops pre-listening.
+    Hush,
+    CueGain(f32),
 }
 
 impl Command {
@@ -51,6 +57,8 @@ impl Command {
             Command::Slice(s) => r.set_slice(s),
             Command::CountIn(t) => r.count_in(t),
             Command::Record(on) => r.record(on),
+            // Not for the song: see [`AudioEngine`].
+            Command::Listen(_) | Command::Hush | Command::CueGain(_) => {}
         }
         None
     }
@@ -59,6 +67,7 @@ impl Command {
 #[derive(Debug)]
 pub struct AudioEngine {
     renderer: Renderer,
+    cue: Cue,
     commands: rtrb::Consumer<Command>,
     retired: rtrb::Producer<PlanUpdate>,
     status: triple_buffer::Input<Status>,
@@ -96,6 +105,7 @@ pub fn engine(plan: PlanUpdate) -> (AudioEngine, EngineHandle) {
     let (op, oc) = rtrb::RingBuffer::new(MIDI_QUEUE);
     let (gp, gc) = rtrb::RingBuffer::new(LOG_QUEUE);
     let (tp, tc) = rtrb::RingBuffer::new(TAPE_QUEUE);
+    let cue = Cue::new(plan.plan.rate);
     let mut renderer = Renderer::new(plan);
     renderer.set_tape(tp);
     let inputs = renderer.input_peaks();
@@ -103,6 +113,7 @@ pub fn engine(plan: PlanUpdate) -> (AudioEngine, EngineHandle) {
     (
         AudioEngine {
             renderer,
+            cue,
             commands: cc,
             retired: rp,
             status: si,
@@ -129,12 +140,22 @@ impl AudioEngine {
         let rate = f64::from(self.renderer.plan().rate);
         self.renderer.lag = frames as i64 + (self.output_latency.as_secs_f64() * rate).round() as i64;
         while let Ok(cmd) = self.commands.peek() {
-            // A plan is only taken when the old one can be handed back.
-            if matches!(cmd, Command::Plan(_)) && self.retired.is_full() {
+            // A plan is only taken when the old one can be handed back; one more place is for
+            // what is pre-listened to.
+            if matches!(cmd, Command::Plan(_) | Command::Listen(_) | Command::Hush) && self.retired.slots() < 2 {
                 break;
             }
             let Ok(cmd) = self.commands.pop() else { break };
-            if let Some(old) = cmd.run(&mut self.renderer) {
+            let old = match cmd {
+                Command::Listen(l) => self.cue.listen(l),
+                Command::Hush => self.cue.stop(),
+                Command::CueGain(g) => {
+                    self.cue.set_gain(g);
+                    None
+                }
+                cmd => cmd.run(&mut self.renderer),
+            };
+            if let Some(old) = old {
                 // Cannot fail: checked above.
                 let _ = self.retired.push(old);
             }
@@ -148,7 +169,13 @@ impl AudioEngine {
             self.renderer.play_live(frame.min(frames.saturating_sub(1)), e);
         }
         self.renderer.input_lag = self.input_lag;
+        if !self.retired.is_full()
+            && let Some(old) = self.cue.prepare(&self.renderer)
+        {
+            let _ = self.retired.push(old);
+        }
         self.renderer.process_duplex(input, inputs, out, channels);
+        self.cue.add(out, channels);
         let log = &mut self.log;
         self.renderer.drain_log(|e| log.push(e).is_ok());
         let late = self.renderer.plan().graph.latency;
@@ -158,7 +185,7 @@ impl AudioEngine {
             // Full: nobody listens to the ports.
             let _ = self.midi_out.push(e);
         }
-        let st = self.renderer.take_status();
+        let st = Status { cue: self.cue.position(), ..self.renderer.take_status() };
         self.status.write(st);
     }
 

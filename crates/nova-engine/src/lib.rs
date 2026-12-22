@@ -7,6 +7,7 @@ pub mod automation;
 pub mod capture;
 pub mod chain;
 pub mod clip;
+pub mod cue;
 pub mod graph;
 pub mod live;
 pub mod native;

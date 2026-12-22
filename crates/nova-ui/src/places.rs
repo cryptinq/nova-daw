@@ -19,6 +19,9 @@ pub struct Places {
     /// The User Library. `None`: nothing is kept (tests).
     pub library: Option<PathBuf>,
     pub folders: Vec<PathBuf>,
+    /// Where plug-ins of this system keep their presets.
+    #[serde(skip)]
+    pub plugin_presets: Option<PathBuf>,
     #[serde(skip)]
     saved: Option<(PathBuf, Box<Places>)>,
 }
@@ -29,12 +32,26 @@ fn default_library() -> Option<PathBuf> {
     Some(music.join("Nova").join("User Library"))
 }
 
+/// The user's folder of VST3 presets, by the VST3 documentation.
+fn plugin_presets() -> Option<PathBuf> {
+    let dirs = directories::UserDirs::new()?;
+    let own = if cfg!(target_os = "macos") {
+        dirs.home_dir().join("Library/Audio/Presets")
+    } else if cfg!(target_os = "windows") {
+        dirs.document_dir()?.join("VST3 Presets")
+    } else {
+        dirs.home_dir().join(".vst3/presets")
+    };
+    Some(own)
+}
+
 impl Places {
     pub fn from_disk() -> Places {
         let file = settings_file("places.json");
         let read = file.as_ref().and_then(|f| std::fs::read(f).ok());
         let mut p: Places = read.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         p.library = p.library.or_else(default_library);
+        p.plugin_presets = plugin_presets().filter(|d| d.is_dir());
         p.saved = file.map(|f| (f, Box::new(p.clone())));
         p
     }
