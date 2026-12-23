@@ -175,6 +175,7 @@ Lancement : `pw-jack cargo run --release -p nova-app`. Installeurs : `cargo xtas
 ## Fenêtre, thèmes et démarrage
 
 - Lancer Nova depuis le menu : le splash, puis la fenêtre avec la barre de titre du bureau. L'agrandir, la réduire, la mettre en plein écran.
+- Avec deux écrans, lancer Nova depuis l'un puis depuis l'autre : le splash et la fenêtre s'ouvrent sur l'écran où est la souris.
 - Modifier un morceau, `Ctrl+N`, bouger la souris 20 secondes sur la question, répondre : Nova reste ouvert. Pareil avec « Save As… » et « Add Folder… ».
 - Double-cliquer sous les pistes : une piste MIDI. Double-cliquer sur elle : un clip.
 - Réglages, « Display & Input » : « New Theme », changer des couleurs, fermer et rouvrir Nova. « Import Theme… » avec un `.ask`.

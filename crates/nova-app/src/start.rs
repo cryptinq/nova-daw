@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{IconData, Ui, Vec2, ViewportBuilder, ViewportCommand, vec2};
+use eframe::egui::{IconData, Rect, Ui, Vec2, ViewportBuilder, ViewportCommand, pos2, vec2};
 use nova_core::project::Project;
 use nova_ui::app::Nova;
 use nova_ui::{prefs::Prefs, splash, strings as s};
@@ -25,7 +25,8 @@ const STEPS: [&str; 6] = [
     s::LOADING_DONE,
 ];
 
-/// The window starts as the splash, and becomes the one of the song.
+/// The window starts as the splash, and becomes the one of the song. It asks for no position: the
+/// desktop puts it on the screen in use, which a program cannot always know.
 pub fn window(icon: IconData) -> ViewportBuilder {
     ViewportBuilder::default()
         .with_title("Nova")
@@ -35,9 +36,26 @@ pub fn window(icon: IconData) -> ViewportBuilder {
         .with_inner_size(splash::SIZE)
 }
 
+/// The screen the window is on, in points. Its corner is not zero when there are several.
+fn screen(ctx: &eframe::egui::Context, frame: &eframe::Frame) -> Option<Rect> {
+    let window = frame.winit_window()?;
+    let (at, size) = (window.outer_position().ok()?, window.outer_size());
+    let (x, y) = (at.x + size.width as i32 / 2, at.y + size.height as i32 / 2);
+    let px = ctx.pixels_per_point();
+    window
+        .available_monitors()
+        .map(|m| (m.position(), m.size()))
+        .find(|(p, s)| (p.x..p.x + s.width as i32).contains(&x) && (p.y..p.y + s.height as i32).contains(&y))
+        .map(|(p, s)| {
+            let size = vec2(s.width as f32, s.height as f32) / px;
+            Rect::from_min_size(pos2(p.x as f32 / px, p.y as f32 / px), size)
+        })
+}
+
 pub struct Starting {
     since: Instant,
     frames: u32,
+    centred: bool,
     /// Steps that are done.
     done: usize,
     /// The bar, which catches up with `done`.
@@ -53,6 +71,7 @@ impl Starting {
         Starting {
             since: Instant::now(),
             frames: 0,
+            centred: false,
             done: 0,
             shown: 0.0,
             asked,
@@ -63,7 +82,7 @@ impl Starting {
     }
 
     /// The application, once it is ready.
-    pub fn ui(&mut self, ui: &mut Ui) -> Option<Nova> {
+    pub fn ui(&mut self, ui: &mut Ui, frame: &eframe::Frame) -> Option<Nova> {
         let ctx = ui.ctx().clone();
         ctx.request_repaint();
         self.frames += 1;
@@ -71,6 +90,14 @@ impl Starting {
             // Fonts take effect on the next frame.
             nova_ui::theme::install(&ctx);
             return None;
+        }
+        // Once the desktop has put it somewhere.
+        if !self.centred && self.frames > 2 {
+            self.centred = true;
+            if let Some(on) = screen(&ctx, frame) {
+                let at = on.center() - splash::SIZE / 2.0;
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(at));
+            }
         }
         let last = STEPS.len() - 1;
         let part = self.done as f32 / last as f32;
@@ -86,7 +113,7 @@ impl Starting {
         if self.done < last || waits {
             return None;
         }
-        self.grow(&ctx);
+        self.grow(&ctx, frame);
         self.nova.take()
     }
 
@@ -129,18 +156,22 @@ impl Starting {
         }
     }
 
-    fn grow(&self, ctx: &eframe::egui::Context) {
+    fn grow(&self, ctx: &eframe::egui::Context, frame: &eframe::Frame) {
         let send = |c| ctx.send_viewport_cmd(c);
         send(ViewportCommand::Decorations(true));
         send(ViewportCommand::MinInnerSize(LEAST));
-        let screen = ctx.input(|i| i.viewport().monitor_size).filter(|m| m.x > 1.0 && m.y > 1.0);
-        let size = screen.map_or(SIZE, |m| SIZE.min(m));
+        let on = screen(ctx, frame);
+        // A window of Wayland knows the size of its screen, but not where it is.
+        let room = on.map(|on| on.size()).or_else(|| ctx.input(|i| i.viewport().monitor_size));
+        let room = room.filter(|m| m.x > 1.0 && m.y > 1.0);
+        let size = room.map_or(SIZE, |m| SIZE.min(m));
         send(ViewportCommand::InnerSize(size));
-        match screen {
-            // It would not leave room for the panels of the desktop.
-            Some(m) if m.x <= SIZE.x + 200.0 || m.y <= SIZE.y + 200.0 => send(ViewportCommand::Maximized(true)),
-            Some(m) => send(ViewportCommand::OuterPosition(((m - size) / 2.0).to_pos2())),
-            None => {}
+        if let Some(on) = on {
+            send(ViewportCommand::OuterPosition(on.center() - size / 2.0));
+        }
+        // It would not leave room for the panels of the desktop.
+        if room.is_some_and(|m| m.x <= SIZE.x + 200.0 || m.y <= SIZE.y + 200.0) {
+            send(ViewportCommand::Maximized(true));
         }
     }
 }

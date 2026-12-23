@@ -7,3 +7,4 @@ Constat (22 et 23/12/2026) : Nova disparaissait, `WL: error in client communicat
 - Mesure, dans un GNOME 43 isolé, question ouverte et souris agitée 15 s : l'ancienne version meurt à la réponse, la nouvelle continue sous Wayland et X11. Processus gelé 30 s : Wayland le tue, X11 non.
 - Coût : pas de zoom par pincement, et une image agrandie par GNOME si l'échelle de l'écran est fractionnaire.
 - Une panique ou une erreur de fenêtre est écrite dans `crash.log`, à côté de `settings.json`.
+- Nova ne demande pas de position : le bureau ouvre le splash sur l'écran actif (celui du pointeur sous GNOME), puis Nova se centre sur cet écran. Mesuré avec deux écrans, dans les deux sens.

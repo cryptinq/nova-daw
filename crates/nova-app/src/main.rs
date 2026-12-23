@@ -18,7 +18,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
         match self {
             App::Starting(s) => {
-                if let Some(nova) = s.ui(ui) {
+                if let Some(nova) = s.ui(ui, frame) {
                     *self = App::Running(Box::new(nova));
                 }
             }
@@ -47,7 +47,6 @@ fn options() -> eframe::NativeOptions {
         // Ctrl+C, X and V are for clips and notes too: the keymap has them.
         clipboard_shortcuts: false,
         viewport: start::window(icon.unwrap_or_default()),
-        centered: true,
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
