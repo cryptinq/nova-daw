@@ -14,7 +14,7 @@ jobs:
     name: check (Ubuntu 24.04)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: System packages
         run: |
           sudo apt-get update
@@ -36,23 +36,23 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
 
   plugin-bench:
     name: plugin bench (Ubuntu 24.04)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Reference plug-ins
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             dragonfly-reverb-vst3 dpf-plugins-vst3 zam-plugins dpf-plugins-vst zynaddsubfx-vst \
-            libx11-dev libxcb1-dev libasound2-dev libjack-jackd2-dev libpipewire-0.3-dev \
+            libx11-dev libxcb1-dev libasound2-dev libdbus-1-dev libjack-jackd2-dev libpipewire-0.3-dev \
             xvfb libgl1-mesa-dri
           sudo apt-get install -y --no-install-recommends lsp-plugins-vst3 \
             || sudo apt-get install -y --no-install-recommends -t noble-backports lsp-plugins-vst3
@@ -67,7 +67,7 @@ jobs:
     name: canvas snapshots (Ubuntu 24.04)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: System packages
         run: |
           sudo apt-get update

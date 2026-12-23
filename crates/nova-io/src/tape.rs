@@ -519,7 +519,8 @@ mod tests {
     #[test]
     fn a_disk_that_refuses_is_told_once() {
         let mut w = Writer::new(48_000);
-        w.setup.dir = PathBuf::from("/proc/nova");
+        // No system makes a folder inside a file.
+        w.setup.dir = std::env::current_exe().unwrap().join("nova");
         w.push(&Packet::new(0, Packed::Record(true)));
         feed(&mut w, 0, 12_800, 0);
         assert!(w.take_error().is_some() && w.take_error().is_none() && w.reels().is_empty());
