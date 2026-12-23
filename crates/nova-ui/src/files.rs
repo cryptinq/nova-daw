@@ -11,8 +11,11 @@ use nova_core::time::Ticks;
 use nova_project::midi_file::{self, MidiFile};
 use serde_json::{Value, json};
 
+use rfd::AsyncFileDialog;
+
 use crate::app::Nova;
 use crate::arrange::{ArrangeState, Selection};
+use crate::ask::{self, Kind};
 use crate::strings as s;
 
 fn view_json(nova: &Nova) -> Value {
@@ -141,36 +144,36 @@ fn replace(nova: &mut Nova, project: Project, file: Option<PathBuf>) {
     nova.saved_revision = nova.history.revision();
 }
 
-/// Asks to save unsaved changes. Returns `false` if the user cancelled.
-fn confirm_discard(nova: &mut Nova) -> bool {
+/// Asks to save unsaved changes. `then` runs unless the user cancels.
+fn confirm_discard(nova: &mut Nova, then: impl FnOnce(&mut Nova) + 'static) {
     if !nova.is_dirty() {
-        return true;
+        return then(nova);
     }
-    let answer = rfd::MessageDialog::new()
-        .set_title("Nova")
-        .set_description(s::SAVE_CHANGES)
-        .set_buttons(rfd::MessageButtons::YesNoCancel)
-        .show();
-    match answer {
-        rfd::MessageDialogResult::Yes => {
-            save(nova, false);
-            !nova.is_dirty()
-        }
-        rfd::MessageDialogResult::No => true,
-        _ => false,
-    }
+    ask::question(nova, s::SAVE_CHANGES, &[s::SAVE_PROJECT, s::DONT_SAVE, s::CANCEL], |nova, answer| match answer {
+        0 => save_then(nova, false, |nova| {
+            if !nova.is_dirty() {
+                then(nova);
+            }
+        }),
+        1 => then(nova),
+        _ => {}
+    });
 }
 
-/// The window is about to close.
+/// The window is about to close. `false`: not yet, there is something to ask.
 pub fn may_close(nova: &mut Nova) -> bool {
-    confirm_discard(nova)
+    if nova.view.leaving || !nova.is_dirty() {
+        return true;
+    }
+    if !nova.asking.busy() {
+        confirm_discard(nova, |nova| nova.view.leaving = true);
+    }
+    false
 }
 
 /// An empty project, or the default one of the user.
 pub fn new(nova: &mut Nova) {
-    if confirm_discard(nova) {
-        start(nova);
-    }
+    confirm_discard(nova, start);
 }
 
 pub fn start(nova: &mut Nova) {
@@ -182,25 +185,21 @@ pub fn start(nova: &mut Nova) {
 
 /// A project that starts as a template.
 pub fn new_from(nova: &mut Nova, template: &Path) {
-    if confirm_discard(nova) {
-        load(nova, template, false);
-    }
+    let template = template.to_path_buf();
+    confirm_discard(nova, move |nova| load(nova, &template, false));
 }
 
 pub fn open_dialog(nova: &mut Nova) {
-    if !confirm_discard(nova) {
-        return;
-    }
-    if let Some(path) = rfd::FileDialog::new().add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION]).pick_file() {
-        open(nova, &path);
-    }
+    confirm_discard(nova, |nova| {
+        let dialog = AsyncFileDialog::new().add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION]);
+        ask::path(nova, Kind::Open, dialog, |nova, path| open(nova, &path));
+    });
 }
 
 /// The same for a file that is known.
 pub fn open_asking(nova: &mut Nova, path: &Path) {
-    if confirm_discard(nova) {
-        open(nova, path);
-    }
+    let path = path.to_path_buf();
+    confirm_discard(nova, move |nova| open(nova, &path));
 }
 
 pub fn open(nova: &mut Nova, path: &Path) {
@@ -221,36 +220,47 @@ fn load(nova: &mut Nova, path: &Path, keep: bool) {
     }
 }
 
-fn ask_where(nova: &Nova) -> Option<PathBuf> {
+fn ask_where(nova: &mut Nova, then: impl FnOnce(&mut Nova, PathBuf) + 'static) {
     let name = nova.view.file.as_ref().and_then(|f| f.file_name());
     let name =
         name.map_or(format!("{}.{}", s::UNTITLED, nova_project::EXTENSION), |n| n.to_string_lossy().into_owned());
-    let mut ask = rfd::FileDialog::new().add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION]).set_file_name(name);
+    let mut dialog =
+        AsyncFileDialog::new().add_filter(s::PROJECT_FILES, &[nova_project::EXTENSION]).set_file_name(name);
     if let Some(dir) = nova.view.file.as_ref().and_then(|f| f.parent()) {
-        ask = ask.set_directory(dir);
+        dialog = dialog.set_directory(dir);
     }
-    let mut p = ask.save_file()?;
-    if p.extension().is_none_or(|e| e != nova_project::EXTENSION) {
-        p = PathBuf::from(format!("{}.{}", p.display(), nova_project::EXTENSION));
-    }
-    Some(nova_project::folder::place(&p))
+    ask::path(nova, Kind::Save, dialog, |nova, mut p| {
+        if p.extension().is_none_or(|e| e != nova_project::EXTENSION) {
+            p = PathBuf::from(format!("{}.{}", p.display(), nova_project::EXTENSION));
+        }
+        then(nova, nova_project::folder::place(&p));
+    });
 }
 
 /// Saves to the current file, or asks where (`as_new`, or never saved).
 pub fn save(nova: &mut Nova, as_new: bool) {
-    let path = nova.view.file.clone().filter(|_| !as_new).or_else(|| ask_where(nova));
-    if let Some(path) = path {
+    save_then(nova, as_new, |_| {});
+}
+
+fn save_then(nova: &mut Nova, as_new: bool, then: impl FnOnce(&mut Nova) + 'static) {
+    if let Some(path) = nova.view.file.clone().filter(|_| !as_new) {
         save_to(nova, &path);
+        return then(nova);
     }
+    ask_where(nova, |nova, path| {
+        save_to(nova, &path);
+        then(nova);
+    });
 }
 
 /// Saves elsewhere, and goes on with the current file.
 pub fn save_copy(nova: &mut Nova) {
-    let Some(path) = ask_where(nova) else { return };
-    nova.view.message = match write(nova, &path) {
-        Ok(()) => s::saved(&path.display().to_string()),
-        Err(e) => format!("{}: {e}", path.display()),
-    };
+    ask_where(nova, |nova, path| {
+        nova.view.message = match write(nova, &path) {
+            Ok(()) => s::saved(&path.display().to_string()),
+            Err(e) => format!("{}: {e}", path.display()),
+        };
+    });
 }
 
 /// Writes the project as it is, keeping the version that was there.
@@ -303,14 +313,28 @@ pub fn is_midi(path: &Path) -> bool {
     path.extension().is_some_and(|e| MIDI_EXTENSIONS.iter().any(|m| e.eq_ignore_ascii_case(m)))
 }
 
-/// Whether the song takes the tempo and the signatures of a MIDI file.
-pub fn ask_for_time() -> bool {
-    let answer = rfd::MessageDialog::new()
-        .set_title("Nova")
-        .set_description(s::IMPORT_TIME)
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show();
-    answer == rfd::MessageDialogResult::Yes
+/// Puts MIDI files in the song, one after the other. When one has its own tempo or signatures,
+/// the user says whether the song takes them. `errors` are shown at the end, with the new ones.
+pub fn import_midi_files(
+    nova: &mut Nova,
+    files: Vec<PathBuf>,
+    first: Option<usize>,
+    at: Ticks,
+    mut errors: Vec<String>,
+) {
+    let mut left = files.into_iter();
+    while let Some(path) = left.next() {
+        let own_time = std::fs::read(&path).ok().and_then(|b| MidiFile::parse(&b).ok());
+        if own_time.is_some_and(|f| !f.tracks.is_empty() && f.changes_time(nova.project(), at)) {
+            let left: Vec<_> = left.collect();
+            return ask::question(nova, s::IMPORT_TIME, &[s::YES, s::NO], move |nova, answer| {
+                errors.extend(import_midi(nova, &path, first, at, || answer == 0).err());
+                import_midi_files(nova, left, first, at, errors);
+            });
+        }
+        errors.extend(import_midi(nova, &path, first, at, || false).err());
+    }
+    nova.view.message = errors.join("; ");
 }
 
 /// Puts a MIDI file in the song at `at`, from track `first` down. `take_time` is asked only when
@@ -338,11 +362,12 @@ pub fn import_midi(
 
 /// "Import MIDI File…": at the insert marker, on the selected track.
 pub fn import_midi_dialog(nova: &mut Nova) {
-    let Some(path) = rfd::FileDialog::new().add_filter(s::MIDI_FILES, &MIDI_EXTENSIONS).pick_file() else { return };
-    let p = nova.project();
-    let first = nova.arrange.selection.tracks(p).first().and_then(|t| p.track_index(*t));
-    let at = nova.view.insert;
-    nova.view.message = import_midi(nova, &path, first, at, ask_for_time).err().unwrap_or_default();
+    let dialog = AsyncFileDialog::new().add_filter(s::MIDI_FILES, &MIDI_EXTENSIONS);
+    ask::path(nova, Kind::Open, dialog, |nova, path| {
+        let p = nova.project();
+        let first = nova.arrange.selection.tracks(p).first().and_then(|t| p.track_index(*t));
+        import_midi_files(nova, vec![path], first, nova.view.insert, Vec::new());
+    });
 }
 
 /// The MIDI clip that is selected, alone.
@@ -356,12 +381,13 @@ pub fn export_midi_dialog(nova: &mut Nova, id: PlacementId) {
     let Some((_, clip)) = nova_core::edit::find(nova.project(), id) else { return };
     let name = if clip.clip.name.is_empty() { s::UNTITLED } else { &clip.clip.name };
     let name = format!("{}.mid", name.replace(['/', '\\'], "-"));
-    let dialog = rfd::FileDialog::new().add_filter(s::MIDI_FILES, &MIDI_EXTENSIONS).set_file_name(name);
-    let Some(mut path) = dialog.save_file() else { return };
-    if path.extension().is_none() {
-        path.set_extension("mid");
-    }
-    export_midi(nova, id, &path);
+    let dialog = AsyncFileDialog::new().add_filter(s::MIDI_FILES, &MIDI_EXTENSIONS).set_file_name(name);
+    ask::path(nova, Kind::Save, dialog, move |nova, mut path| {
+        if path.extension().is_none() {
+            path.set_extension("mid");
+        }
+        export_midi(nova, id, &path);
+    });
 }
 
 pub fn export_midi(nova: &mut Nova, id: PlacementId, path: &Path) {

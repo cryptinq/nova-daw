@@ -45,11 +45,9 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, p: &Project, clips: &[Placement], ids:
                 report(nova, |n| commands::edit_samples(n, ids, kind));
             }
         }
-        if icon_button(ui, icon::SWAP, s::REPLACE_FILE, None, s::REPLACE_FILE).clicked()
-            && let Some(path) =
-                rfd::FileDialog::new().add_filter(s::AUDIO_FILES, &nova_io::decode::EXTENSIONS).pick_file()
-        {
-            report(nova, |n| commands::replace_file(n, ids, &path));
+        if icon_button(ui, icon::SWAP, s::REPLACE_FILE, None, s::REPLACE_FILE).clicked() {
+            let ids = ids.to_vec();
+            crate::ask::audio(nova, move |nova, path| report(nova, |n| commands::replace_file(n, &ids, &path)));
         }
     });
 }

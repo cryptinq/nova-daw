@@ -301,18 +301,18 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
                 let automated = track.filter(|t| !automation::envelope(nova, nova.project(), *t, which).is_empty());
                 if let Some(t) = automated {
                     // Its automation goes with it.
-                    let ask = rfd::MessageDialog::new()
-                        .set_title("Nova")
-                        .set_description(s::REMOVE_AUTOMATED)
-                        .set_buttons(rfd::MessageButtons::YesNo);
-                    if ask.show() == rfd::MessageDialogResult::Yes {
+                    let answers = &[s::REMOVE, s::CANCEL];
+                    crate::ask::question(nova, s::REMOVE_AUTOMATED, answers, move |nova, answer| {
+                        if answer != 0 {
+                            return;
+                        }
                         nova.history.edit(s::UNDO_CONFIGURE, |p| {
                             nova_core::automation::set_envelope(p, t, which, Default::default());
                             if let Some(plugin) = device_mut(p, id).and_then(|d| d.plugin_mut()) {
                                 plugin.panel = Some(left);
                             }
                         });
-                    }
+                    });
                 } else {
                     set_panel(nova, id, left);
                 }
@@ -998,22 +998,22 @@ fn plugin_presets(nova: &mut Nova, ui: &mut Ui, id: DeviceId, plugin: &Plugin) {
     let r = widgets::icon_button(ui, icon::FLOPPY_DISK, &of(s::PRESETS), None, s::PRESETS);
     egui::Popup::menu(&r).show(|ui| {
         let vst3 = plugin.id.format == PluginFormat::Vst3;
-        let filter: &[&str] = if vst3 { &["vstpreset"] } else { &["fxp", "fxb"] };
+        let filter: &'static [&'static str] = if vst3 { &["vstpreset"] } else { &["fxp", "fxb"] };
         if ui.button(s::LOAD_PRESET).clicked() {
-            if let Some(path) = rfd::FileDialog::new().add_filter(s::PRESETS, filter).pick_file() {
-                load_preset(nova, id, &path);
-            }
+            let dialog = rfd::AsyncFileDialog::new().add_filter(s::PRESETS, filter);
+            crate::ask::path(nova, crate::ask::Kind::Open, dialog, move |nova, path| load_preset(nova, id, &path));
             ui.close();
         }
         if ui.button(s::SAVE_PRESET).clicked() {
             let suggested = format!("{}.{}", plugin.id.name, filter[0]);
-            let dialog = rfd::FileDialog::new().add_filter(s::PRESETS, filter).set_file_name(suggested);
-            if let Some(mut path) = dialog.save_file() {
+            let dialog = rfd::AsyncFileDialog::new().add_filter(s::PRESETS, filter).set_file_name(suggested);
+            let ext = filter[0];
+            crate::ask::path(nova, crate::ask::Kind::Save, dialog, move |nova, mut path| {
                 if path.extension().is_none() {
-                    path.set_extension(filter[0]);
+                    path.set_extension(ext);
                 }
                 save_preset(nova, id, &path);
-            }
+            });
             ui.close();
         }
     });

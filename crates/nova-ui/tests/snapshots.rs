@@ -3650,7 +3650,7 @@ fn settings_are_kept_and_dress_the_window() {
     let mut next = harness(1.0, |n| Prefs::read(&file).install_in(n, file.clone()));
     next.run_steps(2);
     let n = next.state();
-    assert_eq!((n.view.display.look, n.view.display.scale, n.view.driver_error), (Look::Light, 1.1, 1.5));
+    assert_eq!((&n.view.display.look, n.view.display.scale, n.view.driver_error), (&Look::Light, 1.1, 1.5));
     assert_eq!((n.mixer.exclusive_arm, n.mixer.exclusive_solo, n.view.import.long), (false, true, false));
     assert_eq!(n.view.bits, nova_io::tape::Bits::Float32);
     // A file of another version, or a broken one, does not stop Nova.
@@ -4263,4 +4263,145 @@ fn a_song() {
     h.run_steps(3);
     h.snapshot("song_notes");
     results.extend_harness(&mut h);
+}
+
+/// Questions do not hold the thread, and unsaved work is never lost without one.
+#[test]
+fn unsaved_changes_are_asked_about_in_the_window() {
+    use nova_ui::{ask, files, strings as s};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let dir = test_dir().join("asked");
+    let mut h = harness(1.0, |_| {});
+    h.set_size(egui::vec2(1440.0, 480.0));
+    h.run_steps(2);
+    assert!(files::may_close(h.state_mut()), "nothing to save");
+
+    let edit = |h: &mut Harness<'static, Nova>| {
+        h.state_mut().history.edit("Edit", |p| _ = nova_core::edit::add_return(p));
+    };
+    edit(&mut h);
+    assert!(!files::may_close(h.state_mut()));
+    assert_eq!(h.state().asking.text(), Some(s::SAVE_CHANGES));
+    h.run_steps(3);
+    assert_named(&h);
+    results.add(h.try_snapshot("question"));
+    // Shortcuts wait for the answer; Escape is the last one, to cancel.
+    h.event(key_event(egui::Key::Escape, true, egui::Modifiers::NONE));
+    h.run_steps(2);
+    assert!(!h.state().asking.busy() && !h.state().view.leaving && h.state().is_dirty());
+
+    // Save asks for a file; without one, nothing is closed.
+    assert!(!files::may_close(h.state_mut()));
+    ask::answer(h.state_mut(), 0);
+    assert!(h.state().asking.busy());
+    ask::chosen(h.state_mut(), None);
+    assert!(!h.state().view.leaving && h.state().is_dirty());
+    assert!(!files::may_close(h.state_mut()));
+    ask::answer(h.state_mut(), 0);
+    std::fs::create_dir_all(&dir).unwrap();
+    ask::chosen(h.state_mut(), Some(dir.join("Kept")));
+    assert!(h.state().view.leaving && !h.state().is_dirty());
+    assert!(h.state().view.file.as_ref().unwrap().is_file());
+
+    // The next song only comes once the user gave up this one.
+    h.state_mut().view.leaving = false;
+    edit(&mut h);
+    files::new(h.state_mut());
+    assert!(h.state().view.file.is_some());
+    ask::answer(h.state_mut(), 1);
+    assert!(h.state().view.file.is_none() && !h.state().is_dirty());
+}
+
+/// As in Live: a clip on a MIDI track, a track below the tracks.
+#[test]
+fn double_clicks_make_midi_tracks_and_clips() {
+    use nova_core::arrangement::TrackKind;
+    let mut h = harness(1.0, |_| {});
+    h.set_size(egui::vec2(1440.0, 600.0));
+    h.run_steps(3);
+    let before = h.state().project().tracks.len();
+    // Below the lanes, then below the headers.
+    double_click(&mut h, egui::pos2(500.0, 350.0));
+    assert_eq!(h.state().project().tracks.len(), before + 1);
+    let last = h.state().project().tracks.last().unwrap().clone();
+    assert_eq!((last.kind, last.clips.len()), (TrackKind::Midi, 0));
+    // On the new track, which starts where the others ended.
+    // Later: the clicks would add up.
+    h.run_steps(12);
+    double_click(&mut h, egui::pos2(500.0, 160.0));
+    let p = h.state().project();
+    assert_eq!((p.tracks.len(), p.tracks.last().unwrap().clips.len()), (before + 1, 1));
+    h.run_steps(12);
+    double_click(&mut h, egui::pos2(1300.0, 215.0));
+    assert_eq!(h.state().project().tracks.last().unwrap().kind, TrackKind::Midi);
+    assert_eq!(h.state().project().tracks.len(), before + 2);
+}
+
+#[test]
+fn themes_are_made_and_taken_from_live() {
+    use nova_ui::{prefs::Look, theme::Theme, themes};
+    let mut results = egui_kittest::SnapshotResults::new();
+    let dir = test_dir().join("themes-of-the-user");
+    std::fs::create_dir_all(&dir).unwrap();
+    let live = dir.join("Dusk.ask");
+    let colour = |name: &str, c: &str| format!("<{name} Value=\"{c}\" />");
+    let body: String = [
+        ("SurfaceBackground", "#2b2140"),
+        ("SurfaceArea", "#1c152b"),
+        ("Desktop", "#120d1d"),
+        ("DetailViewBackground", "#352a4e"),
+        ("ControlBackground", "#43355f"),
+        ("ControlForeground", "#e8dcff"),
+        ("ChosenDefault", "#ffb454"),
+    ]
+    .map(|(n, c)| colour(n, c))
+    .concat();
+    std::fs::write(&live, format!("<?xml version=\"1.0\"?><Ableton><Theme>{body}</Theme></Ableton>")).unwrap();
+
+    let kept = dir.join("themes");
+    let mut h = harness(1.0, |n| {
+        n.themes = themes::Themes::read(kept.clone());
+        n.view.settings_open = true;
+        n.view.settings_tab = nova_ui::settings::Tab::Display;
+    });
+    h.set_size(egui::vec2(1440.0, 760.0));
+    h.run_steps(2);
+    themes::import(h.state_mut(), &live);
+    h.run_steps(4);
+    assert_eq!(h.state().view.display.look, Look::Custom("Dusk".into()));
+    assert_eq!(Theme::current(&h.ctx).panel, egui::Color32::from_rgb(0x2b, 0x21, 0x40));
+    assert_named(&h);
+    results.add(h.try_snapshot("theme_imported"));
+
+    // The same name does not replace it, and a new theme starts as the one in use.
+    themes::import(h.state_mut(), &live);
+    assert_eq!(h.state().view.display.look, Look::Custom("Dusk 2".into()));
+    click_on(&mut h, nova_ui::strings::NEW_THEME);
+    h.run_steps(2);
+    let names: Vec<_> = themes::Themes::read(kept.clone()).list.into_keys().collect();
+    assert_eq!(names, ["Dusk", "Dusk 2", "My Theme"]);
+    // Deleting asks first, then goes back to a theme of Nova.
+    click_on(&mut h, nova_ui::strings::DELETE_THEME);
+    nova_ui::ask::answer(h.state_mut(), 0);
+    assert_eq!(h.state().view.display.look, Look::Dark);
+    assert!(!kept.join("My Theme.json").exists());
+    // What is not a theme changes nothing.
+    std::fs::write(&live, "<html></html>").unwrap();
+    themes::import(h.state_mut(), &live);
+    assert_eq!(h.state().view.display.look, Look::Dark);
+    assert!(h.state().view.message.contains(nova_ui::strings::NOT_A_THEME));
+}
+
+#[test]
+fn splash() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut fonts = false;
+    let mut h = Harness::builder().with_size(nova_ui::splash::SIZE).wgpu().build_ui(move |ui| {
+        if !std::mem::replace(&mut fonts, true) {
+            return nova_ui::theme::install(ui.ctx());
+        }
+        nova_ui::splash::show(ui, 0.6, nova_ui::strings::LOADING_LIBRARY);
+    });
+    h.run_steps(4);
+    results.add(h.try_snapshot("splash"));
 }

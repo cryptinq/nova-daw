@@ -137,9 +137,7 @@ pub fn tab(nova: &mut Nova, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new(s::USER_LIBRARY).font(theme::body(theme::SIZE_LARGE)).color(th.text));
     let at = nova.places.library.as_ref().map_or(String::new(), |l| l.display().to_string());
     ui.add(egui::Label::new(egui::RichText::new(at).color(th.text2)).truncate());
-    if ui.button(s::CHOOSE_FOLDER).clicked()
-        && let Some(dir) = rfd::FileDialog::new().pick_folder()
-    {
-        nova.places.library = Some(dir);
+    if ui.button(s::CHOOSE_FOLDER).clicked() {
+        crate::ask::folder(nova, |nova, dir| nova.places.library = Some(dir));
     }
 }

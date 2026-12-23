@@ -598,7 +598,8 @@ impl Slide<'_> {
         self.paint_knob(ui, &out.response, knob, centred, color);
         let left = knob.right() + 1.5 * theme::GRID;
         let fg = if self.enabled { th.text2 } else { th.text3 };
-        let lit = if self.enabled { theme::mix(color, th.text, 0.35) } else { th.text3 };
+        let lit =
+            if self.enabled { theme::readable(theme::mix(color, th.text, 0.35), &[th.raised], 4.5) } else { th.text3 };
         let y = rect.center().y;
         for (text, font, at, fg) in [
             (shown, theme::body(theme::SIZE_SMALL), y - 1.8 * theme::GRID, fg),
@@ -794,4 +795,10 @@ pub fn drawn_item(ui: &Ui, id: egui::Id, rect: Rect, name: String, selected: boo
         n.add_action(Action::Click);
     });
     ui.input(|i| i.has_accesskit_action_request(id, Action::Click))
+}
+
+/// The one that is meant to be pressed, among several.
+pub fn main_button(ui: &mut Ui, text: &str) -> egui::Response {
+    let th = Theme::current(ui.ctx());
+    ui.add(egui::Button::new(egui::RichText::new(text).color(th.on_accent)).fill(th.accent))
 }

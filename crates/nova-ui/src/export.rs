@@ -182,15 +182,14 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         let name = nova.view.file.as_ref().and_then(|f| f.file_stem());
         let name = name.map_or(s::UNTITLED.to_owned(), |n| n.to_string_lossy().into_owned());
         let ext = now.format.extension();
-        let mut chosen =
-            rfd::FileDialog::new().set_file_name(format!("{name}.{ext}")).add_filter(s::format(now.format), &[ext]);
+        let mut chosen = rfd::AsyncFileDialog::new()
+            .set_file_name(format!("{name}.{ext}"))
+            .add_filter(s::format(now.format), &[ext]);
         if let Some(dir) = nova.view.file.as_ref().and_then(|f| f.parent()) {
             chosen = chosen.set_directory(dir);
         }
-        if let Some(path) = chosen.save_file() {
-            start(nova, ask, path);
-            return;
-        }
+        let wanted = ask.clone();
+        crate::ask::path(nova, crate::ask::Kind::Save, chosen, |nova, path| start(nova, wanted, path));
     }
     nova.export.ask = (!(close || modal.should_close())).then_some(ask);
 }

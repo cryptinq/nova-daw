@@ -10,7 +10,7 @@
 
 ## Créer un clip
 
-Double-clic sur une piste MIDI, ou `Ctrl/Cmd+Shift+M` sur une sélection. Un clip MIDI est en boucle par défaut.
+Double-clic sous les pistes : nouvelle piste MIDI (0037). Double-clic sur une piste MIDI, ou `Ctrl/Cmd+Shift+M` sur une sélection. Un clip MIDI est en boucle par défaut.
 
 ## Ajouter et supprimer des notes
 

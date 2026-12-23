@@ -762,8 +762,13 @@ pub fn import_files(nova: &mut Nova, paths: &[PathBuf], first: Option<TrackId>, 
     }
     let first = first.and_then(|f| nova.project().lane(f)).map(|(t, _)| t.id);
     let first = first.and_then(|t| nova.project().track_index(t));
-    for path in midi {
-        errors.extend(crate::files::import_midi(nova, path, first, at, crate::files::ask_for_time).err());
-    }
-    nova.view.message = errors.join("; ");
+    let midi = midi.into_iter().map(|p| p.to_path_buf()).collect();
+    crate::files::import_midi_files(nova, midi, first, at, errors);
+}
+
+/// A MIDI track after all the others: a double-click below them.
+pub fn add_midi_track_below(nova: &mut Nova) {
+    let mut id = TrackId(0);
+    nova.history.edit(s::INSERT_MIDI_TRACK, |p| id = edit::add_track(p, TrackKind::Midi, None));
+    nova.arrange.selection = Selection::Tracks(vec![id]);
 }

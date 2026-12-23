@@ -91,6 +91,11 @@ impl Theme {
         meter_clip: Color32::from_rgb(0xD0, 0x31, 0x31),
     };
 
+    /// After its lanes, where the song is.
+    pub fn is_light(&self) -> bool {
+        contrast(self.lane, Color32::BLACK) > contrast(self.lane, Color32::WHITE)
+    }
+
     /// Text that is read on `fill`, a track colour for instance.
     pub fn ink(&self, fill: Color32) -> Color32 {
         if contrast(INK, fill) >= contrast(Color32::WHITE, fill) { INK } else { Color32::WHITE }
@@ -202,7 +207,7 @@ pub fn dress(ctx: &egui::Context, theme: Theme, animate: bool) {
         d.insert_temp(egui::Id::NULL, theme);
         d.insert_temp(egui::Id::NULL, worn);
     });
-    let light = theme == Theme::LIGHT;
+    let light = theme.is_light();
     let mut style = (*ctx.global_style()).clone();
     use egui::TextStyle as T;
     style.text_styles = [
@@ -301,6 +306,13 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// `c`, moved towards black or white until it can be read on all of `backs`.
+pub fn readable(c: Color32, backs: &[Color32], least: f32) -> Color32 {
+    let worst = |c: Color32| backs.iter().map(|b| contrast(c, *b)).fold(f32::MAX, f32::min);
+    let end = if worst(Color32::WHITE) > worst(Color32::BLACK) { Color32::WHITE } else { Color32::BLACK };
+    (0..=20).map(|i| mix(c, end, i as f32 / 20.0)).find(|c| worst(*c) >= least).unwrap_or(end)
 }
 
 /// Height (0..1) of a fade curve halfway along the fade.

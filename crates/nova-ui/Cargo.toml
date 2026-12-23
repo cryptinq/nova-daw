@@ -18,6 +18,8 @@ nova-library = { path = "../nova-library" }
 nova-project = { path = "../nova-project" }
 serde = { version = "1", features = ["derive"] }
 rfd = "0.18"
+pollster = "1"
+quick-xml = "0.41"
 egui = "0.38"
 egui-wgpu = "0.38"
 bytemuck = { version = "1", features = ["derive"] }

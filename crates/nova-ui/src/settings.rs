@@ -277,16 +277,19 @@ fn display_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     use crate::prefs::{Look, MAX_SCALE, MIN_SCALE};
     ui.set_min_width(80.0 * theme::GRID);
     let d = &mut nova.view.display;
-    let name = |l: Look| match l {
-        Look::Dark => s::THEME_DARK,
-        Look::Light => s::THEME_LIGHT,
-        Look::System => s::THEME_SYSTEM,
+    let name = |l: &Look| match l {
+        Look::Dark => s::THEME_DARK.to_owned(),
+        Look::Light => s::THEME_LIGHT.to_owned(),
+        Look::System => s::THEME_SYSTEM.to_owned(),
+        Look::Custom(name) => name.clone(),
     };
+    let themes: Vec<Look> = nova.themes.list.keys().cloned().map(Look::Custom).collect();
     Grid::new("display-settings").num_columns(2).spacing([theme::GRID * 4.0, theme::GRID * 2.0]).show(ui, |ui| {
         let label = ui.label(s::THEME).id;
-        let combo = egui::ComboBox::from_id_salt(s::THEME).selected_text(name(d.look)).show_ui(ui, |ui| {
-            for l in Look::ALL {
-                ui.selectable_value(&mut d.look, l, name(l));
+        let combo = egui::ComboBox::from_id_salt(s::THEME).selected_text(name(&d.look)).show_ui(ui, |ui| {
+            for l in Look::ALL.into_iter().chain(themes) {
+                let text = name(&l);
+                ui.selectable_value(&mut d.look, l, text);
             }
         });
         let _ = combo.response.labelled_by(label);
@@ -301,6 +304,9 @@ fn display_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     });
     ui.checkbox(&mut d.animate, s::ANIMATE);
     ui.checkbox(&mut d.tab_is_alt, s::TAB_IS_ALT).on_hover_text(s::TAB_IS_ALT_TIP);
+    ui.add_space(theme::GRID * 4.0);
+    ui.label(egui::RichText::new(s::THEMES).font(theme::strong(theme::SIZE_LARGE)));
+    crate::themes::editor(nova, ui);
 }
 
 fn record_tab(nova: &mut Nova, ui: &mut egui::Ui) {
@@ -479,6 +485,7 @@ fn plugins_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     ui.set_min_width(110.0 * theme::GRID);
     ui.checkbox(&mut h.prefs.system_folders, s::SYSTEM_FOLDERS);
     let vst2 = nova_plugins::formats().contains(&PluginFormat::Vst2);
+    let mut choose = None;
     let mut folders = vec![(s::VST3_FOLDER, &mut h.prefs.vst3_folder)];
     if vst2 {
         folders.push((s::VST2_FOLDER, &mut h.prefs.vst2_folder));
@@ -486,10 +493,8 @@ fn plugins_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     for (name, folder) in folders {
         ui.horizontal(|ui| {
             ui.label(name);
-            if ui.button(s::CHOOSE).clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-            {
-                *folder = Some(dir);
+            if ui.button(s::CHOOSE).clicked() {
+                choose = Some(name == s::VST3_FOLDER);
             }
             if let Some(dir) = folder.clone() {
                 if ui.button(s::CLEAR).clicked() {
@@ -542,4 +547,11 @@ fn plugins_tab(nova: &mut Nova, ui: &mut egui::Ui) {
     ui.checkbox(&mut h.prefs.multiple_windows, s::MULTIPLE_WINDOWS);
     ui.checkbox(&mut h.prefs.hide_windows, s::HIDE_WINDOWS);
     ui.checkbox(&mut h.prefs.auto_open, s::AUTO_OPEN);
+    if let Some(vst3) = choose {
+        crate::ask::folder(nova, move |nova, dir| {
+            let h = &mut nova.plugins;
+            *(if vst3 { &mut h.prefs.vst3_folder } else { &mut h.prefs.vst2_folder }) = Some(dir);
+            h.scan(false, None);
+        });
+    }
 }

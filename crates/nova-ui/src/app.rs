@@ -130,6 +130,8 @@ pub struct ViewState {
     pub collect: Option<crate::collect::Collect>,
     /// Name of a new template.
     pub template: Option<String>,
+    /// Unsaved changes were dealt with: the window closes.
+    pub leaving: bool,
     /// Title of the window.
     title: String,
     /// Recent tap times, seconds.
@@ -170,6 +172,7 @@ pub struct ViewState {
 impl Default for ViewState {
     fn default() -> Self {
         ViewState {
+            leaving: false,
             insert: Ticks::ZERO,
             settings_open: false,
             settings: settings::Cache::default(),
@@ -224,6 +227,8 @@ pub struct Nova {
     pub missing: crate::missing::Missing,
     /// What is being done apart: nothing else is, meanwhile.
     pub work: Option<crate::work::Work>,
+    pub asking: crate::ask::Asking,
+    pub themes: crate::themes::Themes,
     pub audio: Box<dyn AudioPort>,
     pub status: Status,
     pub compiler: Compiler,
@@ -281,6 +286,8 @@ impl Nova {
             browser: Default::default(),
             missing: Default::default(),
             work: None,
+            asking: Default::default(),
+            themes: Default::default(),
             audio,
             status: Status::default(),
             compiler: Compiler::default(),
@@ -555,7 +562,7 @@ impl Nova {
         crate::palette::capture(self, &ctx);
         crate::remote::update(self, &ctx);
         crate::live::keyboard(self, &ctx);
-        let actions = if self.work.is_none() && self.view.palette.is_none() {
+        let actions = if self.work.is_none() && self.view.palette.is_none() && !self.asking.busy() {
             self.keymap.triggered(&ctx, self.view.focus)
         } else {
             Vec::new()
@@ -582,6 +589,8 @@ impl Nova {
         self.title(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !crate::files::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if self.view.leaving {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.arrange.start_frame();
         self.automation.rows.clear();
@@ -676,6 +685,7 @@ impl Nova {
         crate::places::window(self, &ctx);
         crate::missing::window(self, &ctx);
         crate::work::window(self, &ctx);
+        crate::ask::window(self, &ctx);
         crate::live::update(self, &ctx);
         crate::prefs::update(self, &ctx);
         self.sync_plan();

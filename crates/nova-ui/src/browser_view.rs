@@ -360,10 +360,8 @@ fn sidebar(nova: &mut Nova, ui: &mut Ui) {
                 }
             });
         }
-        if side_row(ui, false, (icon::PLUS, th.text3), s::ADD_FOLDER).clicked()
-            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-        {
-            add_folder(nova, dir);
+        if side_row(ui, false, (icon::PLUS, th.text3), s::ADD_FOLDER).clicked() {
+            crate::ask::folder(nova, add_folder);
         }
     });
     if let Some(q) = go {

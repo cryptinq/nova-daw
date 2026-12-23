@@ -1509,18 +1509,19 @@ fn lane_input(
         }
     }
     // Double-clicking a clip's title opens the Clip View; the empty lane of a MIDI track gets a
-    // new clip.
+    // new clip, and the space below the tracks a new MIDI track.
     if resp.double_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
     {
         match hit(pos) {
             Hit::Title(_) => nova.clip_view.open = true,
-            Hit::Empty => {
-                let row = row_at(rws, pos.y).filter(|r| project.tracks[r.track].kind == TrackKind::Midi);
-                if let Some(r) = row {
+            Hit::Empty => match row_at(rws, pos.y) {
+                Some(r) if project.tracks[r.track].kind == TrackKind::Midi => {
                     crate::midi_clip::insert_at(nova, r.lane, nova.view.insert);
                 }
-            }
+                Some(_) => {}
+                None => crate::commands::add_midi_track_below(nova),
+            },
             _ => {}
         }
     }
@@ -1663,13 +1664,13 @@ fn headers_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
         header_row(nova, ui, &project, t, row, r);
         envelopes::headers(nova, ui, t, left, top + h, r, false);
     }
-    // Empty area below the tracks: double-click adds an audio track.
+    // Empty area below the tracks: a double-click adds a MIDI track.
     let last = rws.last().map_or(r.top(), |x| x.top + nova.arrange.block(x.lane, x.h));
     if last < r.bottom() {
         let empty = Rect::from_min_max(pos2(r.left(), last), r.max);
         let e = ui.interact(empty, ui.scope_id().with("headers-empty"), Sense::click());
         if e.double_clicked() {
-            crate::commands::run(nova, crate::keymap::Action::NewAudioTrack);
+            crate::commands::add_midi_track_below(nova);
         }
         e.context_menu(|ui| insert_menu(nova, ui));
     }

@@ -86,8 +86,11 @@ pub fn dropped(ui: &Ui, area: Rect) -> Vec<PathBuf> {
     files.into_iter().filter(|p| nova_io::decode::is_audio_file(p)).collect()
 }
 
-fn pick_file() -> Option<PathBuf> {
-    rfd::FileDialog::new().add_filter(s::AUDIO_FILES, &nova_io::decode::EXTENSIONS).pick_file()
+fn pick_file(nova: &mut Nova, id: DeviceId) {
+    crate::ask::audio(nova, move |nova, path| {
+        let r = load(nova, id, &path);
+        report(nova, r);
+    });
 }
 
 fn report(nova: &mut Nova, r: Result<(), String>) {
@@ -113,11 +116,8 @@ pub fn show(nova: &mut Nova, ui: &mut Ui, area: Rect, id: DeviceId, v: &[f64], c
     let Some(sample) = sample else {
         ui.scope_builder(UiBuilder::new().max_rect(wave), |ui| {
             ui.centered_and_justified(|ui| {
-                if ui.button(s::LOAD_SAMPLE).on_hover_text(s::LOAD_SAMPLE_TIP).clicked()
-                    && let Some(path) = pick_file()
-                {
-                    let r = load(nova, id, &path);
-                    report(nova, r);
+                if ui.button(s::LOAD_SAMPLE).on_hover_text(s::LOAD_SAMPLE_TIP).clicked() {
+                    pick_file(nova, id);
                 }
             });
         });
@@ -344,10 +344,7 @@ fn menu(nova: &mut Nova, resp: &egui::Response, id: DeviceId, sample: &Sample) {
         let mut done = false;
         if ui.button(s::LOAD_SAMPLE).clicked() {
             done = true;
-            if let Some(path) = pick_file() {
-                let r = load(nova, id, &path);
-                report(nova, r);
-            }
+            pick_file(nova, id);
         }
         if ui.button(s::NORMALIZE).clicked() {
             done = true;

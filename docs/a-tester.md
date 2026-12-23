@@ -171,3 +171,12 @@ Lancement : `pw-jack cargo run --release -p nova-app`. Installeurs : `cargo xtas
 - [ ] **Longue séance.** Une heure de vrai travail sur un de tes morceaux, plugins ouverts.
 - [ ] **Sortie Bluetooth.** `cargo run --release -p nova-app`, sans `pw-jack`. Réglages, Audio, pilote PulseAudio : la liste des sorties est celle du bureau (« Haut-parleur - HT-G700 »). Joue un morceau, change de sortie pendant la lecture, éteins l'enceinte.
 - [ ] **Enregistrer avec PulseAudio.** Joue sur un clic : la prise peut arriver jusqu'à 30 ms trop tard (mesuré sur une boucle virtuelle). Corrige avec « Driver Error Compensation », ou enregistre avec `pw-jack`.
+
+## Fenêtre, thèmes et démarrage
+
+- Lancer Nova depuis le menu : le splash, puis la fenêtre avec la barre de titre du bureau. L'agrandir, la réduire, la mettre en plein écran.
+- Modifier un morceau, `Ctrl+N`, bouger la souris 20 secondes sur la question, répondre : Nova reste ouvert. Pareil avec « Save As… » et « Add Folder… ».
+- Double-cliquer sous les pistes : une piste MIDI. Double-cliquer sur elle : un clip.
+- Réglages, « Display & Input » : « New Theme », changer des couleurs, fermer et rouvrir Nova. « Import Theme… » avec un `.ask`.
+- Glisser un fichier audio depuis le gestionnaire de fichiers.
+- Ouvrir la fenêtre d'un plugin.

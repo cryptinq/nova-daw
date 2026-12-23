@@ -12,29 +12,34 @@ use crate::app::{AudioChoice, Nova};
 use crate::keymap::{Change, Keymap};
 use crate::plugins::{settings_file, write_settings};
 use crate::theme::Theme;
+use crate::themes::Themes;
 
 pub const MIN_SCALE: f32 = 0.75;
 pub const MAX_SCALE: f32 = 2.0;
 const SCALE_STEP: f32 = 0.05;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Look {
     #[default]
     Dark,
     Light,
     /// What the system uses.
     System,
+    /// One of the user's, by its name.
+    Custom(String),
 }
 
 impl Look {
     pub const ALL: [Look; 3] = [Look::Dark, Look::Light, Look::System];
 
-    pub fn theme(self, ctx: &egui::Context) -> Theme {
+    pub fn theme(&self, ctx: &egui::Context, themes: &Themes) -> Theme {
         match self {
             Look::Dark => Theme::DARK,
             Look::Light => Theme::LIGHT,
             Look::System if ctx.system_theme() == Some(egui::Theme::Light) => Theme::LIGHT,
             Look::System => Theme::DARK,
+            // Its file may be gone.
+            Look::Custom(name) => themes.list.get(name).copied().unwrap_or(Theme::DARK),
         }
     }
 }
@@ -159,6 +164,11 @@ impl Prefs {
     }
 
     /// The settings of this user. Those that cannot be read are the default ones.
+    /// Whether panels, menus and switches move.
+    pub fn animated(&self) -> bool {
+        self.display.animate
+    }
+
     pub fn from_disk() -> Prefs {
         settings_file("settings.json").map(|f| Prefs::read(&f)).unwrap_or_default()
     }
@@ -228,7 +238,7 @@ pub fn update(nova: &mut Nova, ctx: &egui::Context) {
 /// Puts the theme, the scale and the motion in the window.
 pub fn dress(nova: &Nova, ctx: &egui::Context) {
     let d = &nova.view.display;
-    crate::theme::dress(ctx, d.look.theme(ctx), d.animate);
+    crate::theme::dress(ctx, d.look.theme(ctx, &nova.themes), d.animate);
     // Not in the middle of a drag: the slider would move away from the pointer.
     if (ctx.zoom_factor() - d.scale).abs() > 1e-3 && !ctx.input(|i| i.pointer.any_down()) {
         ctx.set_zoom_factor(d.scale);

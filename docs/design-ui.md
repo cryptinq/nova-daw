@@ -40,7 +40,7 @@ Tous les panneaux se redimensionnent à la souris et se replient. Leur état est
 
 ## Thème
 
-Deux thèmes, sombre par défaut. Le décor est neutre parce que la couleur appartient aux pistes : la même teinte relie un clip, son en-tête, sa tranche de mixer, son fader et les molettes de ses devices.
+Deux thèmes, sombre par défaut, et ceux de l’utilisateur (0037). Le décor est neutre parce que la couleur appartient aux pistes : la même teinte relie un clip, son en-tête, sa tranche de mixer, son fader et les molettes de ses devices.
 
 | Jeton | Sombre | Clair | Usage |
 |---|---|---|---|

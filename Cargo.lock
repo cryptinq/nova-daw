@@ -2536,6 +2536,7 @@ dependencies = [
  "nova-plugins",
  "nova-project",
  "nova-ui",
+ "winit",
  "winresource",
 ]
 
@@ -2661,6 +2662,8 @@ dependencies = [
  "nova-library",
  "nova-plugins",
  "nova-project",
+ "pollster",
+ "quick-xml",
  "rfd",
  "rtrb 0.4.1",
  "rustc-hash 2.1.5",

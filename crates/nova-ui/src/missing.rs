@@ -140,7 +140,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
     }
     let mut open = true;
     let mut chosen: Option<(AssetId, PathBuf)> = None;
-    let mut look = None;
+    let (mut look, mut asked) = (false, None);
     let th = Theme::current(ctx);
     let middle = ctx.content_rect().center();
     let window = egui::Window::new(s::MISSING_FILES).open(&mut open).collapsible(false);
@@ -149,7 +149,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             let dir = ui.add_enabled(!nova.missing.searching(), egui::Button::new(s::SEARCH_FOLDER));
             if dir.on_hover_text(s::SEARCH_FOLDER_TIP).clicked() {
-                look = rfd::FileDialog::new().pick_folder();
+                look = true;
             }
             if nova.missing.searching() {
                 ui.label(s::SEARCHING);
@@ -168,13 +168,8 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
                     let r = ui.button(s::LOCATE);
                     let label = s::of(s::LOCATE, &name);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, &label));
-                    if r.clicked()
-                        && let Some(f) = rfd::FileDialog::new()
-                            .add_filter(s::AUDIO_FILES, &nova_io::decode::EXTENSIONS)
-                            .set_file_name(&name)
-                            .pick_file()
-                    {
-                        chosen = Some((*id, f));
+                    if r.clicked() {
+                        asked = Some(*id);
                     }
                     if let Some(files) = nova.missing.found.get(id) {
                         let menu = s::candidates(files.len());
@@ -199,8 +194,11 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
     if let Some((id, f)) = chosen {
         locate(nova, id, &f);
     }
-    if let Some(dir) = look {
-        search(nova, vec![dir]);
+    if let Some(id) = asked {
+        crate::ask::audio(nova, move |nova, f| locate(nova, id, &f));
+    }
+    if look {
+        crate::ask::folder(nova, |nova, dir| search(nova, vec![dir]));
     }
     nova.missing.open &= open;
 }
