@@ -175,7 +175,7 @@ pub fn volume_field(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         .default_value(0.0)
         .step(0.5)
         .decimals(1)
-        .chars(5)
+        .chars(4)
         .text(level_text(db))
         .show(ui);
     automation::attach(nova, ui, &out.response, t.id, ParamId::Volume);
@@ -190,6 +190,9 @@ pub fn volume_field(nova: &mut Nova, ui: &mut Ui, t: &Track) {
     }
 }
 
+/// Levels written beside a fader.
+const MARKS: [(f32, &str); 6] = [(6.0, "+6"), (0.0, "0"), (-6.0, "-6"), (-12.0, "-12"), (-24.0, "-24"), (-48.0, "-48")];
+
 pub fn fader(nova: &mut Nova, ui: &mut Ui, t: &Track, size: egui::Vec2) {
     let db = t.mixer.volume_db;
     let label = s::of(s::FADER, &t.name);
@@ -200,7 +203,10 @@ pub fn fader(nova: &mut Nova, ui: &mut Ui, t: &Track, size: egui::Vec2) {
         text: format!("{} dB", level_text(db)),
         enabled: true,
     };
-    let out = slide.fader(ui, size, &nova.mixer.meter(t.id), clips(t));
+    let th = Theme::current(ui.ctx());
+    let color = if t.kind == TrackKind::Main { th.text2 } else { theme::track_color(t.color) };
+    let marks = MARKS.map(|(db, text)| (level_pos(db, MAX_VOLUME_DB), text));
+    let out = slide.fader(ui, size, &nova.mixer.meter(t.id), clips(t), color, &marks);
     automation::attach(nova, ui, &out.response, t.id, ParamId::Volume);
     gesture(nova, &out, s::VOLUME, |nova, pos| set_volume(nova, t, level_at(pos, MAX_VOLUME_DB)));
 }
@@ -221,7 +227,8 @@ pub fn pan(nova: &mut Nova, ui: &mut Ui, t: &Track) {
         let pos = |x: f32| (x + 1.0) / 2.0;
         let label = s::of(name, &t.name);
         let slide = Slide { label: &label, pos: pos(x), default: pos(default), text: pan_text(x), enabled: true };
-        let out = slide.knob(ui, true, th.accent);
+        let color = if t.kind == TrackKind::Main { th.accent } else { theme::track_color(t.color) };
+        let out = slide.knob(ui, true, color);
         gesture(nova, &out, s::PAN, |nova, pos| {
             let to = ((pos * 2.0 - 1.0) * 50.0).round() / 50.0;
             edit(nova, t.id, s::PAN, |t| {
@@ -367,17 +374,17 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
     }
     let th = Theme::current(ui.ctx());
     let label = tag(nova.project(), t);
-    // Blue while the track only passes its input on.
-    let lit = if t.routing.monitor == Monitor::In { th.solo } else { th.accent };
+    // In its colour, or blue while the track only passes its input on.
+    let lit = if t.routing.monitor == Monitor::In { th.modulation } else { theme::track_color(t.color) };
     let name = s::of(s::TRACK_ACTIVATOR, &t.name);
-    let r = widgets::toggle(ui, t.active, &label, &name, lit, s::TRACK_ACTIVATOR);
+    let r = widgets::bold_toggle(ui, t.active, &label, &name, lit, s::TRACK_ACTIVATOR);
     automation::attach(nova, ui, &r, t.id, ParamId::TrackOn);
     if r.clicked() {
         let on = !t.active;
         edit(nova, t.id, s::UNDO_TRACK_ACTIVATOR, |t| t.active = on);
     }
     let name = s::of(s::SOLO, &t.name);
-    let r = widgets::toggle(ui, t.mixer.solo, "S", &name, th.solo, s::SOLO);
+    let r = widgets::bold_toggle(ui, t.mixer.solo, "S", &name, th.solo, s::SOLO);
     if r.clicked() {
         let more = ui.input(|i| i.modifiers.command);
         solo(nova, &targets(nova, t.id), !t.mixer.solo, more);
@@ -391,7 +398,7 @@ pub fn switches(nova: &mut Nova, ui: &mut Ui, t: &Track) {
     let takes = t.kind == TrackKind::Midi || t.kind == TrackKind::Audio && (t.routing.input != Input::None || fed());
     if takes && t.frozen.is_none() {
         let name = s::of(s::ARM, &t.name);
-        let r = widgets::toggle(ui, t.mixer.arm, icon::RECORD, &name, th.rec, s::ARM);
+        let r = widgets::bold_toggle(ui, t.mixer.arm, icon::RECORD, &name, th.rec, s::ARM);
         if r.clicked() {
             let more = ui.input(|i| i.modifiers.command);
             arm(nova, &targets(nova, t.id), !t.mixer.arm, more);
@@ -728,7 +735,7 @@ pub fn monitor(nova: &mut Nova, ui: &mut Ui, t: &Track) {
     for (m, text) in [(Monitor::In, s::MONITOR_IN), (Monitor::Auto, s::MONITOR_AUTO), (Monitor::Off, s::MONITOR_OFF)] {
         let on = t.routing.monitor == m;
         let name = s::of(&s::monitor(text), &t.name);
-        let color = if m == Monitor::In { th.solo } else { th.accent };
+        let color = if m == Monitor::In { th.modulation } else { th.text };
         let r = widgets::small_toggle(ui, on, text, &name, color, &s::monitor(text));
         if t.kind == TrackKind::Audio && m != Monitor::Off {
             r.context_menu(|ui| {

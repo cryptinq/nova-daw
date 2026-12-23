@@ -24,14 +24,12 @@ const WAVE: f32 = 12.0 * theme::GRID;
 const DOT: f32 = 1.5 * theme::GRID;
 
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
-    let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
     if widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Browser;
     }
     crate::info::area(ui, rect, s::INFO_BROWSER);
     edge(nova, ui, rect);
-    ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, th.line));
     let inner = rect.shrink2(vec2(GAP, GAP));
     let mut ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
     ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -248,10 +246,11 @@ fn side_row(ui: &mut Ui, on: bool, glyph: (&str, egui::Color32), name: &str) -> 
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, s::called(s::BROWSE, name)));
     let p = ui.painter();
     if on || resp.hovered() {
-        p.rect_filled(r, theme::RADIUS, if on { th.raised } else { th.lane });
+        p.rect_filled(r, theme::RADIUS, if on { th.control } else { th.raised });
     }
     let at = pos2(r.left() + theme::GRID, r.center().y);
-    p.text(at, Align2::LEFT_CENTER, glyph.0, theme::icons(14.0), glyph.1);
+    let font = if glyph.0 == icon::CIRCLE { theme::solid_icons(12.0) } else { theme::icons(14.0) };
+    p.text(at, Align2::LEFT_CENTER, glyph.0, font, glyph.1);
     let text = Rect::from_min_max(pos2(at.x + 5.0 * theme::GRID, r.top()), r.max);
     cut(ui, text, name, theme::SIZE_BODY, if on { th.text } else { th.text2 });
     resp
@@ -300,7 +299,7 @@ fn sidebar(nova: &mut Nova, ui: &mut Ui) {
         for c in 0..7u8 {
             let name = names.get(&c).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| s::collection(c).to_owned());
             let color = collection_color(c);
-            let r = side_row(ui, now.place == Place::Color(c), (icon::SQUARE, color), &name);
+            let r = side_row(ui, now.place == Place::Color(c), (icon::CIRCLE, color), &name);
             if r.clicked() {
                 go = Some(at(Place::Color(c)));
             }
@@ -437,9 +436,9 @@ fn row(nova: &mut Nova, ui: &mut Ui, k: usize, row: &browser::Row) {
     let focused = nova.view.focus == Context::Browser;
     let p = ui.painter();
     if on {
-        p.rect_filled(r, 0.0, if focused { th.accent } else { th.raised });
+        p.rect_filled(r, theme::RADIUS, if focused { th.accent } else { th.control });
     } else if resp.hovered() {
-        p.rect_filled(r, 0.0, th.panel);
+        p.rect_filled(r, theme::RADIUS, th.raised);
     }
     let lit = on && focused;
     let (text, dim) = if lit { (th.on_accent, th.on_accent) } else { (th.text, th.text3) };
@@ -480,7 +479,7 @@ fn row(nova: &mut Nova, ui: &mut Ui, k: usize, row: &browser::Row) {
             let dot = Rect::from_center_size(pos2(right, r.center().y), egui::Vec2::splat(DOT));
             p.rect_filled(dot, 1.0, collection_color(c));
             if lit {
-                // Yellow on yellow.
+                // Violet on violet.
                 p.rect_stroke(dot, 1.0, Stroke::new(1.0, th.on_accent), StrokeKind::Outside);
             }
         }

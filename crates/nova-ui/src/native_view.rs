@@ -958,8 +958,7 @@ pub fn cell(
             at.set_height(theme::CONTROL_HEIGHT);
             let out = ui.scope_builder(UiBuilder::new().max_rect(at), |ui| {
                 ui.add_enabled_ui(free, |ui| {
-                    let state = if v > 0.5 { s::ON } else { s::OFF };
-                    ui.horizontal_centered(|ui| widgets::small_toggle(ui, v > 0.5, state, name, color, name)).inner
+                    ui.horizontal_centered(|ui| widgets::switch(ui, v > 0.5, name, color, name)).inner
                 })
                 .inner
             });
@@ -1004,7 +1003,7 @@ pub fn cell(
                 text = text.replace(" st", s::DEGREES_SHORT);
             }
             let slide = Slide { label: name, pos: v as f32, default: spec.start() as f32, text, enabled: free };
-            let out = slide.short_bar(ui, r.size(), color, &short);
+            let out = slide.cell(ui, r.size(), color, &short);
             gesture(nova, &out, s::UNDO_PARAMETER, |nova, pos| set_parameters(nova, id, &[(k, f64::from(pos))]));
             out.response
         }

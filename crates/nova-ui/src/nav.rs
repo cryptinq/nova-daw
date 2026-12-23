@@ -196,7 +196,9 @@ pub fn run(nova: &mut Nova, action: Action) -> bool {
 pub fn overview_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let th = Theme::current(ui.ctx());
     let painter = ui.painter_at(r);
-    painter.rect_filled(r, 0.0, th.lane);
+    painter.rect_filled(r, 0.0, th.panel);
+    let r = r.shrink2(vec2(theme::GRID, 3.0));
+    painter.rect_filled(r, theme::RADIUS_CLIP, th.lane);
     let p = nova.project().clone();
     let page = (r.width() / nova.arrange.px_per_quarter) as f64;
     let end = p.content_end().as_quarters().max(16.0).max(nova.arrange.scroll + page);
@@ -206,18 +208,24 @@ pub fn overview_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
         let y = r.top() + theme::GRID / 2.0 + i as f32 * row;
         for c in &t.clips {
             let on = t.active && c.clip.active;
-            let (_, _, color) = crate::arrange::clip_colors(&th, c.clip.color, on, false);
+            let (color, _, _) = crate::arrange::clip_colors(&th, c.clip.color, on, false);
             let (a, b) = (x_of(c.start.as_quarters()), x_of(c.end().as_quarters()));
             // Thin rows keep at least one pixel.
             let bar = Rect::from_min_max(pos2(a, y), pos2(b.max(a + 1.0), y + (row - 1.0).max(1.0)));
-            painter.rect_filled(bar, 0.0, color);
+            painter.rect_filled(bar, 1.0, color);
         }
     }
     let view = Rect::from_min_max(
         pos2(x_of(nova.arrange.scroll), r.top()),
         pos2(x_of(nova.arrange.scroll + page).min(r.right()), r.bottom()),
     );
-    painter.rect(view, 0.0, th.text.gamma_multiply(0.08), Stroke::new(1.0, th.text2), StrokeKind::Inside);
+    painter.rect(
+        view,
+        theme::RADIUS_CLIP,
+        th.text.gamma_multiply(0.06),
+        Stroke::new(1.0, th.hover),
+        StrokeKind::Inside,
+    );
     if nova.status.playing {
         let x = x_of(nova.status.position.as_quarters());
         painter.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, th.play));
@@ -315,7 +323,8 @@ pub fn wave_zoom_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
 pub fn scrub_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let th = Theme::current(ui.ctx());
     let painter = ui.painter_at(r);
-    painter.rect_filled(r, 0.0, th.raised);
+    painter.rect_filled(r, 0.0, th.panel);
+    painter.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, th.line));
     let p = nova.project().clone();
     // Incomplete bars are hatched.
     for c in &p.meter.changes {

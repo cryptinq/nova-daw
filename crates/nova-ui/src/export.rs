@@ -123,7 +123,7 @@ pub fn window(nova: &mut Nova, ctx: &egui::Context) {
         });
         let meter = &nova.project().meter;
         row(ui, s::RENDER_START, |ui| {
-            if let Some(t) = position_fields(ui, meter, ask.range.start, s::RENDER_START_PARTS, true).0 {
+            if let Some(t) = position_fields(ui, meter, ask.range.start, s::RENDER_START_PARTS, (true, false)).0 {
                 ask.range.start = t.max(Ticks::ZERO);
             }
         });

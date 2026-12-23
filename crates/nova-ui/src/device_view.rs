@@ -611,7 +611,6 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     if crate::widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Device;
     }
-    ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));
     crate::clip_view::resize_edge(ui, rect, &mut nova.device_view.height, (MIN_HEIGHT, MAX_HEIGHT));
     let message = |ui: &Ui, text: &str| {
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, theme::body(theme::SIZE_BODY), th.text3);
@@ -624,7 +623,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     read_meters(nova, track, ui.input(|i| i.stable_dt));
     let project = automation::shown(nova);
     let Some(t) = project.track(track) else { return };
-    let color = if t.kind == TrackKind::Main { th.text3 } else { theme::track_color(t.color) };
+    let color = if t.kind == TrackKind::Main { th.accent } else { theme::track_color(t.color) };
     if t.chain.is_empty() {
         message(ui, s::NO_DEVICE);
     }
@@ -759,9 +758,10 @@ pub fn rows(h: f32) -> usize {
 }
 
 fn width(nova: &Nova, d: &Device, h: f32) -> f32 {
-    if nova.device_view.folded.contains(&d.id) {
-        return FOLDED;
-    }
+    if nova.device_view.folded.contains(&d.id) { FOLDED } else { open_width(nova, d, h) + 2.0 * GAP }
+}
+
+fn open_width(nova: &Nova, d: &Device, h: f32) -> f32 {
     if let Some(n) = d.native() {
         return if nova.device_view.compact.contains(&d.id) {
             MIN_CARD
@@ -787,7 +787,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
     let label = title(p, d);
     let selected = nova.device_view.selected.contains(&d.id);
     let folded = nova.device_view.folded.contains(&d.id);
-    let edge = if selected { th.accent } else { th.line };
+    let edge = if selected { theme::mix(color, th.raised, 0.35) } else { th.line };
     ui.painter().rect(r, theme::RADIUS_DEVICE, th.raised, Stroke::new(1.0, edge), StrokeKind::Inside);
     let title = if folded { r } else { Rect::from_min_size(r.min, vec2(r.width(), TITLE)) };
 
@@ -821,7 +821,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
 
     let activator = |nova: &mut Nova, ui: &mut Ui| {
         let what = s::of(s::DEVICE_ACTIVATOR, &label);
-        let r = widgets::toggle(ui, d.on, icon::POWER, &what, color, s::DEVICE_ACTIVATOR);
+        let r = widgets::switch(ui, d.on, &what, color, s::DEVICE_ACTIVATOR);
         let id = d.id;
         if let Some((track, _)) = find_device(p, id) {
             automation::attach(nova, ui, &r, track, ParamId::DeviceOn(id));
@@ -838,7 +838,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
     if folded {
         ui.scope_builder(UiBuilder::new().max_rect(r), |ui| activator(nova, ui));
         // The name reads from bottom to top.
-        let galley = ui.painter().layout_no_wrap(label.clone(), theme::body(theme::SIZE_BODY), text);
+        let galley = ui.painter().layout_no_wrap(label.clone(), theme::strong(theme::SIZE_BODY), text);
         let clip = Rect::from_min_max(pos2(r.left(), r.top() + TITLE), r.max);
         let at = pos2(r.center().x - galley.size().y / 2.0, r.bottom() - 2.0 * GAP);
         let shape = egui::epaint::TextShape::new(at, galley, text).with_angle(-std::f32::consts::FRAC_PI_2);
@@ -848,7 +848,7 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
 
     ui.painter()
         .line_segment([pos2(r.left(), title.bottom()), pos2(r.right(), title.bottom())], Stroke::new(1.0, th.line));
-    let bar = title.shrink2(vec2(theme::GRID / 2.0, (TITLE - theme::CONTROL_HEIGHT) / 2.0));
+    let bar = title.shrink2(vec2(theme::GRID, (TITLE - theme::CONTROL_HEIGHT) / 2.0));
     let mut right = bar.right();
     ui.scope_builder(UiBuilder::new().max_rect(bar), |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -871,13 +871,13 @@ fn card_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, d: &Arc<Device>, 
     });
     let space = Rect::from_min_max(pos2(left + GAP, bar.top()), pos2(right - GAP, bar.bottom()));
     if !rack_view::title_field(nova, ui, space, d.id) {
-        let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), theme::body(theme::SIZE_BODY), text);
+        let mut job = egui::text::LayoutJob::simple_singleline(label.clone(), theme::strong(theme::SIZE_BODY), text);
         job.wrap = egui::text::TextWrapping::truncate_at_width(space.width().max(0.0));
         let galley = ui.fonts_mut(|f| f.layout_job(job));
         ui.painter().galley(space.left_center() - vec2(0.0, galley.size().y / 2.0), galley, text);
     }
 
-    let body = Rect::from_min_max(pos2(r.left(), title.bottom()), r.max).shrink(GAP);
+    let body = Rect::from_min_max(pos2(r.left(), title.bottom()), r.max).shrink2(vec2(2.0 * GAP, GAP));
     body_ui(nova, ui, body, p, d, color);
 }
 
@@ -1145,7 +1145,7 @@ fn params_ui(
             text,
             enabled: !info.read_only && free,
         };
-        let mut out = slide.bar(&mut ui, r.size(), color);
+        let mut out = slide.cell(&mut ui, r.size(), color, &info.name);
         if let (Some(pos), true) = (&mut out.pos, info.steps > 0) {
             *pos = (*pos * info.steps as f32).round() / info.steps as f32;
         }

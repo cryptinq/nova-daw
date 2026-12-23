@@ -334,7 +334,7 @@ fn macro_ui(
     let slide = Slide { label: &label, pos: v as f32, default: 0.0, text, enabled: free };
     let used = rack.maps.iter().any(|x| usize::from(x.index) == k);
     let color = m.color.map_or(if used { color } else { th.text3 }, theme::track_color);
-    let out = slide.short_bar(ui, r.size(), color, &name);
+    let out = slide.cell(ui, r.size(), color, &name);
     gesture(nova, &out, s::UNDO_MACRO, |nova, pos| set_parameters(nova, id, &[(k as u32, f64::from(pos))]));
     automation::mark(nova, ui, &out.response, track, which);
     if let Some((_, picked)) = nova.device_view.racks.mapping.filter(|m| m.0 == id) {
@@ -756,9 +756,9 @@ fn chain_ui(
     let back = ui.interact(row, ui.scope_id().with("chain"), Sense::click_and_drag());
     back.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, s::chain(&name)));
     let fill = if selected || shown { th.lane } else { th.raised };
-    ui.painter().rect_filled(row, 0.0, fill);
+    ui.painter().rect_filled(row, theme::RADIUS_CLIP, fill);
     if selected {
-        ui.painter().rect_stroke(row, 0.0, Stroke::new(1.0, th.accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(row, theme::RADIUS_CLIP, Stroke::new(1.0, th.accent), StrokeKind::Inside);
     }
     if back.clicked() || back.drag_started() {
         let more = ui.input(|i| i.modifiers.command || i.modifiers.shift);
@@ -780,7 +780,7 @@ fn chain_ui(
     chain_menu(nova, &back, id, c, &name);
 
     let bar = Rect::from_min_size(row.min, vec2(theme::GRID, row.height()));
-    ui.painter().rect_filled(bar.shrink2(vec2(0.0, 1.0)), 0.0, theme::track_color(c.color));
+    ui.painter().rect_filled(bar.shrink2(vec2(0.0, 2.0)), 2.0, theme::track_color(c.color));
     let at = Rect::from_min_max(pos2(bar.right() + theme::GRID, row.top()), pos2(row.left() + NAME, row.bottom()));
     if !rename_field(nova, ui, at, Named::Chain(c.id)) {
         let heard = c.on && r.hears(c);

@@ -3164,9 +3164,7 @@ fn a_project_has_its_folder_and_finds_its_files_again() {
     h.run_steps(2);
     finish(&mut h);
     assert_eq!(h.state().missing.lost.len(), 1);
-    click_on(&mut h, "1 media file is missing");
-    assert_named(&h);
-    // The picture has no path of this machine.
+    // The picture has no path of this machine, nor a window as wide as one.
     let id = h.state().missing.lost[0];
     let real = h.state().project().assets[&id].path.clone();
     let shown = |h: &mut Harness<'static, Nova>, path: &str| {
@@ -3174,6 +3172,8 @@ fn a_project_has_its_folder_and_finds_its_files_again() {
         h.run_steps(2);
     };
     shown(&mut h, "/music/Song Project/Samples/Imported/drums.wav");
+    click_on(&mut h, "1 media file is missing");
+    assert_named(&h);
     results.add(h.try_snapshot("missing_files"));
     shown(&mut h, &real);
     nova_ui::missing::search(h.state_mut(), vec![away]);
@@ -4185,4 +4185,82 @@ fn a_screen_reader_finds_clips_and_notes() {
     let clip = ask(&mut h, "Clip ");
     assert!(clip.contains("track ") && clip.contains(" at ") && clip.contains("length "), "{clip}");
     assert!(matches!(&h.state().arrange.selection, nova_ui::arrange::Selection::Clips(v) if v.len() == 1));
+}
+
+/// A whole song in the window: what the drawing is judged on.
+fn song_harness(size: egui::Vec2) -> Harness<'static, Nova> {
+    use nova_core::arrangement::TrackKind;
+    use nova_core::edit;
+    use nova_core::notes::Note;
+    use nova_core::project::TickRange;
+    let mut h = arrangement_harness(1.0);
+    let q = Ticks::quarters;
+    let n = h.state_mut();
+    n.history.edit("setup", |p| {
+        let names = ["Tone", "Drums"];
+        for (t, name) in p.all_tracks_mut().zip(names) {
+            std::sync::Arc::make_mut(t).name = name.into();
+        }
+        // Bars where the clips are, and a figure: key and sixteenth.
+        type Part = (&'static str, u8, &'static [(i64, i64)], &'static [(u8, i64, i64)]);
+        let parts: [Part; 4] = [
+            ("Bass", 2, &[(0, 4), (4, 4), (12, 4)], &[(36, 0, 3), (36, 4, 2), (43, 6, 2), (48, 8, 4), (43, 13, 3)]),
+            ("Keys", 9, &[(2, 6), (8, 4), (12, 4)], &[(60, 0, 8), (64, 0, 8), (67, 0, 8), (59, 8, 8), (62, 8, 8)]),
+            ("Lead", 19, &[(4, 4), (12, 4)], &[(72, 0, 2), (76, 2, 2), (79, 4, 3), (77, 8, 2), (74, 11, 4)]),
+            ("Pad", 15, &[(0, 8), (8, 8)], &[(48, 0, 16), (55, 0, 16), (64, 0, 16)]),
+        ];
+        for (name, color, bars, figure) in parts {
+            let t = edit::add_track(p, TrackKind::Midi, None);
+            let track = edit::track_mut(p, t).unwrap();
+            (track.name, track.color) = (name.into(), color);
+            for &(at, len) in bars {
+                let c = edit::add_midi_clip(p, t, TickRange { start: q(4 * at), len: q(4) }).unwrap();
+                edit::update_clips(p, &[c], |c, _| (c.name, c.color) = (name.into(), color));
+                let s = Ticks::beat(16).0;
+                edit::edit_midi(p, c, |m| {
+                    m.put(figure.iter().map(|(k, at, len)| Note::new(*k, Ticks(s * at), Ticks(s * len), 100)));
+                });
+                edit::resize(p, c, edit::Edge::End, q(4 * (at + len)), Ticks(1));
+            }
+        }
+        let back = edit::add_return(p).unwrap();
+        for (k, t) in p.tracks.clone().iter().enumerate() {
+            let t = edit::track_mut(p, t.id).unwrap();
+            t.mixer.volume_db = 1.5 - 1.5 * k as f32;
+            t.mixer.pan = nova_core::mixer::Pan::Stereo([0.0, 0.3, 0.0, -0.4, 0.2, -0.1][k % 6]);
+            t.mixer.sends.insert(back, -6.0 - 3.0 * k as f32);
+        }
+    });
+    n.arrange.px_per_quarter = 15.0;
+    let lead = n.project().tracks[4].id;
+    n.arrange.selection = nova_ui::arrange::Selection::Tracks(vec![lead]);
+    nova_ui::device_view::add_native(n, nova_core::native::Model::Synth);
+    nova_ui::device_view::add_native(n, nova_core::native::Model::Eq);
+    nova_ui::device_view::add_native(n, nova_core::native::Model::Delay);
+    n.device_view.open = true;
+    h.set_size(size);
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn a_song() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    let mut h = song_harness(egui::vec2(1_600.0, 940.0));
+    h.state_mut().browser.open = true;
+    h.run_steps(3);
+    assert_named(&h);
+    h.snapshot("song_devices");
+    let n = h.state_mut();
+    (n.device_view.open, n.mixer.open, n.browser.open) = (false, true, false);
+    h.run_steps(3);
+    h.snapshot("song_mixer");
+    let n = h.state_mut();
+    n.mixer.open = false;
+    let clip = n.project().tracks[4].clips[0].id;
+    n.arrange.selection = nova_ui::arrange::Selection::Clips(vec![clip]);
+    (n.clip_view.open, n.clip_view.height) = (true, 380.0);
+    h.run_steps(3);
+    h.snapshot("song_notes");
+    results.extend_harness(&mut h);
 }

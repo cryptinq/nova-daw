@@ -219,7 +219,6 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     if crate::widgets::pressed_in(ui, rect) {
         nova.view.focus = Context::Clip;
     }
-    ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));
     if !nova.clip_view.full {
         resize_edge(ui, rect, &mut nova.clip_view.height, (MIN_HEIGHT, MAX_HEIGHT));
     }
@@ -485,7 +484,7 @@ fn beat_edge_row(nova: &mut Nova, ui: &mut Ui, p: &Project, c: &Placement, edge:
     };
     ui.horizontal(|ui| {
         row_label(ui, title);
-        let (new, began, ended) = crate::control_bar::position_fields(ui, &clip_meter(p, c), at, names, true);
+        let (new, began, ended) = crate::control_bar::position_fields(ui, &clip_meter(p, c), at, names, (true, false));
         if began {
             nova.history.begin_gesture(s::UNDO_CLIP_REGION);
         }
@@ -527,7 +526,7 @@ pub(crate) fn window_rows(
         ui.horizontal(|ui| {
             row_label(ui, s::CLIP_START);
             let (new, began, ended) =
-                crate::control_bar::position_fields(ui, &meter, w.start, s::CLIP_START_BEATS, true);
+                crate::control_bar::position_fields(ui, &meter, w.start, s::CLIP_START_BEATS, (true, false));
             // Past the loop's end, the loop would never play.
             let new = new.map(|t| Window { start: if w.looped { t.min(w.brace.end() - Ticks(1)) } else { t }, ..w });
             change(nova, (began, ended), new);
@@ -550,7 +549,7 @@ pub(crate) fn window_rows(
     ui.horizontal(|ui| {
         row_label(ui, s::CLIP_LOOP_START);
         let (new, began, ended) =
-            crate::control_bar::position_fields(ui, &meter, w.brace.start, s::CLIP_LOOP_START_BEATS, true);
+            crate::control_bar::position_fields(ui, &meter, w.brace.start, s::CLIP_LOOP_START_BEATS, (true, false));
         change(nova, (began, ended), new.map(|start| Window { brace: TickRange { start, ..w.brace }, ..w }));
     });
     ui.horizontal(|ui| {

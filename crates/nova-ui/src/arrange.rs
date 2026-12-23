@@ -444,9 +444,10 @@ pub fn clip_colors(th: &Theme, color: u8, active: bool, selected: bool) -> (Colo
         0 => theme::track_color(color),
         _ => theme::mix(theme::track_color(color & !UNUSED), th.text3, 0.8),
     };
-    let body = theme::mix(base, th.lane, 0.55);
-    let title = if selected { theme::mix(base, th.lift, 0.35) } else { base };
-    (title, body, theme::mix(base, th.lift, th.wave))
+    // What is off steps back.
+    let base = if active { base } else { theme::mix(base, th.lane, 0.45) };
+    let body = if selected { theme::mix(base, Color32::WHITE, 0.6) } else { theme::mix(base, theme::INK, 0.1) };
+    (base, body, theme::mix(base, theme::INK, th.wave))
 }
 
 /// Draws the whole view in `rect`.
@@ -538,10 +539,10 @@ fn ruler_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
         let labelled = is_bar && (bar - 1) % every == 0;
         // Minor ticks stop above the loop brace.
         let base = r.bottom() - BRACE_HEIGHT;
-        let h = if labelled { r.height() } else { (r.height() - BRACE_HEIGHT) * 0.35 };
+        let h = (r.height() - BRACE_HEIGHT) * if labelled { 0.8 } else { 0.2 };
         p.line_segment(
-            [pos2(x, base - h), pos2(x, if labelled { r.bottom() } else { base })],
-            Stroke::new(1.0, th.text3),
+            [pos2(x, base - h), pos2(x, base)],
+            Stroke::new(1.0, if labelled { th.text3 } else { th.hover }),
         );
         if labelled {
             p.text(
@@ -557,8 +558,8 @@ fn ruler_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let lb = nova.project().loop_brace;
     let (x0, x1) = (st.x_of(r, lb.start), st.x_of(r, lb.end()));
     let brace = Rect::from_min_max(pos2(x0, r.bottom() - BRACE_HEIGHT), pos2(x1, r.bottom()));
-    let col = if nova.project().loop_on { th.accent } else { th.text3 };
-    p.rect_filled(brace, 1.0, col);
+    let col = if nova.project().loop_on { th.accent } else { th.hover };
+    p.rect_filled(brace.shrink2(vec2(0.0, 1.0)), 2.0, col);
     if nova.arrange.mark == nav::Mark::LoopBrace {
         p.rect_stroke(brace, 1.0, Stroke::new(1.0, th.text), StrokeKind::Inside);
     }
@@ -686,7 +687,7 @@ fn time_ruler_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     let mut sec = (s0 / step).ceil() * step;
     while sec <= s1 {
         let x = st.x_of(r, tempo.ticks_at_seconds(sec));
-        p.line_segment([pos2(x, r.top()), pos2(x, r.top() + theme::GRID * 1.5)], Stroke::new(1.0, th.text3));
+        p.line_segment([pos2(x, r.top()), pos2(x, r.top() + theme::GRID * 1.5)], Stroke::new(1.0, th.hover));
         let m = (sec / 60.0).floor();
         let rest = sec - m * 60.0;
         let label = if step < 1.0 { format!("{m}:{rest:06.3}") } else { format!("{m}:{:02.0}", rest) };
@@ -711,9 +712,19 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     // Grid lines and track separators.
     let a = st.t_of(lanes, lanes.left()).max(Ticks::ZERO);
     let b = st.t_of(lanes, lanes.right());
-    for (t, bar) in st.grid.lines(&project.meter, st.px_per_quarter, a, b) {
+    let lines: Vec<(Ticks, bool)> = st.grid.lines(&project.meter, st.px_per_quarter, a, b).into_iter().collect();
+    // Every other group of four bars is a little lighter: the eye counts them.
+    let mut bars = lines.iter().filter(|l| l.1).map(|l| l.0).peekable();
+    while let Some(t) = bars.next() {
+        if (project.meter.to_bar_beat(t).bar - 1).div_euclid(4) % 2 != 0 {
+            let to = bars.peek().map_or(lanes.right(), |t| st.x_of(lanes, *t));
+            let group = Rect::from_x_y_ranges(st.x_of(lanes, t)..=to, lanes.y_range());
+            painter.rect_filled(group, 0.0, th.lift.gamma_multiply(0.018));
+        }
+    }
+    for (t, bar) in lines {
         let x = st.x_of(lanes, t);
-        let c = if bar { th.line } else { theme::mix(th.line, th.lane, 0.5) };
+        let c = theme::mix(th.line, th.lane, if bar { 0.15 } else { 0.65 });
         painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, c));
     }
     for &Row { top, h, .. } in &rws {
@@ -844,7 +855,7 @@ fn lanes_ui(nova: &mut Nova, ui: &mut Ui, lanes: Rect) {
     }
     if nova.status.playing {
         let x = nova.arrange.x_of(lanes, nova.status.position);
-        painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.0, th.play));
+        painter.line_segment([pos2(x, lanes.top()), pos2(x, lanes.bottom())], Stroke::new(1.5, th.text));
     }
 
     if !envelopes::input(nova, ui, &resp, lanes, &env) {
@@ -904,12 +915,12 @@ fn draw_clip(
 ) {
     let th = Theme::current(painter.ctx());
     let (title, body, wave) = clip_colors(&th, c.clip.color, c.clip.active, selected);
-    let r = theme::RADIUS;
+    let r = theme::RADIUS_CLIP;
     let title_rect = Rect::from_min_max(cr.min, pos2(cr.right(), (cr.top() + TITLE_HEIGHT).min(cr.bottom())));
     let audio = c.clip.audio().map(|a| a.0);
     let spans = if audio.is_some() { wave_spans(project, c, cr, painter.clip_rect()) } else { Vec::new() };
     let st = &nova.arrange;
-    let rms_col = theme::mix(wave, th.lift, 0.25);
+    let rms_col = theme::mix(wave, theme::INK, 0.5);
     let ppp = painter.ctx().pixels_per_point();
     let asset_info = audio.and_then(|a| project.assets.get(&a));
     let gain = c.clip.gain() * st.wave_zoom;
@@ -967,7 +978,10 @@ fn draw_clip(
         painter.rect_filled(cr, r, body);
         painter.rect_filled(title_rect, egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, title);
     }
-    let text_col = if c.clip.active { th.ink(title) } else { th.lane };
+    if selected {
+        painter.rect_stroke(cr, r, Stroke::new(1.0, th.text), StrokeKind::Outside);
+    }
+    let text_col = th.ink(title);
     let name_rect = title_rect.shrink2(vec2(theme::GRID, 0.0));
     if name_rect.width() > theme::GRID && !c.clip.name.is_empty() {
         let text = painter.layout_no_wrap(c.clip.name.clone(), theme::body(theme::SIZE_SMALL), text_col);
@@ -1126,7 +1140,6 @@ pub(crate) fn cpu_waveform(
 
 /// Fade curves over the waveform band.
 fn draw_fades(nova: &Nova, pp: &egui::Painter, c: &Placement, cr: Rect, band: Rect) {
-    let th = Theme::current(pp.ctx());
     let st = &nova.arrange;
     let f = c.clip.fades;
     for (fade_in, len, curve) in [(true, f.fade_in, f.in_curve), (false, f.fade_out, f.out_curve)] {
@@ -1150,7 +1163,7 @@ fn draw_fades(nova: &Nova, pp: &egui::Painter, c: &Placement, cr: Rect, band: Re
                 pos2(xa + (xb - xa) * u, band.bottom() - g * band.height())
             })
             .collect();
-        pp.add(egui::Shape::line(pts, Stroke::new(1.5, th.text)));
+        pp.add(egui::Shape::line(pts, Stroke::new(1.5, theme::INK)));
     }
 }
 
@@ -1775,9 +1788,9 @@ fn pinned_ui(nova: &mut Nova, ui: &mut Ui, r: Rect) {
     }
     if nova.status.playing {
         let x = nova.arrange.x_of(lanes, nova.status.position);
-        ui.painter_at(lanes).line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, th.play));
+        ui.painter_at(lanes).line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.5, th.text));
     }
-    ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, th.text3));
+    ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, th.hover));
 }
 
 /// One track header. More controls appear as the track gets taller.
@@ -1786,12 +1799,14 @@ fn header_row(nova: &mut Nova, ui: &mut Ui, project: &Project, t: &Arc<Track>, r
     let painter = ui.painter_at(area);
     let pinned = matches!(t.kind, TrackKind::Return | TrackKind::Main);
     let selected = nova.arrange.selection.lanes(project).contains(&t.id);
-    painter.rect_filled(row, 0.0, if selected || crate::links::is_lit(nova, t) { th.raised } else { th.panel });
+    let color = if t.kind == TrackKind::Main { th.text2 } else { theme::track_color(t.color) };
+    let lit = selected || crate::links::is_lit(nova, t);
+    painter.rect_filled(row, 0.0, if lit { theme::mix(th.raised, color, 0.1) } else { th.panel });
     painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, th.line));
-    let color = if t.kind == TrackKind::Main { th.text3 } else { theme::track_color(t.color) };
     let left = row.left() + project.depth(t.id) as f32 * INDENT;
-    painter.rect_filled(Rect::from_min_size(pos2(left, row.top()), vec2(theme::GRID, row.height())), 0.0, color);
-    let bars = Rect::from_min_max(pos2(row.right() - HEADER_METER, row.top() + 1.0), row.max - vec2(0.0, 1.0));
+    let chip = Rect::from_min_size(pos2(left, row.top()), vec2(theme::GRID, row.height())).shrink2(vec2(0.0, 1.0));
+    painter.rect_filled(chip, egui::CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 }, color);
+    let bars = Rect::from_min_max(pos2(row.right() - HEADER_METER, row.top() + 3.0), row.max - vec2(2.0, 3.0));
     crate::widgets::vertical_meter(ui, bars.intersect(area), &nova.mixer.meter(t.id), crate::strip::clips(t));
 
     // Behind the controls: selection, menu, dragging.
@@ -1969,7 +1984,9 @@ pub(crate) fn name_field(
         }
         return None;
     }
-    let label = egui::Label::new(egui::RichText::new(name).color(th.text)).truncate().sense(Sense::click());
+    let label = egui::Label::new(egui::RichText::new(name).font(theme::strong(theme::SIZE_BODY)).color(th.text))
+        .truncate()
+        .sense(Sense::click());
     let r = ui.add(label);
     if r.double_clicked() {
         nova.arrange.renaming = Some((id, name.to_owned()));

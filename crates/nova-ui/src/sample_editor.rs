@@ -272,7 +272,7 @@ pub(crate) fn show(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Place
     let strip = Rect::from_min_size(ruler.left_bottom(), vec2(r.width(), STRIP_HEIGHT));
     let wave = Rect::from_min_max(strip.left_bottom(), r.max);
     let painter = ui.painter_at(r);
-    painter.rect_filled(ruler, 0.0, th.raised);
+    painter.rect_filled(ruler, 0.0, th.panel);
     painter.rect_filled(strip, 0.0, th.panel);
     painter.rect_filled(wave, 0.0, th.lane);
     let Some((asset, _)) = c.clip.audio() else { return };
@@ -328,7 +328,7 @@ pub(crate) fn show(nova: &mut Nova, ui: &mut Ui, r: Rect, p: &Project, c: &Place
 /// The whole file, straight between its markers.
 fn draw_wave(nova: &Nova, painter: &egui::Painter, wave: Rect, c: &Placement, ax: &Axis, file_frames: f64) {
     let th = Theme::current(painter.ctx());
-    let (_, _, color) = crate::arrange::clip_colors(&th, c.clip.color, c.clip.active, false);
+    let (color, _, _) = crate::arrange::clip_colors(&th, c.clip.color, c.clip.active, false);
     let Some((asset, _)) = c.clip.audio() else { return };
     let Some(peaks) = nova.media.peaks(asset) else {
         let msg = crate::missing::text(nova, asset);

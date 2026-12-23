@@ -1,6 +1,6 @@
 //! The Mixer: one strip per track, returns and Main on the right.
 
-use egui::{Align2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use nova_core::arrangement::{Track, TrackKind};
 
 use crate::app::Nova;
@@ -13,10 +13,10 @@ use crate::widgets;
 pub const DEFAULT_HEIGHT: f32 = 84.0 * theme::GRID;
 pub const MIN_HEIGHT: f32 = 50.0 * theme::GRID;
 pub const MAX_HEIGHT: f32 = 160.0 * theme::GRID;
-const STRIP: f32 = 24.0 * theme::GRID;
-const NAME: f32 = 5.0 * theme::GRID;
+const STRIP: f32 = 26.0 * theme::GRID;
+const NAME: f32 = 6.0 * theme::GRID;
 const TOOLS: f32 = 7.0 * theme::GRID;
-const FADER_WIDTH: f32 = 11.0 * theme::GRID;
+const PEAK: f32 = 9.0 * theme::GRID;
 const MIN_FADER: f32 = 12.0 * theme::GRID;
 const GAP: f32 = theme::GRID / 2.0;
 
@@ -24,7 +24,6 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let rect = ui.max_rect();
     crate::info::area(ui, rect, s::INFO_MIXER);
-    ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, th.line));
     crate::clip_view::resize_edge(ui, rect, &mut nova.mixer.height, (MIN_HEIGHT, MAX_HEIGHT));
     let tools = Rect::from_min_size(rect.min, vec2(TOOLS, rect.height()));
     sections(nova, ui, tools);
@@ -52,7 +51,7 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
             }
         });
     }
-    ui.painter().line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, th.line));
+    ui.painter().vline(right.left(), right.shrink(2.0 * theme::GRID).y_range(), Stroke::new(1.0, th.line));
 }
 
 /// Buttons that show or hide the sections.
@@ -78,23 +77,29 @@ fn strip_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, t: &Track) {
     let th = Theme::current(ui.ctx());
     let selected = matches!(&nova.arrange.selection, arrange::Selection::Tracks(v) if v.contains(&t.id));
     let painter = ui.painter().clone();
-    painter.rect_filled(r, 0.0, if selected { th.raised } else { th.panel });
-    painter.line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.0, th.line));
-    nova.arrange.add_area(t.id, r.intersect(ui.clip_rect()));
+    let color = if t.kind == TrackKind::Main { th.text2 } else { theme::track_color(t.color) };
+    let whole = r;
+    let r = r.shrink2(vec2(1.0, GAP));
+    let radius = theme::RADIUS;
+    let tint = if selected { 0.2 } else { 0.07 };
+    painter.rect_filled(r, radius, theme::mix(th.raised, color, tint));
+    if selected {
+        painter.rect_stroke(r, radius, Stroke::new(1.0, color), StrokeKind::Inside);
+    }
+    nova.arrange.add_area(t.id, whole.intersect(ui.clip_rect()));
     let back = ui.interact(r, ui.scope_id().with(("strip", t.id)), Sense::click());
     if back.clicked() {
         arrange::select_track(nova, t.id, ui.input(|i| i.modifiers));
     }
     arrange::track_menu(nova, &back, t);
 
-    let name = Rect::from_min_size(r.min, vec2(r.width() - 1.0, NAME));
-    let color = if t.kind == TrackKind::Main { th.text3 } else { theme::track_color(t.color) };
-    painter.rect_filled(name, 0.0, color);
-    let at = name.left_center() + vec2(theme::GRID, 0.0);
-    let font = theme::body(theme::SIZE_BODY);
+    let name = Rect::from_min_size(r.min, vec2(r.width(), NAME));
+    painter.rect_filled(name, egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 }, color);
+    let at = name.left_center() + vec2(1.5 * theme::GRID, 0.0);
+    let font = theme::strong(theme::SIZE_BODY);
     painter.with_clip_rect(name.shrink(1.0)).text(at, Align2::LEFT_CENTER, &t.name, font, th.ink(color));
 
-    let inner = Rect::from_min_max(pos2(r.left(), name.bottom()), r.max).shrink2(vec2(theme::GRID, GAP));
+    let inner = Rect::from_min_max(pos2(r.left(), name.bottom()), r.max).shrink2(vec2(theme::GRID, theme::GRID));
     let mut ui = ui.new_child(UiBuilder::new().max_rect(inner));
     ui.set_clip_rect(r.intersect(ui.clip_rect()));
     ui.spacing_mut().item_spacing = vec2(GAP, GAP);
@@ -132,7 +137,7 @@ fn strip_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, t: &Track) {
         }
     }
     // From the bottom: optional lines, switches, then the fader takes the rest.
-    let mut below = theme::CONTROL_HEIGHT + GAP;
+    let mut below = 3.0 * (theme::CONTROL_HEIGHT + GAP);
     if nova.mixer.delay {
         below += theme::CONTROL_HEIGHT + GAP;
     }
@@ -141,18 +146,21 @@ fn strip_ui(nova: &mut Nova, ui: &mut Ui, r: Rect, t: &Track) {
     }
     let left = inner.bottom() - ui.cursor().top();
     let height = (left - below).max(MIN_FADER);
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(w - FADER_WIDTH - GAP);
-            strip::peak(nova, ui, t, w - FADER_WIDTH - GAP);
-            strip::volume_field(nova, ui, t);
-            ui.horizontal(|ui| strip::pan(nova, ui, t));
-            if t.kind == TrackKind::Return {
-                strip::pre_post(nova, ui, t);
-            }
-        });
-        strip::fader(nova, ui, t, vec2(FADER_WIDTH, height));
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::CONTROL_HEIGHT);
+        strip::pan(nova, ui, t);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| strip::volume_field(nova, ui, t));
     });
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::CONTROL_HEIGHT - theme::GRID);
+        if t.kind == TrackKind::Return {
+            strip::pre_post(nova, ui, t);
+        }
+        let room = ui.available_width();
+        ui.add_space((room - PEAK).max(0.0));
+        strip::peak(nova, ui, t, PEAK);
+    });
+    strip::fader(nova, &mut ui, t, vec2(w, height));
     ui.horizontal(|ui| {
         ui.set_min_height(theme::CONTROL_HEIGHT);
         strip::switches(nova, ui, t);

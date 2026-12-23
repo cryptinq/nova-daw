@@ -177,8 +177,8 @@ fn third_party(root: &Path) -> Result<String, String> {
     }
     let fonts = root.join("crates/nova-ui/assets/fonts/OFL.txt");
     let ofl = std::fs::read_to_string(&fonts).map_err(|e| format!("{}: {e}", fonts.display()))?;
-    list.push_str("Inter, JetBrains Mono: OFL-1.1\n");
-    texts.entry(ofl.trim().to_owned()).or_default().push("Inter, JetBrains Mono".to_owned());
+    list.push_str("Inter, NovaDigits: OFL-1.1\n");
+    texts.entry(ofl.trim().to_owned()).or_default().push("Inter, NovaDigits".to_owned());
     let mut out = format!("Nova is under the GNU General Public License, version 3 or later.\nIt contains:\n\n{list}");
     for (t, of) in &texts {
         let _ = write!(out, "\n{}\n{}\n\n{t}\n", "-".repeat(80), of.join(", "));

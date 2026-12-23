@@ -250,6 +250,12 @@ impl std::fmt::Debug for Nova {
     }
 }
 
+/// Around and behind a pane.
+fn pane_frame(ui: &Ui) -> egui::Frame {
+    let th = Theme::current(ui.ctx());
+    egui::Frame::NONE.fill(th.panel).outer_margin(theme::MARGIN).corner_radius(theme::RADIUS_PANE)
+}
+
 impl Nova {
     pub fn new(project: Project, audio: Box<dyn AudioPort>) -> Nova {
         Nova {
@@ -507,23 +513,23 @@ impl Nova {
 
     /// The Device View and, above it, the Clip View.
     fn details(&mut self, ui: &mut Ui) {
-        let th = Theme::current(ui.ctx());
+        let pane = pane_frame(ui);
         let full = self.clip_view.open && self.clip_view.full;
         if self.device_view.open && !full {
             egui::Panel::bottom("device-view")
-                .exact_size(self.device_view.height)
+                .exact_size(self.device_view.height + 2.0 * theme::MARGIN)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(th.panel))
-                .show(ui, |ui| crate::device_view::show(self, ui));
+                .frame(pane)
+                .show(ui, |ui| crate::widgets::pane(ui, |ui| crate::device_view::show(self, ui)));
         }
         if self.clip_view.open && !full {
             egui::Panel::bottom("clip-view")
-                .exact_size(self.clip_view.height)
+                .exact_size(self.clip_view.height + 2.0 * theme::MARGIN)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(th.panel))
-                .show(ui, |ui| crate::clip_view::show(self, ui));
+                .frame(pane)
+                .show(ui, |ui| crate::widgets::pane(ui, |ui| crate::clip_view::show(self, ui)));
         }
     }
 
@@ -581,47 +587,51 @@ impl Nova {
         self.automation.rows.clear();
         crate::strip::update(self, ctx.input(|i| i.stable_dt));
         let th = Theme::current(&ctx);
+        let pane = pane_frame(ui);
 
         egui::Panel::top("control-bar")
             .exact_size(theme::CONTROL_BAR_HEIGHT)
-            .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(th.window).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
             .show(ui, |ui| control_bar::show(self, ui));
         egui::Panel::bottom("status-bar")
             .exact_size(theme::STATUS_BAR_HEIGHT)
-            .frame(egui::Frame::NONE.fill(th.panel).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(th.window).inner_margin(egui::Margin::symmetric(theme::GRID as i8 * 2, 0)))
             .show(ui, |ui| self.status_bar(ui));
         if self.remote.mode.is_some() {
             egui::Panel::left("mappings")
-                .exact_size(self.browser.width)
+                .exact_size(self.browser.width + 2.0 * theme::MARGIN)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(th.panel))
-                .show(ui, |ui| crate::remote::panel(self, ui));
+                .frame(pane)
+                .show(ui, |ui| crate::widgets::pane(ui, |ui| crate::remote::panel(self, ui)));
         } else if self.browser.open {
             egui::Panel::left("browser")
-                .exact_size(self.browser.width)
+                .exact_size(self.browser.width + 2.0 * theme::MARGIN)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(th.panel))
-                .show(ui, |ui| crate::browser_view::show(self, ui));
+                .frame(pane)
+                .show(ui, |ui| crate::widgets::pane(ui, |ui| crate::browser_view::show(self, ui)));
         }
         let full = self.clip_view.open && self.clip_view.full;
         if self.view.info && !full {
             let open = |on: bool, h: f32| if on { h } else { 0.0 };
             let (device, clip) = (&self.device_view, &self.clip_view);
             let height = open(device.open, device.height) + open(clip.open, clip.height);
+            let height = height + 2.0 * theme::MARGIN * f32::from(u8::from(device.open) + u8::from(clip.open));
             egui::Panel::bottom("detail")
-                .exact_size(height.max(crate::info::MIN_HEIGHT))
+                .exact_size(height.max(crate::info::MIN_HEIGHT + 2.0 * theme::MARGIN))
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(th.panel))
+                .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     egui::Panel::left("info")
-                        .exact_size(crate::info::WIDTH)
+                        .exact_size(crate::info::WIDTH + 2.0 * theme::MARGIN)
                         .resizable(false)
                         .show_separator_line(false)
-                        .frame(egui::Frame::NONE.fill(th.panel))
-                        .show(ui, crate::info::show);
+                        .frame(pane)
+                        .show(ui, |ui| crate::widgets::pane(ui, crate::info::show));
                     self.details(ui);
                 });
         } else {
@@ -629,33 +639,30 @@ impl Nova {
         }
         if self.mixer.open && !full {
             egui::Panel::bottom("mixer")
-                .exact_size(self.mixer.height)
+                .exact_size(self.mixer.height + 2.0 * theme::MARGIN)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(th.panel))
+                .frame(pane)
                 .show(ui, |ui| {
                     let rect = ui.max_rect();
                     if crate::widgets::pressed_in(ui, rect) {
                         // Track commands act on the selected strips.
                         self.view.focus = Context::Arrangement;
                     }
-                    crate::mixer_view::show(self, ui);
+                    crate::widgets::pane(ui, |ui| crate::mixer_view::show(self, ui));
                 });
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(if full { th.panel } else { th.window })).show(
-            ui,
-            |ui| {
-                let rect = ui.max_rect();
-                if full {
-                    self.arrange.hidden();
-                    return crate::clip_view::show(self, ui);
-                }
-                if crate::widgets::pressed_in(ui, rect) {
-                    self.view.focus = Context::Arrangement;
-                }
-                crate::arrange::show(self, ui, rect);
-            },
-        );
+        egui::CentralPanel::default().frame(pane).show(ui, |ui| {
+            let rect = ui.max_rect();
+            if full {
+                self.arrange.hidden();
+                return crate::widgets::pane(ui, |ui| crate::clip_view::show(self, ui));
+            }
+            if crate::widgets::pressed_in(ui, rect) {
+                self.view.focus = Context::Arrangement;
+            }
+            crate::widgets::pane(ui, |ui| crate::arrange::show(self, ui, rect));
+        });
         crate::browser::drop(self, ui);
         crate::browser_view::ghost(self, ui);
         crate::browser_view::window(self, &ctx);

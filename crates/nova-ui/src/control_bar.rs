@@ -11,7 +11,7 @@ use crate::keymap::Action;
 use crate::remote::{Mode, spot};
 use crate::strings as s;
 use crate::theme::{self, Theme};
-use crate::widgets::{NumField, NumOutput, icon_button, stereo_meter, toggle};
+use crate::widgets::{NumField, NumOutput, cluster, icon_button, solid_button, stereo_meter, toggle};
 use nova_core::remote::{Button, To};
 
 const DENOMINATORS: [u8; 5] = [1, 2, 4, 8, 16];
@@ -42,10 +42,13 @@ fn edit(nova: &mut Nova, out: &NumOutput, label: &'static str, f: impl FnOnce(&m
 }
 
 /// Settings, load and a short meter.
-const RIGHT_SIDE: f32 = 45.0 * theme::GRID;
+const RIGHT_SIDE: f32 = 46.0 * theme::GRID;
 
-fn separator(ui: &mut Ui) {
-    ui.add_space(theme::SEPARATOR_GAP - ui.spacing().item_spacing.x);
+/// Between two parts of a cluster.
+fn gap(ui: &mut Ui) {
+    let th = Theme::current(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(egui::vec2(2.0 * theme::GRID, theme::CONTROL_HEIGHT), egui::Sense::hover());
+    ui.painter().vline(r.center().x, r.shrink(1.5 * theme::GRID).y_range(), egui::Stroke::new(1.0, th.line));
 }
 
 pub fn show(nova: &mut Nova, ui: &mut Ui) {
@@ -57,23 +60,27 @@ pub fn show(nova: &mut Nova, ui: &mut Ui) {
             .max_width(room)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         bar.show(ui, |ui| {
-            file_menu(nova, ui);
-            separator(ui);
-            crate::sync::control(nova, ui);
-            tempo(nova, ui);
-            separator(ui);
-            signature(nova, ui);
-            separator(ui);
-            metronome(nova, ui);
-            quantization(nova, ui);
-            crate::grooves::control(nova, ui);
-            separator(ui);
-            transport(nova, ui);
-            separator(ui);
-            loop_punch(nova, ui);
+            ui.spacing_mut().item_spacing.x = theme::GRID;
+            cluster(ui, |ui| file_menu(nova, ui));
+            cluster(ui, |ui| {
+                crate::sync::control(nova, ui);
+                tempo(nova, ui);
+                gap(ui);
+                signature(nova, ui);
+            });
+            cluster(ui, |ui| {
+                metronome(nova, ui);
+                quantization(nova, ui);
+                crate::grooves::control(nova, ui);
+            });
+            cluster(ui, |ui| position(nova, ui));
+            cluster(ui, |ui| transport(nova, ui));
+            cluster(ui, |ui| loop_punch(nova, ui));
+            cluster(ui, |ui| scale_and_keys(nova, ui));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = theme::GRID;
+            ui.spacing_mut().item_spacing.x = theme::GRID / 2.0;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
             right_side(nova, ui);
         });
     });
@@ -281,7 +288,7 @@ pub(crate) fn position_fields(
     meter: &Meter,
     at: Ticks,
     labels: [&str; 3],
-    enabled: bool,
+    (enabled, large): (bool, bool),
 ) -> (Option<Ticks>, bool, bool) {
     let bb = meter.to_bar_beat(at);
     let sig = meter.signature_at(at);
@@ -290,13 +297,14 @@ pub(crate) fn position_fields(
     let mut new = None;
     let (mut began, mut ended) = (false, false);
     let parts = [
-        (bb.bar as f64, -9_999.0, 99_999.0, 4),
+        (bb.bar as f64, -9_999.0, 99_999.0, if large { 4 } else { 3 }),
         (bb.beat as f64, 1.0, beats, 2),
         (bb.sixteenth as f64, 1.0, sixteenths, 2),
     ];
     let mut vals = [bb.bar, bb.beat, bb.sixteenth];
     for (i, (v, lo, hi, chars)) in parts.into_iter().enumerate() {
-        let out = NumField::new(labels[i], v, lo, hi).default_value(1.0).chars(chars).enabled(enabled).show(ui);
+        let out =
+            NumField::new(labels[i], v, lo, hi).default_value(1.0).chars(chars).large(large).enabled(enabled).show(ui);
         began |= out.began;
         ended |= out.ended;
         if let Some(nv) = out.value {
@@ -307,7 +315,8 @@ pub(crate) fn position_fields(
     (new, began, ended)
 }
 
-fn transport(nova: &mut Nova, ui: &mut Ui) {
+/// Where the song is.
+fn position(nova: &mut Nova, ui: &mut Ui) {
     let th = Theme::current(ui.ctx());
     let meter = nova.project().meter.clone();
     let labels = [s::POSITION_BAR, s::POSITION_BEAT, s::POSITION_SIXTEENTH];
@@ -320,26 +329,29 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
             let [_, beat, six] = length_parts(Ticks(bars * bar - left.0), sig);
             for (label, v, chars) in [(labels[0], -bars, 4), (labels[1], beat + 1, 2), (labels[2], six + 1, 2)] {
                 let v = v as f64;
-                NumField::new(label, v, v, v).chars(chars).color(Some(th.solo)).enabled(false).show(ui);
+                NumField::new(label, v, v, v).chars(chars).large(true).color(Some(th.solo)).enabled(false).show(ui);
             }
         }
         None => {
-            let (new, _, _) = position_fields(ui, &meter, nova.shown_position(), labels, true);
+            let (new, _, _) = position_fields(ui, &meter, nova.shown_position(), labels, (true, true));
             if let Some(t) = new {
                 nova.locate(t);
             }
         }
     }
-    ui.add_space(theme::GRID);
+}
+
+fn transport(nova: &mut Nova, ui: &mut Ui) {
+    let th = Theme::current(ui.ctx());
     let playing = nova.status.playing;
     let play_tip = tip(nova, s::PLAY, Action::PlayStop);
-    let r = icon_button(ui, icon::PLAY, s::PLAY, playing.then_some(th.play), &play_tip);
+    let r = solid_button(ui, icon::PLAY, s::PLAY, playing.then_some(th.play), &play_tip);
     if r.clicked() {
         crate::record::play(nova, nova.view.insert, nova.status.recording);
     }
     spot(nova, ui, &r, To::Button(Button::Play));
     let stop_tip = tip(nova, s::STOP, Action::BackToStart);
-    let r = icon_button(ui, icon::STOP, s::STOP, None, &stop_tip);
+    let r = solid_button(ui, icon::STOP, s::STOP, None, &stop_tip);
     if r.double_clicked() {
         nova.act(Action::BackToStart, 0.0);
     } else if r.clicked() {
@@ -348,7 +360,7 @@ fn transport(nova: &mut Nova, ui: &mut Ui) {
     spot(nova, ui, &r, To::Button(Button::Stop));
     let on = nova.status.recording;
     let rec_tip = tip(nova, s::RECORD_TIP, Action::Record);
-    let r = icon_button(ui, icon::RECORD, s::RECORD, on.then_some(th.rec), &rec_tip);
+    let r = solid_button(ui, icon::RECORD, s::RECORD, on.then_some(th.rec), &rec_tip);
     if r.clicked() {
         let shift = ui.input(|i| i.modifiers.shift);
         nova.act(if shift { Action::RecordOther } else { Action::Record }, 0.0);
@@ -408,7 +420,7 @@ pub(crate) fn length_fields(ui: &mut Ui, sig: Signature, len: Ticks, labels: [&s
     for i in 0..3 {
         let out = NumField::new(labels[i], parts[i] as f64, 0.0, maxes[i])
             .default_value(if i == 0 { 4.0 } else { 0.0 })
-            .chars(if i == 0 { 4 } else { 2 })
+            .chars(if i == 0 { 3 } else { 2 })
             .show(ui);
         began |= out.began;
         ended |= out.ended;
@@ -431,7 +443,7 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     spot(nova, ui, &r, To::Button(Button::Loop));
     let lb = p.loop_brace;
     let labels = [s::LOOP_START_BAR, s::LOOP_START_BEAT, s::LOOP_START_SIXTEENTH];
-    let (new, began, ended) = position_fields(ui, &p.meter, lb.start, labels, true);
+    let (new, began, ended) = position_fields(ui, &p.meter, lb.start, labels, (true, false));
     if began {
         nova.history.begin_gesture(s::UNDO_LOOP);
     }
@@ -441,7 +453,7 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     if ended {
         nova.history.end_gesture();
     }
-    ui.add_space(theme::GRID);
+    gap(ui);
     let sig = p.meter.signature_at(lb.start);
     let labels = [s::LOOP_LENGTH_BARS, s::LOOP_LENGTH_BEATS, s::LOOP_LENGTH_SIXTEENTHS];
     let (new, began, ended) = length_fields(ui, sig, lb.len, labels);
@@ -454,7 +466,7 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
     if ended {
         nova.history.end_gesture();
     }
-    separator(ui);
+    gap(ui);
     let r = toggle(ui, p.punch_in, icon::ARROW_LINE_RIGHT, s::PUNCH_IN, th.rec, s::PUNCH_IN);
     if r.clicked() {
         nova.history.edit(s::UNDO_PUNCH, |p| p.punch_in = !p.punch_in);
@@ -465,7 +477,11 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
         nova.history.edit(s::UNDO_PUNCH, |p| p.punch_out = !p.punch_out);
     }
     spot(nova, ui, &r, To::Button(Button::PunchOut));
-    separator(ui);
+}
+
+fn scale_and_keys(nova: &mut Nova, ui: &mut Ui) {
+    let th = Theme::current(ui.ctx());
+    let p = nova.project().clone();
     // The fields are in a menu: the bar has no room for them.
     let text = format!("{} {}", s::pitch_class(p.scale.root), p.scale.name());
     let text = if p.scale.on { &text } else { s::SCALE };
@@ -474,7 +490,6 @@ fn loop_punch(nova: &mut Nova, ui: &mut Ui) {
             nova.history.edit(s::UNDO_SCALE, |p| p.scale = scale);
         }
     });
-    separator(ui);
     let keys = tip(nova, s::COMPUTER_KEYBOARD, Action::ComputerKeyboard);
     if toggle(ui, nova.live.keyboard, icon::PIANO_KEYS, s::COMPUTER_KEYBOARD, th.accent, &keys).clicked() {
         nova.act(Action::ComputerKeyboard, 0.0);
@@ -502,8 +517,8 @@ fn right_side(nova: &mut Nova, ui: &mut Ui) {
     stereo_meter(ui, nova.status.peak, s::OUTPUT_METER, width);
     let load = dev.as_ref().map(|d| d.load);
     let text = match load {
-        Some(l) => format!("{:>3.0} %", l * 100.0),
-        None => "  - %".to_owned(),
+        Some(l) => format!("{:\u{2007}>3.0} %", l * 100.0),
+        None => "\u{2007}\u{2007}- %".to_owned(),
     };
     let color = if load.is_some_and(|l| l >= 0.9) { th.rec } else { th.text2 };
     let r = ui.label(egui::RichText::new(text).font(theme::mono(theme::SIZE_BODY)).color(color));

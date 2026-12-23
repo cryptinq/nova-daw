@@ -40,30 +40,36 @@ Tous les panneaux se redimensionnent à la souris et se replient. Leur état est
 
 ## Thème
 
-Deux thèmes, sombre par défaut, clair en phase 11. Le décor est neutre parce que la couleur appartient aux pistes et aux clips.
+Deux thèmes, sombre par défaut. Le décor est neutre parce que la couleur appartient aux pistes : la même teinte relie un clip, son en-tête, sa tranche de mixer, son fader et les molettes de ses devices.
 
 | Jeton | Sombre | Clair | Usage |
 |---|---|---|---|
-| `window` | `#17181B` | `#E6E7E9` | Fond |
-| `lane` | `#111215` | `#F7F7F8` | Lanes, éditeurs |
-| `panel` | `#1E2024` | `#EFF0F2` | Panneaux |
-| `raised` | `#292C31` | `#FFFFFF` | Devices, menus |
-| `text` | `#ECEDEF` | `#1B1D21` | Texte principal |
-| `text2` | `#A9AEB6` | `#4A505A` | Texte secondaire |
-| `text3` | `#8E949D` | `#5F6670` | Graduations, unités |
-| `accent` | `#F2C14E` | `#8A5A00` | Sélection, bouton actif, focus |
-| `play` | `#5FD38D` | `#17703D` | Lecture |
-| `rec` | `#FF5D5D` | `#C02A2A` | Enregistrement, arm |
-| `solo` | `#6FA8FF` | `#2459BD` | Solo |
+| `window` | `#08090B` | `#D9DBE1` | Fond, visible entre les panneaux |
+| `lane` | `#101114` | `#F8F8FA` | Lanes, éditeurs |
+| `panel` | `#17181C` | `#EDEEF2` | Panneaux |
+| `raised` | `#1E1F24` | `#FFFFFF` | Devices, menus |
+| `control` | `#282A31` | `#E0E2E8` | Boutons et champs |
+| `text` | `#EDEEF2` | `#181A20` | Texte principal |
+| `text2` | `#A8ABB6` | `#484C57` | Texte secondaire |
+| `text3` | `#8B8E9A` | `#595D69` | Graduations, unités |
+| `accent` | `#93A1FF` | `#4450C8` | Focus, onglet et bouton actifs |
+| `play` | `#4ADE80` | `#17703D` | Lecture |
+| `rec` | `#FF5C62` | `#C02A2A` | Enregistrement, arm |
+| `solo` | `#F6C453` | `#8A5A00` | Solo |
 | `automation` | `#FF8A7A` | `#B8392B` | Enveloppes |
 
-Couleurs de pistes : 24 teintes OKLCH, luminosité 0,76, chroma 0,12, une tous les 15°. Texte sombre par-dessus.
+Couleurs de pistes : 24 teintes OKLCH, luminosité 0,76, chroma 0,135, une tous les 15°. Texte sombre par-dessus.
 
-- **Police** : Inter pour l'interface, JetBrains Mono pour les nombres, qui ne doivent pas bouger quand ils défilent. Tailles 11, 12 et 13.
-- **Espacement** : multiples de 4 px. Rayon de 4 px pour les clips et boutons, 6 px pour les devices.
-- **Relief** : trois niveaux de fond et des filets d'un pixel. Une ombre seulement pour ce qui flotte (menus, infobulles, éléments glissés). Ni dégradé décoratif ni halo.
-- **Mouvement** : 100 ms pour ouvrir ou fermer un panneau. Rien d'animé sur le contenu musical. Un réglage coupe toutes les animations.
-- **Icônes** : Phosphor. Les lettres familières restent (S pour solo).
+- **Police** : Inter Medium pour l'interface, Inter SemiBold pour les noms et les titres. Les nombres prennent les chiffres tabulaires d'Inter (`NovaDigits.ttf`) : ils ne bougent pas quand ils défilent. Tailles 9 (échelles), 11, 12, 13, et 16 pour la position.
+- **Panneaux** : rayon de 10 px, séparés par le fond. Aucun filet entre deux panneaux.
+- **Contrôles** : un fond, pas de contour. Le contour ne dit qu'une chose, le focus. Dans la barre de contrôle, les boutons d'un même groupe partagent une capsule.
+- **État actif** : teinte légère de la couleur pour un bouton ordinaire ; couleur pleine seulement pour l'activateur, le solo et l'arm d'une piste ; interrupteur pour un device ou un paramètre marche/arrêt.
+- **Clips** : corps à la couleur de la piste, contenu sombre. Un clip sélectionné pâlit et prend un contour.
+- **Paramètres de device** : molette, nom, valeur dans la couleur de la piste.
+- **Espacement** : multiples de 4 px. Rayon de 4 px pour les clips, 6 px pour les boutons, 10 px pour les devices.
+- **Relief** : une ombre sous ce qui se manipule (molettes, faders) et ce qui flotte (menus, fenêtres). Ni dégradé décoratif ni halo.
+- **Mouvement** : 100 ms pour ouvrir ou fermer un panneau, ou basculer un interrupteur. Rien d'animé sur le contenu musical. Un réglage coupe toutes les animations.
+- **Icônes** : Phosphor, pleines pour le transport. Les lettres familières restent (S pour solo).
 
 ## Composants à construire d'abord
 

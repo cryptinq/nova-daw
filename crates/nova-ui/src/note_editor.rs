@@ -1477,9 +1477,13 @@ fn draw_braces(nova: &Nova, ui: &Ui, r: Rect, clips: &[Shown]) {
             (_, 1) => th.text3,
             _ => theme::track_color(c.placement.clip.color),
         };
-        p.rect_filled(bar, 2.0, if active || !ed.focus { color } else { theme::mix(color, th.panel, 0.6) });
+        p.rect_filled(
+            bar,
+            theme::RADIUS_CLIP,
+            if active || !ed.focus { color } else { theme::mix(color, th.panel, 0.6) },
+        );
         if active && ed.brace {
-            p.rect_stroke(bar, 2.0, Stroke::new(1.0, th.accent), egui::StrokeKind::Inside);
+            p.rect_stroke(bar, theme::RADIUS_CLIP, Stroke::new(1.0, th.accent), egui::StrokeKind::Inside);
         }
     }
 }
@@ -1581,7 +1585,7 @@ fn draw_grid(nova: &Nova, ui: &Ui, r: Rect, clips: &[Shown], m: &Meter) {
             let rel = nova.status.position - c.placement.start;
             if rel >= Ticks::ZERO && rel < c.placement.len {
                 let x = ed.x_of(c.origin + c.midi.window.at(rel));
-                p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, th.play));
+                p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.5, th.text));
             }
         }
     }
