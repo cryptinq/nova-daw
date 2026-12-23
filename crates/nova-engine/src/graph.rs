@@ -337,7 +337,7 @@ impl GraphPlan {
                     EdgeKind::SideChain(i) => device_at[i].map(|(at, k)| (at, EdgeKind::SideChain(k)))?,
                     EdgeKind::Feed(i, c) => device_at[i].map(|(at, k)| (at, EdgeKind::Feed(k, c)))?,
                     // Joins the notes of the track.
-                    EdgeKind::Notes => (arrives(*a, e, &after), e.kind),
+                    EdgeKind::Notes | EdgeKind::Made(_) => (arrives(*a, e, &after), e.kind),
                     k => (start, k),
                 };
                 let aux = match e.tap {
@@ -371,6 +371,8 @@ impl GraphPlan {
                 MidiSource::Computer => Listen::One(Source::Computer),
                 MidiSource::Port(name) => port(name).map_or(Listen::Nothing, |i| Listen::One(Source::Port(i))),
                 MidiSource::Track(id) => Listen::One(Source::Track(*id)),
+                // Comes by its edge.
+                MidiSource::Plugin(_) => Listen::Nothing,
             };
             let sends_to = match &t.midi.output {
                 MidiTarget::Port { name, channel } if t.instrument().is_none() && t.active && heard => {
@@ -582,6 +584,15 @@ impl DelayLine {
     }
 }
 
+/// Whose notes this edge brings to the input of a track.
+fn source(e: &EdgePlan) -> Option<Source> {
+    match e.kind {
+        EdgeKind::Notes => Some(Source::Track(e.src_id)),
+        EdgeKind::Made(id) => Some(Source::Instrument(id)),
+        _ => None,
+    }
+}
+
 /// Where the song is, for the first sample of a block.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Transport {
@@ -619,7 +630,8 @@ pub struct Block<'a> {
     /// Places of the parameters of a device of Nova, except those that move by themselves.
     pub values: &'a [f64],
     pub moving: &'a [(u32, Moving)],
-    /// Notes that a MIDI effect passes on.
+    /// Notes that a MIDI effect passes on, or that an instrument makes: added in the order of
+    /// their offsets, by [`insert`].
     pub out: &'a mut Vec<MidiEvent>,
     pub meter: &'a NodeMeter,
 }
@@ -725,6 +737,8 @@ struct NodeState {
     taken: HeldKeys<Source>,
     /// Its notes once its MIDI effects are done with them.
     played: Vec<MidiEvent>,
+    /// The notes its instrument makes.
+    made: Vec<MidiEvent>,
 }
 
 /// Levels of one track, written by the audio threads and read by the interface.
@@ -962,6 +976,7 @@ impl GraphState {
                 logged: Vec::with_capacity(MAX_EVENTS + SPARE),
                 taken: HeldKeys::default(),
                 played: Vec::with_capacity(MAX_EVENTS + SPARE),
+                made: Vec::with_capacity(MAX_EVENTS + SPARE),
             })
         };
         let waits = |t: &TakePlan| t.sources.iter().map(|s| DelayLine::new(s.delay)).collect();
@@ -1162,9 +1177,10 @@ impl GraphState {
             meters.input.raise_all(&s.fx, n);
         }
         let pass = chain::Pass { graph: self, render, plan, np, chunk, meters };
-        let NodeState { devices, edges, side, fx, player, played, clip_gain, .. } = s;
+        let NodeState { devices, edges, side, fx, player, played, made, clip_gain, .. } = s;
         played.clear();
-        let mut shared = chain::Shared { edges, side };
+        made.clear();
+        let mut shared = chain::Shared { edges, side, made };
         let ends = (Some(played), Some(clip_gain));
         pass.row(0..np.devices.len(), devices, &mut shared, fx, &player.events, ends);
         if np.moves.is_none() {
@@ -1251,18 +1267,18 @@ impl GraphState {
                 }
             }
         }
-        for e in np.edges.iter().filter(|e| e.kind == EdgeKind::Notes) {
+        for e in &np.edges {
+            let Some(from) = source(e) else { continue };
             let Ok(src) = self.nodes[e.src].try_read() else { continue };
-            let from = Source::Track(e.src_id);
-            for x in &src.played {
+            for x in if e.kind == EdgeKind::Notes { &src.played } else { &src.made } {
                 // A track that sends its output here is heard whatever the input menu says.
                 let open = e.gain > 0.0 && np.channel.is_none_or(|c| c == x.channel);
                 take(from, x.offset, x.channel, x.message, open && monitored(x.offset));
                 log(from, x.offset, x.channel, x.message, open);
             }
         }
-        let given = |id: TrackId| np.edges.iter().any(|e| e.kind == EdgeKind::Notes && e.src_id == id && e.gain > 0.0);
-        let gone = |from: Source, _: u8| matches!(from, Source::Track(id) if !given(id));
+        let given = |from: Source| np.edges.iter().any(|e| source(e) == Some(from) && e.gain > 0.0);
+        let gone = |from: Source, _: u8| matches!(from, Source::Track(_) | Source::Instrument(_)) && !given(from);
         s.keys.release(gone, |_, channel, message| {
             insert(&mut s.player.events, MidiEvent { offset: 0, channel, message })
         });

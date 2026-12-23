@@ -519,7 +519,7 @@ impl DeviceState {
             fed: HeldKeys::default(),
             given: Down::default(),
             upstream: d.upstream,
-            out: Vec::with_capacity(if d.role == Role::Midi { events + spare } else { 0 }),
+            out: Vec::with_capacity(if d.role == Role::Audio { 0 } else { events + spare }),
             held: Down::default(),
             on: true,
         });
@@ -619,6 +619,8 @@ pub(crate) struct Pass<'a> {
 pub(crate) struct Shared<'a> {
     pub edges: &'a mut [EdgeState],
     pub side: &'a mut Stereo<f32>,
+    /// The notes that instruments make.
+    pub made: &'a mut Vec<MidiEvent>,
 }
 
 impl Pass<'_> {
@@ -752,7 +754,12 @@ impl Pass<'_> {
             self.rack(k, (rp, rs, inner, &mut d.aux), shared, io, &mut d.notes);
         } else if let Some(p) = &mut d.processor {
             let mut none = Vec::new();
+            let instrument = dp.role == Role::Instrument;
             let (events, out, active) = match &mut d.notes {
+                Some(s) if instrument => {
+                    s.out.clear();
+                    (&s.late.out[..], &mut s.out, true)
+                }
                 Some(s) if audio => (&s.late.out[..], &mut none, true),
                 Some(s) => (&s.late.out[..], &mut s.out, s.on),
                 None => (&[][..], &mut none, true),
@@ -775,6 +782,12 @@ impl Pass<'_> {
                     meter: &self.meters.devices[k].1,
                 };
                 p.process([&mut l[..n], &mut r[..n]], block);
+                if instrument && let Some(s) = &mut d.notes {
+                    // Off, it starts no note any more: those it has started still end.
+                    let off = dp.switch.as_ref().is_some_and(|m| !on(0, m));
+                    let heard = |e: &&MidiEvent| !(off && matches!(e.message, Message::On { .. }));
+                    s.out.iter().filter(heard).for_each(|e| insert(shared.made, *e));
+                }
             } else {
                 give(out, events);
             }

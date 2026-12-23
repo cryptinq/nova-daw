@@ -30,7 +30,7 @@ Les pistes d'un groupe sortent dans le groupe, qui a sa chaîne et sa tranche. U
 
 - Deux menus par piste, type puis canal : entrée externe, autre piste, Main (« Resampling »), aucune. Pour le MIDI : tous les ports, un port, une piste, puis tous les canaux ou un seul.
 - Depuis une piste, on choisit le point de prise : Pre FX, Post FX ou Post Mixer. Les chaînes d'un rack sont proposées aussi.
-- Une piste MIDI peut écouter le MIDI d'une autre, pris après ses effets MIDI.
+- Une piste MIDI peut écouter le MIDI d'une autre, pris après ses effets MIDI. Si l'instrument de cette autre piste est un plugin VST3, elle peut aussi écouter les notes que le plugin joue lui-même (`docs/decisions/0038-notes-d-un-plugin.md`).
 
 ## Sorties
 

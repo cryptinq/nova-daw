@@ -181,3 +181,4 @@ Lancement : `pw-jack cargo run --release -p nova-app`. Installeurs : `cargo xtas
 - Réglages, « Display & Input » : « New Theme », changer des couleurs, fermer et rouvrir Nova. « Import Theme… » avec un `.ask`.
 - Glisser un fichier audio depuis le gestionnaire de fichiers.
 - Ouvrir la fenêtre d'un plugin.
+- Une piste avec un plugin qui sort du MIDI (l'arpégiateur de Luma par exemple), une seconde piste MIDI avec un instrument. Entrée de la seconde : « piste · plugin », « Monitor » sur « In ». Elle joue l'arpège, et s'arrête avec lui.

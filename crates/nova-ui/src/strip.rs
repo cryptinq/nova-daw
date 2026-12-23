@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use egui::{Ui, vec2};
 use egui_phosphor::regular as icon;
-use nova_core::arrangement::{DeviceId, Track, TrackId, TrackKind};
+use nova_core::arrangement::{DeviceId, DeviceKind, Track, TrackId, TrackKind};
 use nova_core::automation::ParamId;
 use nova_core::edit::track_mut;
 use nova_core::mixer::{
     self, Input, MAX_DELAY_MS, MAX_DELAY_SAMPLES, MAX_SEND_DB, MAX_VOLUME_DB, MIN_DB, MidiSource, MidiTarget, Monitor,
     Output, Pan, Tap, TrackDelay,
 };
+use nova_core::plugin::PluginFormat;
 use nova_core::project::Project;
 
 use crate::app::Nova;
@@ -533,6 +534,14 @@ fn channels(ui: &mut Ui, now: Option<u8>, all: bool, mut pick: impl FnMut(Option
     }
 }
 
+/// Whether the instrument of a track can play notes for the others: only VST3 plug-ins are listened to.
+fn makes_notes(t: &Track) -> bool {
+    // In a rack too.
+    t.devices()
+        .iter()
+        .any(|d| matches!(&d.kind, DeviceKind::Plugin(p) if p.instrument && p.id.format == PluginFormat::Vst3))
+}
+
 /// Where a MIDI track takes its notes: a port, the computer keyboard or another track, and
 /// the channel.
 fn midi_input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
@@ -544,6 +553,10 @@ fn midi_input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
         MidiSource::Computer => s::COMPUTER_KEYBOARD.to_owned(),
         MidiSource::Port(name) => port_text(name, &ports),
         MidiSource::Track(id) => p.track(*id).map_or(String::new(), |t| t.name.clone()),
+        MidiSource::Plugin(id) => p.track(*id).map_or(String::new(), |t| match t.instrument() {
+            Some(i) => format!("{} · {}", t.name, crate::params::device_name(&t.chain[i])),
+            None => t.name.clone(),
+        }),
     };
     let mut text = name_of(&t.midi.input);
     if let Some(c) = t.midi.channel {
@@ -557,7 +570,13 @@ fn midi_input_menu(nova: &mut Nova, ui: &mut Ui, t: &Track, width: f32) {
         }
         let first_track = sources.len();
         let others = p.tracks.iter().filter(|o| o.id != t.id && o.kind == TrackKind::Midi);
-        sources.extend(others.map(|o| MidiSource::Track(o.id)));
+        for o in others {
+            sources.push(MidiSource::Track(o.id));
+            // What the plug-in itself plays, besides what it is given.
+            if makes_notes(o) || t.midi.input == MidiSource::Plugin(o.id) {
+                sources.push(MidiSource::Plugin(o.id));
+            }
+        }
         for (i, src) in sources.into_iter().enumerate() {
             if i == first_track {
                 ui.separator();

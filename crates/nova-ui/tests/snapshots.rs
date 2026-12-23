@@ -2145,6 +2145,39 @@ fn preview_plays_the_keys_of_the_editor_while_the_button_is_down() {
 }
 
 #[test]
+fn a_track_listens_to_the_notes_a_plugin_makes() {
+    use nova_core::arrangement::DeviceKind;
+    use nova_core::edit::{add_track, insert_device};
+    use nova_core::mixer::MidiSource;
+    use nova_core::plugin::{Plugin, PluginFormat, PluginId};
+    let mut h = midi_harness(1.0);
+    let t = h.state().project().tracks[1].id;
+    let mut from = [t; 2];
+    h.state_mut().history.edit("setup", |p| {
+        for (from, format) in from.iter_mut().zip([PluginFormat::Vst3, PluginFormat::Vst2]) {
+            let id = PluginId { format, uid: "a".into(), name: format!("Arp {}", format.name()), vendor: "V".into() };
+            *from = add_track(p, nova_core::arrangement::TrackKind::Midi, None);
+            insert_device(p, *from, 0, DeviceKind::Plugin(Box::new(Plugin::new(id, true)))).unwrap();
+        }
+    });
+    h.state_mut().mixer.open = true;
+    h.run_steps(3);
+    let name = |h: &Harness<'_, Nova>, id| h.state().project().track(id).unwrap().name.clone();
+    let label = format!("Input of {}", name(&h, t));
+    h.get_by_label(&label).click();
+    h.run_steps(3);
+    // A VST2 plug-in is not listened to: it is not offered.
+    assert!(h.query_by_label(&format!("{} · Arp VST2", name(&h, from[1]))).is_none());
+    h.snapshot("midi_from_plugin");
+    let entry = format!("{} · Arp VST3", name(&h, from[0]));
+    h.get_by_label(&entry).click();
+    h.run_steps(3);
+    assert_eq!(h.state().project().track(t).unwrap().midi.input, MidiSource::Plugin(from[0]));
+    h.state_mut().history.undo();
+    assert_ne!(h.state().project().track(t).unwrap().midi.input, MidiSource::Plugin(from[0]));
+}
+
+#[test]
 fn midi_routing_and_settings() {
     use nova_core::mixer::{MidiSource, MidiTarget};
     let mut results = egui_kittest::SnapshotResults::new();

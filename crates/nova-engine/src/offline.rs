@@ -1425,6 +1425,97 @@ mod tests {
         assert_eq!(hear(&mut r, &[(0, port, 3, panic)]), (vec![], 0));
     }
 
+    /// Stands for an instrument that makes notes itself: two for each it is given.
+    #[derive(Debug)]
+    struct Doubler;
+
+    impl crate::graph::Hosted for Doubler {
+        fn latency(&self) -> usize {
+            0
+        }
+        fn extra_outputs(&self) -> usize {
+            0
+        }
+        fn processor(&self) -> Box<dyn crate::graph::Processor> {
+            Box::new(Doubler)
+        }
+    }
+
+    impl crate::graph::Processor for Doubler {
+        fn process(&mut self, io: [&mut [f32]; 2], block: crate::graph::Block<'_>) {
+            io.into_iter().for_each(|c| c.fill(0.0));
+            for e in block.events {
+                for up in [12, 24] {
+                    let message = match e.message {
+                        Message::On { key, velocity } => Message::On { key: key + up, velocity },
+                        Message::Off { key, velocity } => Message::Off { key: key + up, velocity },
+                        m => m,
+                    };
+                    crate::live::insert(block.out, crate::live::MidiEvent { message, ..*e });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_notes_an_instrument_makes_reach_the_track_that_listens_to_it() {
+        use nova_core::mixer::MidiSource;
+        use nova_core::plugin::{Plugin, PluginFormat, PluginId};
+        let q = Ticks::quarters;
+        // The first track plays a note through a plug-in; the second one counts what it hears.
+        let (mut p, a) = keys(TickRange { start: q(1), len: q(4) }, vec![note(60, q(0), q(1), 127)]);
+        let (other, _) = keys(TickRange { start: q(1), len: q(4) }, vec![]);
+        let id = PluginId { format: PluginFormat::Vst3, uid: "d".into(), name: "Twice".into(), vendor: "Nova".into() };
+        let first = p.tracks[0].devices()[0].id;
+        nova_core::edit::delete_devices(&mut p, &[first]);
+        let d = DeviceKind::Plugin(Box::new(Plugin::new(id, true)));
+        let d = nova_core::edit::insert_device(&mut p, a, 0, d).unwrap();
+        let mut library = Library { rate: 48_000, ..Default::default() };
+        library.hosted.insert(d, Arc::new(Doubler));
+        let b = nova_core::edit::add_track(&mut p, nova_core::arrangement::TrackKind::Midi, None);
+        let counts = other.tracks[0].devices()[0].kind.clone();
+        nova_core::edit::insert_device(&mut p, b, 0, counts).unwrap();
+        let t = track_mut(&mut p, b).unwrap();
+        (t.midi.input, t.routing.monitor) = (MidiSource::Track(a), Monitor::In);
+
+        let hear = |p: &Project, library: &Library, block: usize| {
+            let (mut r, _) = live(p, library);
+            r.play(q(0));
+            let mut out = vec![0.0f32; 2 * 60_000];
+            out.chunks_mut(2 * block).for_each(|o| r.process(o, 2));
+            let held = |at: usize| (out[2 * at + 1] * 100.0).round() as i32;
+            (starts(&out).0, held(47_999), held(48_000))
+        };
+        for block in [64, 480, 1_000] {
+            // The track: what its instrument is given. The plug-in: what it makes of it.
+            track_mut(&mut p, b).unwrap().midi.input = MidiSource::Track(a);
+            assert_eq!(hear(&p, &library, block), (vec![24_000], 1, 0), "{block}");
+            track_mut(&mut p, b).unwrap().midi.input = MidiSource::Plugin(a);
+            assert_eq!(hear(&p, &library, block), (vec![24_000], 2, 0), "{block}");
+        }
+        // Only the listener is soloed: the plug-in still plays for it.
+        track_mut(&mut p, b).unwrap().mixer.solo = true;
+        assert_eq!(hear(&p, &library, 480), (vec![24_000], 2, 0));
+        track_mut(&mut p, b).unwrap().mixer.solo = false;
+        // Switched off, it gives nothing; grouped in a rack, it is heard as before.
+        nova_core::edit::device_mut(&mut p, d).unwrap().on = false;
+        assert_eq!(hear(&p, &library, 480), (vec![], 0, 0));
+        nova_core::edit::device_mut(&mut p, d).unwrap().on = true;
+        let mut q2 = p.clone();
+        nova_core::rack_edit::group(&mut q2, &[d], false).unwrap();
+        assert_eq!(hear(&q2, &library, 480), (vec![24_000], 2, 0));
+        // The plug-in goes while its notes are down: they end.
+        let (mut r, mut c) = live(&p, &library);
+        r.play(q(1));
+        let mut out = vec![0.0f32; 2 * 1_000];
+        r.process(&mut out, 2);
+        assert_eq!(starts(&out).1, 2);
+        nova_core::edit::delete_devices(&mut p, &[d]);
+        update(&mut r, &mut c, &p, &library);
+        r.process(&mut out, 2);
+        assert_eq!(starts(&out).1, 0);
+    }
+
     /// Everything logged so far, read like the interface does.
     fn read_log(r: &mut Renderer, log: &mut crate::capture::Log) {
         r.drain_log(|e| {

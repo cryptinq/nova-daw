@@ -12,7 +12,7 @@ use crate::arrangement::{
 use crate::automation::{self, ParamId};
 use crate::clip_envelope::ClipParam;
 use crate::freeze;
-use crate::mixer::{Input, MAX_RETURNS, MidiSource, MidiTarget, Output, Tap, clean_references, try_edit};
+use crate::mixer::{Input, MAX_RETURNS, MidiTarget, Output, Tap, clean_references, try_edit};
 use crate::native::Role;
 use crate::notes::{Midi, Window};
 use crate::project::{Locator, Project, TickRange};
@@ -265,7 +265,7 @@ pub(crate) fn renew(p: &mut Project, copies: &mut [Track]) {
         if let Output::Track(o) = &mut t.routing.output {
             *o = renamed(*o);
         }
-        if let MidiSource::Track(o) = &mut t.midi.input {
+        if let Some(o) = t.midi.input.track_mut() {
             *o = renamed(*o);
         }
         if let MidiTarget::Track(o) | MidiTarget::Device { track: o, .. } = &mut t.midi.output {

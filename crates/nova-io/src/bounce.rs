@@ -63,9 +63,7 @@ fn needed(p: &Project, tracks: &[TrackId]) -> Option<BTreeSet<TrackId>> {
         if let Input::Track { track, .. } = t.routing.input {
             from.push(track);
         }
-        if let MidiSource::Track(track) = t.midi.input {
-            from.push(track);
-        }
+        from.extend(t.midi.input.track());
         let feeds = |o: &nova_core::arrangement::Track| {
             o.parent == Some(id)
                 || o.routing.output == Output::Track(id)

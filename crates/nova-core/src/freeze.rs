@@ -10,7 +10,7 @@ use crate::arrangement::{AssetId, Clip, ClipContent, Fades, Placement, Placement
 use crate::automation::ParamId;
 use crate::clip_envelope::{self, ClipParam};
 use crate::edit::track_mut;
-use crate::mixer::{Input, MidiSource, MidiTarget, Mixer, Monitor, Tap, clean_references};
+use crate::mixer::{Input, MidiTarget, Mixer, Monitor, Tap, clean_references};
 use crate::notes::Midi;
 use crate::project::{Project, TickRange};
 use crate::time::{TempoMap, Ticks};
@@ -347,7 +347,7 @@ pub fn tied(p: &Project, track: TrackId) -> bool {
                 _ => false,
             };
             plays
-                || o.midi.input == MidiSource::Track(track)
+                || o.midi.input.track() == Some(track)
                 || matches!(o.routing.input, Input::Track { track: id, tap } if inside(id, tap))
                 || o.devices().iter().any(|d| d.sidechain.is_some_and(|s| inside(s.track, s.tap)))
         })

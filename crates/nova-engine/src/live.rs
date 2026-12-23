@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use nova_core::arrangement::TrackId;
+use nova_core::arrangement::{DeviceId, TrackId};
 use nova_core::midi::{ALL_NOTES_OFF, ALL_SOUND_OFF, BEND_CENTER, Message, SUSTAIN};
 
 /// Events beyond this many in a block: only ends are added.
@@ -24,6 +24,8 @@ pub enum Source {
     Preview(TrackId),
     /// Notes another track gives.
     Track(TrackId),
+    /// Notes that an instrument of another track makes.
+    Instrument(DeviceId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

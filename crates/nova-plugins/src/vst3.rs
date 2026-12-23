@@ -9,13 +9,16 @@ use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nova_core::midi::Message;
+use nova_core::midi::{ALL_NOTES_OFF, Message};
 use nova_core::plugin::Blob;
 use nova_engine::graph::{Block, CHUNK, Hosted, Processor};
+use nova_engine::live::insert;
 use vst3_host::Vst3Host;
 use vst3_host::audio::{BusAudioBuffers, BusDirection, MediaType};
 use vst3_host::midi::{MidiChannel, MidiEvent};
-use vst3_host::plugin::{ControlLink, ParameterEdit, ParameterEditKind, Plugin, ProcessMode, TransportPosition};
+use vst3_host::plugin::{
+    ControlLink, OutputEventConsumer, ParameterEdit, ParameterEditKind, Plugin, ProcessMode, TransportPosition,
+};
 
 use crate::catalog::Entry;
 use crate::instance::{Gesture, Held, Instance, Link, News, Param, silence};
@@ -24,6 +27,8 @@ struct Audio {
     plugin: Arc<Mutex<Plugin>>,
     buffers: BusAudioBuffers,
     held: Held,
+    /// The notes the plug-in makes, in the order it gives them.
+    made: Option<OutputEventConsumer>,
 }
 
 struct Shared {
@@ -63,9 +68,14 @@ impl Processor for Handle {
             silence(out, aux);
         };
         let Ok(mut guard) = self.0.audio.try_lock() else { return miss([l, r], block.aux) };
-        let Some(Audio { plugin, buffers, held }) = guard.as_mut() else { return miss([l, r], block.aux) };
+        let Some(Audio { plugin, buffers, held, made }) = guard.as_mut() else { return miss([l, r], block.aux) };
         let Ok(mut plugin) = plugin.try_lock() else { return miss([l, r], block.aux) };
         if link.fault.load(Acquire) {
+            // The notes it was making have nobody left to end them.
+            for channel in 0..16 {
+                let message = Message::Control { controller: ALL_NOTES_OFF, value: 0 };
+                insert(block.out, nova_engine::live::MidiEvent { offset: 0, channel, message });
+            }
             return miss([l, r], block.aux);
         }
         let n = l.len();
@@ -133,6 +143,12 @@ impl Processor for Handle {
             drop(plugin);
             return silence([l, r], block.aux);
         }
+        while let Some(e) = made.as_ref().and_then(OutputEventConsumer::pop) {
+            if let Some((channel, message)) = e.to_midi().and_then(message) {
+                let offset = (e.sample_offset.max(0) as usize).min(n.saturating_sub(1));
+                insert(block.out, nova_engine::live::MidiEvent { offset, channel, message });
+            }
+        }
         link.blocks.fetch_add(1, Release);
         plugin.drain_heard_parameter_edits(|_, e| {
             if let Some(g) = gesture(e) {
@@ -162,6 +178,25 @@ impl Processor for Handle {
             give(k + 1, [&mut l[..n], &mut r[..n]]);
         }
     }
+}
+
+/// What a plug-in plays, for the tracks that listen to it.
+fn message(e: MidiEvent) -> Option<(u8, Message)> {
+    let (channel, message) = match e {
+        // Started, however softly: a velocity of zero would be an end.
+        MidiEvent::NoteOn { channel, note, velocity } => {
+            (channel, Message::On { key: note, velocity: velocity.max(1) })
+        }
+        MidiEvent::NoteOff { channel, note, velocity } => (channel, Message::Off { key: note, velocity }),
+        MidiEvent::ControlChange { channel, controller, value } => (channel, Message::Control { controller, value }),
+        MidiEvent::PitchBend { channel, value } => (channel, Message::Bend(value)),
+        MidiEvent::ChannelAftertouch { channel, pressure } => (channel, Message::Pressure(pressure)),
+        MidiEvent::PolyAftertouch { channel, note, pressure } => {
+            (channel, Message::KeyPressure { key: note, value: pressure })
+        }
+        _ => return None,
+    };
+    Some((channel.as_index(), message))
 }
 
 fn gesture(e: &ParameterEdit) -> Option<Gesture> {
@@ -249,8 +284,9 @@ pub(crate) fn load(entry: &Entry, rate: u32) -> Result<Box<dyn Instance>, String
     link.latency.store(plugin.latency_samples() as usize, Release);
     link.extra.store(buffers.outputs.len().saturating_sub(1), Release);
     let side_input = buffers.inputs.len() > 1;
+    let made = plugin.output_event_handle();
     let plugin = Arc::new(Mutex::new(plugin));
-    let audio = Mutex::new(Some(Audio { plugin: plugin.clone(), buffers, held: Held::default() }));
+    let audio = Mutex::new(Some(Audio { plugin: plugin.clone(), buffers, held: Held::default(), made }));
     Ok(Box::new(Vst3 {
         name: entry.id.name.clone(),
         shared: Arc::new(Shared { link, audio }),
