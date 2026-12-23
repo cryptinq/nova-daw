@@ -8,6 +8,8 @@
 
 Linux · macOS · Windows
 
+[![CI](https://github.com/cryptinq/nova-daw/actions/workflows/ci.yml/badge.svg)](https://github.com/cryptinq/nova-daw/actions/workflows/ci.yml)
+
 [Features](#features) · [Install](#install) · [Shortcuts](#shortcuts) · [Development](#development) · [Status](#status)
 
 <img src="crates/nova-ui/tests/snapshots/song_devices.png" alt="The arrangement, with the browser on the left and the devices of a track below">
@@ -143,8 +145,8 @@ Nova is at version 0.1.0. Keep backups of your projects.
 | System | State |
 |---|---|
 | Linux | Main platform. Packages tested on Ubuntu 22.04 and 24.04 |
-| Windows | Builds, and the installer runs under Wine. Not yet tested on a real Windows machine |
-| macOS | The Rust code compiles. The application has not been packaged or run yet |
+| Windows | Tests pass, and the installer runs under Wine. The application has not been tried by hand on Windows yet |
+| macOS | Tests pass. The application has not been packaged or tried by hand yet |
 
 Session View, Max for Live, video, Ableton Link, CLAP, Audio Units, ARA and `.als` import are not supported.
 
