@@ -3,7 +3,6 @@
 *.ico
 *.icns
 # What docs/ says already, and papers of others.
-PROMPT.md
 vendor/**/*.md
 **/LICENSE*
 **/OFL.txt
